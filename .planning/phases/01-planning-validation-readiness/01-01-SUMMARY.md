@@ -121,7 +121,7 @@ status: complete
 
 ## Issues Encountered
 
-The planned document validators initially found mismatches between several criterion phrasings and their required substantive wording. The spec wording was corrected, and the full Task 1 and Task 2 validators passed on rerun. GSD progress tracking initially skipped its update because the existing milestone name was missing from the roadmap headings; the mismatch was corrected and the update rerun.
+The planned document validators initially found mismatches between several criterion phrasings and their required substantive wording. The spec wording was corrected, and the full Task 1 and Task 2 validators passed on rerun. GSD progress tracking initially skipped its update because the existing milestone name was missing from the roadmap headings; the mismatch was corrected and the update rerun. The MVP story validator also rejected the roadmap's original goal wording; it now matches the plan objective and canonical user-story format.
 
 ## User Setup Required
 

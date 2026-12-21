@@ -21,7 +21,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 ## Phase Details
 
 ### Phase 1: Planning & Validation Readiness
-**Goal**: As a maintainer, I want a run plan and readiness gate, so that execution waits for my authorization.
+**Goal**: As a maintainer, I want to review a detailed run plan and readiness gate, so that execution waits for my authorization.
 **Mode**: mvp
 **Depends on**: Nothing (first phase)
 **Requirements**: None — this is a planning and readiness prerequisite, not a product implementation phase.
