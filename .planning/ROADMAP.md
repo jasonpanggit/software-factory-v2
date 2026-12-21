@@ -64,6 +64,6 @@ Phases execute in numeric order: 1 → 2 → 3. Phase 2 is held behind the expli
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Planning & Validation Readiness | 0/TBD | Not started | - |
+| 1. Planning & Validation Readiness | 0/1 | Not started | - |
 | 2. Single-Issue Pipeline & Dashboard | 0/TBD | Not started | - |
 | 3. Automated End-to-End Validation | 0/TBD | Not started | - |
