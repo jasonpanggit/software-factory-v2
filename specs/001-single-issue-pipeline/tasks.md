@@ -4,6 +4,8 @@ These are future Phase 2/3 tasks, not Phase 1 execution work. A task marked `imp
 
 Downstream task authors must follow the existing code and test conventions in `.planning/codebase/STRUCTURE.md` and `.planning/codebase/TESTING.md`. Phase 1 schedules no product-code changes.
 
+No package is added in Phase 1. If a later implementation task proposes an external dependency, require the package-legitimacy audit and blocking maintainer verification for every `[ASSUMED]` or `[SUS]` package.
+
 ## Acceptance-Criteria Traceability
 
 | Acceptance criterion | Spec Kit task IDs |
