@@ -16,7 +16,7 @@ The gated implementation and live-validation tasks are listed in `specs/001-sing
 | Test identities | BLOCKED | Identify the operator and any test/reviewer identities used in the run, including which account performs each action. |
 | Permissions | BLOCKED | Confirm the exact repository and account permissions required and granted for issue, branch, pull request, checks, review, and merge operations. |
 | Repository protections and policy (including merge authority) | BLOCKED | Record required status checks, review rules, merge method, and whether repository policy grants authority for conditional automatic merge. |
-| Copilot CLI model entitlement (account and organization) | BLOCKED | Confirm the actual Copilot CLI account and organization entitlement for the selected model before any model call; report the selected model without inferring access from its name. |
+| Copilot CLI model entitlement (active account and organization) | BLOCKED | Require authoritative, non-invoking evidence that identifies the active Copilot CLI account and organization and explicitly confirms candidate-model availability to that exact CLI context; record the source/reference. The candidate remains BLOCKED until that evidence is provided. Do not infer access from a model name, plan name, generic model catalog, or static doctor output. No entitlement evidence is recorded by this document-only task. |
 | Authorized usage limit | BLOCKED | Set an explicit maximum usage/cost limit and define the stop behavior when it is reached or cannot be measured. |
 
 ## Locked Pipeline Decisions
