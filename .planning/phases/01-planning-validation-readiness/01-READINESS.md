@@ -23,6 +23,8 @@ The gated implementation and live-validation tasks are listed in `specs/001-sing
 
 The maintainer accepted `jasonpanggit/software-factory-v2-sandbox` as the proposed public GitHub target for planning. It would contain synthetic fixtures only: no project code, credentials, or private logs. The repository has not been created or inspected. Accepting the proposal is not permission to create or write to the target, and does not resolve any readiness item.
 
+For the two-scenario proof, the maintainer accepted planning around one operator account and a separate reviewer context. Use a separate GitHub reviewer identity only if repository policy requires one. Keep required checks and merge protections enabled, and stop if usage cannot be measured reliably against an approved cap. The actual accounts, permissions, policy, and numeric usage cap are not approved or verified.
+
 ## Locked Pipeline Decisions
 
 - **D-01:** Use a maintainer-supplied, pre-created issue number from a configured repository. Reusable issue-queue/label intake is excluded from v1; issue-queue intake remains deferred to v2.
