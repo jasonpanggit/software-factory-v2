@@ -55,9 +55,9 @@ Every v1 requirement is assigned to exactly one phase in the initial roadmap.
 | PIPE-03 | Phase 2 | Pending |
 | PIPE-04 | Phase 2 | Pending |
 | PIPE-05 | Phase 2 | Pending |
-| DASH-01 | Phase 3 | Pending |
-| DASH-02 | Phase 3 | Pending |
-| DASH-03 | Phase 3 | Pending |
+| DASH-01 | Phase 2 | Pending |
+| DASH-02 | Phase 2 | Pending |
+| DASH-03 | Phase 2 | Pending |
 | TEST-01 | Phase 3 | Pending |
 | TEST-02 | Phase 3 | Pending |
 | TEST-03 | Phase 3 | Pending |
@@ -72,4 +72,4 @@ The v2 requirements (HOST-01, HOST-02, INTAKE-01) remain deferred and are intent
 
 ---
 *Requirements defined: 2026-12-21*
-*Last updated: 2026-12-21 after initial roadmap creation*
+*Last updated: 2026-12-21 after vertical-MVP roadmap revision*

@@ -13,8 +13,8 @@ The v1.0 milestone proves one maintainer-nominated issue through a local Copilot
 Decimal phases appear between their surrounding integers in numeric order.
 
 - [ ] **Phase 1: Planning & Validation Readiness** - Produce the detailed Spec Kit plan and an explicit authorization/readiness gate; no implementation or live activity.
-- [ ] **Phase 2: Single-Issue Local Pipeline** - Deliver one issue through Copilot CLI intake, build, target checks, independent review, and conditional automatic merge.
-- [ ] **Phase 3: Observable End-to-End Proof** - Show persisted real outcomes in the dashboard and validate the success and failing-check paths against the disposable repository.
+- [ ] **Phase 2: Single-Issue Pipeline & Dashboard** - Deliver one issue end to end with dashboard visibility of the pipeline and its outcomes.
+- [ ] **Phase 3: Automated End-to-End Validation** - Verify the real success and failing-check paths against the disposable repository.
 
 ## Phase Details
 
@@ -28,34 +28,31 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. The maintainer can inspect a readiness record that identifies the separate disposable repository, target identity and visibility, test identities, permissions and repository protections, subscription-available Copilot CLI model, and authorized usage limit; unresolved items are visibly marked as blockers.
   3. The plan makes the stop/go boundary explicit: no implementation, live model call, or test-repository write starts until the detailed plan has been reviewed and the target, identities, permissions, repository policy, and usage limit are resolved and explicitly authorized.
 **Plans**: TBD
-**UI hint**: yes
 
-### Phase 2: Single-Issue Local Pipeline
-**Goal**: As a maintainer, I want one eligible issue safely built and delivered, so that a verified change can be merged.
+### Phase 2: Single-Issue Pipeline & Dashboard
+**Goal**: As a maintainer, I want one eligible issue processed through the pipeline with dashboard visibility, so that I can observe a verified change before it is merged.
 **Mode**: mvp
 **Depends on**: Phase 1
 **Execution gate**: Do not begin implementation or live execution until Phase 1's detailed plan has been reviewed and the separate target repository, identities, permissions, repository policy, and usage limit have been resolved and explicitly authorized by the user.
-**Requirements**: PIPE-01, PIPE-02, PIPE-03, PIPE-04, PIPE-05, MODEL-01
+**Requirements**: PIPE-01, PIPE-02, PIPE-03, PIPE-04, PIPE-05, DASH-01, DASH-02, DASH-03, MODEL-01
 **Success Criteria** (what must be TRUE):
-  1. A maintainer can nominate one eligible issue in the authorized target repository and identify the resulting factory job.
+  1. A maintainer can nominate one eligible issue in the authorized target repository and identify the resulting factory job in the dashboard.
   2. The job uses an explicitly selected Copilot CLI model available to the user's subscription, reports the actual selected model, and does not silently substitute another model.
   3. The nominated issue can proceed through intake, specification, implementation, and pull request creation, with the target repository's normal checks and one independent code review recorded before delivery.
-  4. When required checks and review pass and repository policy permits, the factory automatically merges the pull request and records the confirmed GitHub outcome.
-  5. A failed required check or review is surfaced as a blocker and is never reported as a successful merge.
+  4. During the run, the dashboard reflects persisted stage/status and latest activity, and shows issue/PR links, check/review/merge outcomes, blockers, artifacts, and usage availability honestly.
+  5. When required checks and review pass and repository policy permits, the factory automatically merges the pull request and records the confirmed GitHub outcome; a failed check or review is surfaced as a blocker, not success.
 **Plans**: TBD
 
-### Phase 3: Observable End-to-End Proof
-**Goal**: As a maintainer, I want to see a job's actual progress and outcomes, so that I can trust the local proof.
+### Phase 3: Automated End-to-End Validation
+**Goal**: As a maintainer, I want automated evidence from the local end-to-end run, so that I can assess whether the factory works against GitHub.
 **Mode**: mvp
 **Depends on**: Phase 2
-**Requirements**: DASH-01, DASH-02, DASH-03, TEST-01, TEST-02, TEST-03
+**Requirements**: TEST-01, TEST-02, TEST-03
 **Success Criteria** (what must be TRUE):
-  1. During a run, the dashboard shows persisted job stage and status, source issue, pull request, and latest observable activity.
-  2. The dashboard shows check, review, merge, blocker, and available artifact information; it displays per-job usage only when a reliable source exists and otherwise states that usage is unavailable.
-  3. Automated local end-to-end validation against the authorized separate disposable GitHub repository records actual pull request, check, review, merge, and dashboard outcomes, and labels results PASS, FAIL, SKIP, or UNKNOWN without presenting an unexecuted live test as passed.
-  4. A failing-required-check validation confirms that the change is not merged and that the dashboard exposes the failure.
+  1. Automated local validation against the authorized separate disposable GitHub repository exercises the actual PR, target checks, independent review, permitted merge, and dashboard outcome.
+  2. The validation report distinguishes PASS, FAIL, SKIP, and UNKNOWN and never presents an unexecuted live test as passed.
+  3. A failing-required-check case confirms that the change is not merged and that the dashboard exposes the failure.
 **Plans**: TBD
-**UI hint**: yes
 
 ## Progress
 
@@ -65,5 +62,5 @@ Phases execute in numeric order: 1 → 2 → 3. Phase 2 is held behind the expli
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Planning & Validation Readiness | 0/TBD | Not started | - |
-| 2. Single-Issue Local Pipeline | 0/TBD | Not started | - |
-| 3. Observable End-to-End Proof | 0/TBD | Not started | - |
+| 2. Single-Issue Pipeline & Dashboard | 0/TBD | Not started | - |
+| 3. Automated End-to-End Validation | 0/TBD | Not started | - |

@@ -23,7 +23,7 @@ See: .planning/PROJECT.md (updated 2026-12-21)
 Phase: 1 of 3 (Planning & Validation Readiness)
 Plan: 0 of TBD
 Status: Ready to plan
-Last activity: 2026-12-21 — Initial v1.0 local-proof roadmap and state created.
+Last activity: 2026-12-21 — Roadmap revised to deliver the pipeline and dashboard as one vertical MVP.
 
 Progress: ░░░░░░░░░░ 0%
 
@@ -50,6 +50,7 @@ Progress: ░░░░░░░░░░ 0%
 
 - Phase 1 is limited to detailed planning/specification and validation readiness; it does not authorize implementation or live activity.
 - Phase 2 requires user review plus explicit resolution and authorization of the separate target, identities, permissions, repository policy, and usage limit.
+- Phase 2 delivers the single-issue pipeline and minimum dashboard together; Phase 3 automates the real end-to-end validation.
 - Use Copilot CLI and observed subscription entitlement; do not assume Claude/Copilot model equivalence.
 - Keep GSD for project context, sequencing, and verification; use Spec Kit for detailed feature specifications and implementation tasks.
 - GitHub Actions, issue-queue intake, and multi-controller/multi-job coordination remain v2 scope.
@@ -61,7 +62,7 @@ None yet.
 ### Blockers/Concerns
 
 - The disposable GitHub target, target identity/visibility, test identities, permissions, repository protections, and live usage limit are not yet resolved or authorized.
-- No Microsoft account is connected; Copilot model availability and live CLI behavior are unverified. Mocked tests do not establish end-to-end behavior.
+- Copilot CLI model availability and live CLI behavior are unverified. Mocked tests do not establish end-to-end behavior.
 
 ## Deferred Items
 
