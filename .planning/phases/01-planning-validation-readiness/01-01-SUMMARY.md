@@ -104,7 +104,7 @@ status: complete
 - **Fix:** Added the `v1.0` milestone heading and reran the state progress update.
 - **Files modified:** `.planning/ROADMAP.md`, `.planning/STATE.md`
 - **Verification:** `state.update-progress` completed; `roadmap.update-plan-progress` reports the plan and summary counts as 1/1, with the phase pending verification.
-- **Committed in:** Follow-up metadata commit.
+- **Committed in:** `527fb9c`
 
 ## Issues Encountered
 
