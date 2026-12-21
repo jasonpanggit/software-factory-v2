@@ -27,7 +27,10 @@ key-files:
     - specs/001-single-issue-pipeline/tasks.md
     - .planning/phases/01-planning-validation-readiness/01-READINESS.md
     - .planning/phases/01-planning-validation-readiness/01-SECURITY.md
-  modified: []
+  modified:
+    - .planning/ROADMAP.md
+    - specs/001-single-issue-pipeline/spec.md
+    - .planning/phases/01-planning-validation-readiness/01-READINESS.md
 
 key-decisions:
   - "Preserved D-01 through D-07, including the candidate-only model mapping and explicit stop/remap/restart behavior."
@@ -83,7 +86,7 @@ status: complete
 1. **Task 1: Write the feature specification and gated implementation/validation tasks** — `b72e4aa`, with dependency-gate follow-up `7f3bbff`
 2. **Task 2: Record blocked readiness and the explicit stop/go authorization gate** — `d3d9b92`
 
-**Plan and security metadata:** Plan completion `a0d37b1`; milestone progress repair `527fb9c`; summary reference update `f4c8873`; security register `7271533`; MVP goal alignment `7087ad0`.
+**Plan and security metadata:** Plan completion `a0d37b1`; milestone progress repair `527fb9c`; summary reference update `f4c8873`; security register `7271533`; MVP goal alignment `7087ad0`; artifact links `9035102`.
 
 ## Files Created/Modified
 
@@ -117,11 +120,19 @@ status: complete
 - **Verification:** A focused check confirmed the package-free statement and both future review requirements.
 - **Committed in:** `7f3bbff`
 
-**Total deviations:** 2 auto-fixed (2 missing critical). **Impact:** Both changes preserve the planned scope while making GSD progress and the planned dependency safeguard explicit.
+**3. [Rule 2 - Missing Critical] Make phase artifact relationships inspectable**
+- **Found during:** Goal verification
+- **Issue:** The planned roadmap/spec/readiness relationships had no direct path references, so the GSD key-link check could not verify them.
+- **Fix:** Added path references between the three artifacts.
+- **Files modified:** `.planning/ROADMAP.md`, `specs/001-single-issue-pipeline/spec.md`, `.planning/phases/01-planning-validation-readiness/01-READINESS.md`
+- **Verification:** `verify.key-links` passed all 3 links after the references were added.
+- **Committed in:** `9035102`
+
+**Total deviations:** 3 auto-fixed (3 missing critical). **Impact:** These changes preserve scope while making GSD progress, dependency safeguards, and planned artifact relationships explicit and verifiable.
 
 ## Issues Encountered
 
-The planned document validators initially found mismatches between several criterion phrasings and their required substantive wording. The spec wording was corrected, and the full Task 1 and Task 2 validators passed on rerun. GSD progress tracking initially skipped its update because the existing milestone name was missing from the roadmap headings; the mismatch was corrected and the update rerun. The MVP story validator also rejected the roadmap's original goal wording; it now matches the plan objective and canonical user-story format.
+The planned document validators initially found mismatches between several criterion phrasings and their required substantive wording. The spec wording was corrected, and the full Task 1 and Task 2 validators passed on rerun. GSD progress tracking initially skipped its update because the existing milestone name was missing from the roadmap headings; the mismatch was corrected and the update rerun. The MVP story validator also rejected the roadmap's original goal wording; it now matches the plan objective and canonical user-story format. Goal verification found that the roadmap, specification, and readiness record did not explicitly reference their downstream artifacts; direct path references were added so those planned relationships are inspectable.
 
 ## User Setup Required
 
