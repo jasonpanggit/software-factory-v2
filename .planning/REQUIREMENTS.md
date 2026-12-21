@@ -46,28 +46,30 @@
 
 ## Traceability
 
-Phase mapping will be completed during roadmap creation.
+Every v1 requirement is assigned to exactly one phase in the initial roadmap.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| PIPE-01 | Pending | Pending |
-| PIPE-02 | Pending | Pending |
-| PIPE-03 | Pending | Pending |
-| PIPE-04 | Pending | Pending |
-| PIPE-05 | Pending | Pending |
-| DASH-01 | Pending | Pending |
-| DASH-02 | Pending | Pending |
-| DASH-03 | Pending | Pending |
-| TEST-01 | Pending | Pending |
-| TEST-02 | Pending | Pending |
-| TEST-03 | Pending | Pending |
-| MODEL-01 | Pending | Pending |
+| PIPE-01 | Phase 2 | Pending |
+| PIPE-02 | Phase 2 | Pending |
+| PIPE-03 | Phase 2 | Pending |
+| PIPE-04 | Phase 2 | Pending |
+| PIPE-05 | Phase 2 | Pending |
+| DASH-01 | Phase 3 | Pending |
+| DASH-02 | Phase 3 | Pending |
+| DASH-03 | Phase 3 | Pending |
+| TEST-01 | Phase 3 | Pending |
+| TEST-02 | Phase 3 | Pending |
+| TEST-03 | Phase 3 | Pending |
+| MODEL-01 | Phase 2 | Pending |
 
 **Coverage:**
 - v1 requirements: 12 total
-- Mapped to phases: 0
-- Unmapped: 12
+- Mapped to phases: 12
+- Unmapped: 0
+
+The v2 requirements (HOST-01, HOST-02, INTAKE-01) remain deferred and are intentionally not included in the v1.0 roadmap.
 
 ---
 *Requirements defined: 2026-12-21*
-*Last updated: 2026-12-21 after defining the lean end-to-end scope*
+*Last updated: 2026-12-21 after initial roadmap creation*
