@@ -4,6 +4,8 @@
 
 This is an inventory of decisions and evidence still required for the future proof. It is not approval, authorization, or a duplicate requirements backlog. The maintainer must resolve each item and explicitly authorize it.
 
+The gated implementation and live-validation tasks are listed in `specs/001-single-issue-pipeline/tasks.md`.
+
 ## Readiness Items
 
 | Readiness item | Status | Evidence or resolution required |

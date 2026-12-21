@@ -25,6 +25,8 @@ Prove one local GitHub Copilot CLI factory run against a separately authorized d
 - No implementation, live Copilot model call, or target-repository write starts until the maintainer reviews the detailed plan and explicitly resolves and authorizes every readiness item in `.planning/phases/01-planning-validation-readiness/01-READINESS.md`.
 - Existing mocks, static checks, and document checks do not establish live model entitlement or GitHub behavior.
 
+The sequenced implementation and validation tasks for these criteria are in `specs/001-single-issue-pipeline/tasks.md`.
+
 ## Acceptance Criteria
 
 AC-01: (D-01) The first proof uses a maintainer-supplied, pre-created issue number from a configured repository; reusable issue-queue/label intake is excluded from v1 and deferred to v2.

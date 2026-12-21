@@ -22,6 +22,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 ### Phase 1: Planning & Validation Readiness
 **Goal**: As a maintainer, I want to review a detailed run plan and readiness gate, so that execution waits for my authorization.
+**Artifacts**: The feature specification is `specs/001-single-issue-pipeline/spec.md`; its sequenced implementation and validation tasks are in `specs/001-single-issue-pipeline/tasks.md`.
 **Mode**: mvp
 **Depends on**: Nothing (first phase)
 **Requirements**: None — this is a planning and readiness prerequisite, not a product implementation phase.
