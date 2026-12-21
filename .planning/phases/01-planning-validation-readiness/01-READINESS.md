@@ -16,8 +16,14 @@ The gated implementation and live-validation tasks are listed in `specs/001-sing
 | Test identities | BLOCKED | Identify the operator and any test/reviewer identities used in the run, including which account performs each action. |
 | Permissions | BLOCKED | Confirm the exact repository and account permissions required and granted for issue, branch, pull request, checks, review, and merge operations. |
 | Repository protections and policy (including merge authority) | BLOCKED | Record required status checks, review rules, merge method, and whether repository policy grants authority for conditional automatic merge. |
-| Copilot CLI model entitlement (active account and organization) | BLOCKED | Require authoritative, non-invoking evidence that identifies the active Copilot CLI account and organization and explicitly confirms candidate-model availability to that exact CLI context; record the source/reference. The candidate remains BLOCKED until that evidence is provided. Do not infer access from a model name, plan name, generic model catalog, or static doctor output. No entitlement evidence is recorded by this document-only task. |
+| Copilot CLI model entitlement (active account and organization) | BLOCKED | The authenticated CLI lists the candidate for the checked account. Confirm the applicable Copilot organization or verify that the intended subscription is personal with no sponsoring organization. See the non-invoking evidence below. Do not infer the context from the repository owner, a plan name, a generic model catalog, or static doctor output. |
 | Authorized usage limit | BLOCKED | The maintainer approved the advisory threshold and attempt limit below for planning. Record explicit authorization for live usage before GO; the advisory threshold is not a token, credit, or spend cap. |
+
+## Non-Invoking CLI Evidence
+
+On 2026-12-21, installed Copilot CLI `1.0.126-4` returned `gpt-6.2-sol` in both `session/new.models.availableModels` and the model configuration choices after a prompt-free ACP session initialization for this checkout. Only `initialize` and `session/new` were sent. The [documented CLI authentication precedence](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli) and a GitHub `GET /user` using the same effective credential identified the checked account as `jasonpanggit` on `github.com`. No model was selected or invoked.
+
+The ACP response did not identify a sponsoring organization or confirm a personal subscription. The [first-party Copilot settings page](https://github.com/settings/copilot) redirected the browser to sign-in. These results establish model listing for the checked CLI account, not the exact subscription context required for GO, live inference, quota, or model equivalence.
 
 ## Proposed Disposable Target
 
@@ -45,6 +51,6 @@ Proposed scope: after separate explicit maintainer authorization, confirm the si
 
 **GO condition:** Proceed only after the maintainer reviews the detailed plan and explicitly resolves and authorizes every listed readiness item above. All eight items must be resolved; partial authorization is not GO.
 
-Until that GO condition is met, do not perform implementation, live model calls, test-repository writes, issue creation, pull requests, merges, or Actions execution. No authorization, model-entitlement check, or repository write has been performed on the maintainer's behalf.
+Until that GO condition is met, do not perform implementation, live model calls, test-repository writes, issue creation, pull requests, merges, or Actions execution. The authorized read-only evidence check did not establish the full entitlement context or change the execution gate.
 
 Phase 1 local and document-only checks establish artifact content and structure only. They are not evidence of Copilot model entitlement, live CLI behavior, GitHub integration, repository policy, or merge capability.
