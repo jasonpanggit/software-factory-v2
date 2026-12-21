@@ -96,11 +96,19 @@ status: complete
 
 ## Deviations from Plan
 
-None — plan scope and outputs were followed. Acceptance-criteria wording was tightened after the planned validator identified literal-content mismatches; the validator then passed.
+### Auto-fixed Issues
+
+**1. [Rule 2 - Missing Critical] Restore GSD milestone progress tracking**
+- **Found during:** Plan completion state update
+- **Issue:** `STATE.md` named milestone `v1.0`, but `ROADMAP.md` had no matching milestone heading, so GSD initially skipped the progress update.
+- **Fix:** Added the `v1.0` milestone heading and reran the state progress update.
+- **Files modified:** `.planning/ROADMAP.md`, `.planning/STATE.md`
+- **Verification:** `state.update-progress` completed; `roadmap.update-plan-progress` reports the plan and summary counts as 1/1, with the phase pending verification.
+- **Committed in:** Follow-up metadata commit.
 
 ## Issues Encountered
 
-The planned document validators initially found mismatches between several criterion phrasings and their required substantive wording. The spec wording was corrected, and the full Task 1 and Task 2 validators passed on rerun.
+The planned document validators initially found mismatches between several criterion phrasings and their required substantive wording. The spec wording was corrected, and the full Task 1 and Task 2 validators passed on rerun. GSD progress tracking also initially skipped its update because the existing milestone name was missing from the roadmap headings; the mismatch was corrected and the update rerun.
 
 ## User Setup Required
 

@@ -4,6 +4,8 @@
 
 The v1.0 milestone proves one maintainer-nominated issue through a local Copilot CLI factory run against a separate disposable GitHub repository, with the target repository's checks, one independent code review, policy-permitted automatic merge, and a dashboard that reports persisted progress and actual outcomes. The current prototype and mocked tests are not proof of live behavior. The first phase is planning, specification, and validation-readiness only; implementation and all live model or target-repository activity are gated on explicit user review and authorization. GitHub Actions, issue-queue intake, and multi-controller/multi-job coordination remain v2 scope and are not phases in this roadmap.
 
+## Milestone: v1.0
+
 ## Phases
 
 **Phase Numbering:**
