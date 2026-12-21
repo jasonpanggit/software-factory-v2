@@ -1,3 +1,7 @@
+---
+last_mapped_commit: 93b39b156ff3c7f776901ed09d7b5dbede5510dd
+last_mapped_at: 2026-12-21
+---
 # Codebase Concerns
 
 **Analysis Date:** 2026-12-21
