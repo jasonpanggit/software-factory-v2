@@ -25,7 +25,9 @@ On 2026-12-21, installed Copilot CLI `1.0.126-4` returned `gpt-6.2-sol` in both 
 
 The ACP response did not identify a sponsoring organization or confirm a personal subscription. GitHub `GET /users/jasonpanggit` returned `type: User`, so `jasonpanggit` identifies the account, not a sponsoring organization.
 
-After sign-in, [GitHub Copilot settings](https://github.com/settings/copilot/features) for the same account reported an assigned Copilot Business seat. The intended personal subscription was not verified. Do not switch to the managed seat without the maintainer's explicit decision and confirmation of applicable policy and entitlement for the exact CLI context. The CLI model listing does not establish which organization sponsors this session, live inference, quota, or model equivalence.
+After sign-in, [GitHub Copilot settings](https://github.com/settings/copilot/features) for the same account reported an assigned Copilot Business seat and linked the seat's managing organization. Its account-level Features page displayed both `Copilot CLI` and `OpenAI GPT-6.2 Sol` as **Enabled**. The intended personal subscription was not verified. The maintainer authorized read-only checks of the linked organization, not use of its seat.
+
+The documented organization [seat and CLI settings](https://docs.github.com/rest/copilot/copilot-user-management) and [model-policy](https://docs.github.com/en/enterprise-cloud@latest/rest/copilot/copilot-model-policy-management) checks returned HTTP 404 and 403, respectively, with the current credential. These responses do not establish that the seat or policy is absent. Account-level settings and the CLI model listing do not independently establish the sponsoring policy context for this CLI session or permission to use that seat for the proposed proof. Obtain confirmation from an organization owner before resolving entitlement. Live inference, quota, and model equivalence remain unverified.
 
 ## Proposed Disposable Target
 
