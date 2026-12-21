@@ -27,6 +27,10 @@ For the two-scenario proof, the maintainer accepted planning around one operator
 
 The approved planning policy is to alert at 10 factory-started model invocations across both scenarios combined. Count each factory-started invocation, including failed ones. The alert is advisory; the run is limited to one failing-check attempt and one explicit retry of the same eligible issue, with no automatic reruns. If reliable per-job token or credit usage is unavailable, report it as unavailable. This does not verify subscription limits or authorize live usage.
 
+## Draft Setup-Only Authorization (Not Granted)
+
+Proposed scope: after separate explicit maintainer authorization, confirm the signed-in GitHub account owns the approved namespace and the proposed name is available, then create one empty public repository at `jasonpanggit/software-factory-v2-sandbox`. Stop on an account mismatch or if the name is taken. This would not authorize pushes, fixture files, issues, pull requests, Actions runs, model calls, policy changes, or Phase 2 work. No exception to the GO condition has been granted by approval of this draft.
+
 ## Locked Pipeline Decisions
 
 - **D-01:** Use a maintainer-supplied, pre-created issue number from a configured repository. Reusable issue-queue/label intake is excluded from v1; issue-queue intake remains deferred to v2.
