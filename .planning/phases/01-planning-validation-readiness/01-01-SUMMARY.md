@@ -11,7 +11,7 @@ provides:
 affects: [Phase 2, Phase 3]
 
 actuals:
-  tokens: 3187
+  tokens: 4025
   tasks: 2
   commits: 3
 
@@ -26,6 +26,7 @@ key-files:
     - specs/001-single-issue-pipeline/spec.md
     - specs/001-single-issue-pipeline/tasks.md
     - .planning/phases/01-planning-validation-readiness/01-READINESS.md
+    - .planning/phases/01-planning-validation-readiness/01-SECURITY.md
   modified: []
 
 key-decisions:
@@ -65,29 +66,31 @@ status: complete
 
 - **Duration:** Not tracked; the plan start time was not recorded.
 - **Started:** Not recorded.
-- **Completed:** 2026-12-21T05:07:51Z
+- **Completed:** 2026-12-21T05:10:54Z
 - **Tasks:** 2
-- **Files created:** 3
+- **Files created:** 4
 
 ## Accomplishments
 
 - Created a feature specification with AC-01 through AC-10, traceability to existing Phase 2/3 requirements, and explicit v1/v2 boundaries.
-- Created sequenced Spec Kit tasks with unique IDs, AC and requirement mappings, code/test convention pointers, and a readiness precondition on every future implementation or live-validation task.
+- Created sequenced Spec Kit tasks with unique IDs, AC and requirement mappings, code/test convention pointers, and readiness and package-install gates for future work.
 - Created a readiness record with eight separate BLOCKED items and an explicit maintainer-reviewed, all-items-authorized GO condition.
+- Verified all four planned security threats as mitigated, with no accepted risks.
 - Ran both planned local document validators and `gsd-tools verify.plan-structure`; all passed. These checks are not evidence of live Copilot entitlement or GitHub behavior.
 
 ## Task Commits
 
-1. **Task 1: Write the feature specification and gated implementation/validation tasks** — `b72e4aa`
+1. **Task 1: Write the feature specification and gated implementation/validation tasks** — `b72e4aa`, with dependency-gate follow-up `7f3bbff`
 2. **Task 2: Record blocked readiness and the explicit stop/go authorization gate** — `d3d9b92`
 
-**Plan metadata:** Recorded in the completion commit for this summary.
+**Plan and security metadata:** Plan completion `a0d37b1`; milestone progress repair `527fb9c`; summary reference update `f4c8873`; security register `7271533`.
 
 ## Files Created/Modified
 
 - `specs/001-single-issue-pipeline/spec.md` — ten acceptance criteria, project scope, and requirement traceability.
-- `specs/001-single-issue-pipeline/tasks.md` — five future implementation/validation tasks with task-level readiness gates.
+- `specs/001-single-issue-pipeline/tasks.md` — five future implementation/validation tasks with task-level readiness and package-install gates.
 - `.planning/phases/01-planning-validation-readiness/01-READINESS.md` — eight independent blockers and the no-action-until-GO boundary.
+- `.planning/phases/01-planning-validation-readiness/01-SECURITY.md` — phase threat register and evidence for four closed mitigations.
 
 ## Decisions Made
 
@@ -106,9 +109,19 @@ status: complete
 - **Verification:** `state.update-progress` completed; `roadmap.update-plan-progress` reports the plan and summary counts as 1/1, with the phase pending verification.
 - **Committed in:** `527fb9c`
 
+**2. [Rule 2 - Missing Critical] Carry the package-legitimacy gate into future tasks**
+- **Found during:** Phase security verification
+- **Issue:** The plan's package-install threat mitigation was not explicit in the future task list.
+- **Fix:** Documented that Phase 1 adds no packages and future external dependencies require package-legitimacy audit and blocking maintainer verification for `[ASSUMED]` or `[SUS]` packages.
+- **Files modified:** `specs/001-single-issue-pipeline/tasks.md`
+- **Verification:** A focused check confirmed the package-free statement and both future review requirements.
+- **Committed in:** `7f3bbff`
+
+**Total deviations:** 2 auto-fixed (2 missing critical). **Impact:** Both changes preserve the planned scope while making GSD progress and the planned dependency safeguard explicit.
+
 ## Issues Encountered
 
-The planned document validators initially found mismatches between several criterion phrasings and their required substantive wording. The spec wording was corrected, and the full Task 1 and Task 2 validators passed on rerun. GSD progress tracking also initially skipped its update because the existing milestone name was missing from the roadmap headings; the mismatch was corrected and the update rerun.
+The planned document validators initially found mismatches between several criterion phrasings and their required substantive wording. The spec wording was corrected, and the full Task 1 and Task 2 validators passed on rerun. GSD progress tracking initially skipped its update because the existing milestone name was missing from the roadmap headings; the mismatch was corrected and the update rerun.
 
 ## User Setup Required
 
