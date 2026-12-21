@@ -1,12 +1,19 @@
 ---
-gsd_state_version: '1.0'
+gsd_state_version: "1.0"
+milestone: v1.0
+current_phase: 1
+current_phase_name: Planning & Validation Readiness
 status: planning
+stopped_at: Phase 1 context gathered
+last_updated: "2026-12-21T04:41:28.548Z"
+last_activity: 2026-12-21
+last_activity_desc: Roadmap revised to deliver the pipeline and dashboard as one vertical MVP.
+state_head: df8201503e8bbabf05437ff300a5c9277bfb102d
 progress:
   total_phases: 3
   completed_phases: 0
   total_plans: 0
   completed_plans: 0
-  percent: 0
 ---
 
 # Project State
@@ -74,6 +81,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-21 11:46 +08:00
-Stopped at: Initial roadmap and state prepared; detailed planning and readiness work remain.
-Resume file: None
+Last session: 2026-12-21T04:41:28.529Z
+Stopped at: Phase 1 context gathered
+Resume file: .planning/phases/01-planning-validation-readiness/01-CONTEXT.md
