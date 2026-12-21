@@ -45,7 +45,7 @@ ACs: AC-01, AC-02, AC-03, AC-04, AC-06, AC-07
 Precondition: `.planning/phases/01-planning-validation-readiness/01-READINESS.md` is GO only after plan review and the maintainer has explicitly resolved and authorized every listed readiness item.
 
 - Carry only the maintainer-supplied issue through specification, build, and PR creation; refuse missing, closed, or otherwise ineligible issues without choosing another issue.
-- Refuse repeat processing unless the maintainer explicitly requests a retry.
+- Refuse repeat processing unless the maintainer explicitly requests a retry. Retry does not bypass issue eligibility or inherit the previous attempt's check or review verdicts.
 - Before any run, require authoritative non-invoking evidence identifying the active Copilot CLI account and organization and explicitly establishing candidate-model availability to that exact CLI context; record the source/reference. Do not infer availability from a model name, plan name, generic model catalog, or static doctor output. If the candidate is unavailable, stop before work and require explicit remapping and restart.
 - Use one model across model-calling roles and report the selected model without claiming unverified equivalence.
 
@@ -57,7 +57,7 @@ Precondition: `.planning/phases/01-planning-validation-readiness/01-READINESS.md
 
 - Run the authorized target repository's normal checks against the PR head SHA being merged and capture their actual result.
 - Run one independent code review using the same model in a distinct fresh invocation and clean reviewer context. Record its invocation ID, input manifest, and head SHA; exclude builder transcripts, commentary, and self-assessment from reviewer inputs.
-- Invalidate stale check/review results if the PR head changes. Permit merge only when current checks and review pass, all repository-required approvals are met, and authorized repository policy permits it; otherwise preserve a visible blocker.
+- Invalidate stale check/review results if the PR head changes. Automatically merge only the verified head when current checks and review pass, all repository-required approvals are met, and authorized repository policy permits it. Do not add a routine human approval step. Record GitHub's confirmed merge outcome, and report a visible blocker if the merge cannot proceed or cannot be confirmed.
 
 ### T003 — Persist pipeline evidence in the dashboard
 
@@ -68,13 +68,14 @@ Precondition: `.planning/phases/01-planning-validation-readiness/01-READINESS.md
 - Display persisted job progress, current stage, source issue and PR links, latest activity, blockers, available artifacts, and actual check, review, and merge outcomes.
 - Display usage only when a reliable per-job source exists; otherwise explicitly report “usage unavailable”.
 
-### T004 — Automate local success and failure-path checks
+### T004 — Build the automated validation runner and offline checks
 
 Type: implementation  
 ACs: AC-10  
 Precondition: `.planning/phases/01-planning-validation-readiness/01-READINESS.md` is GO only after plan review and the maintainer has explicitly resolved and authorized every listed readiness item.
 
 - Extend deterministic offline tests for successful progression and required-check failure blocking merge.
+- Implement `tests/live_validation.py` for both scenarios. Define a disposable-repository fixture whose normal required check fails deterministically on the first attempt and passes on retry without disabling or weakening repository protections. Keep the issue open and eligible after the first attempt; isolate the retry from the failed attempt's outstanding PR and verdicts so only the retry PR can merge.
 - Ensure output distinguishes PASS, FAIL, SKIP, and UNKNOWN; label mock/static results as offline evidence, not live validation.
 
 ### T005 — Validate both live outcomes on the authorized disposable repository
@@ -83,9 +84,8 @@ Type: live validation
 ACs: AC-08, AC-10  
 Precondition: `.planning/phases/01-planning-validation-readiness/01-READINESS.md` is GO only after plan review and the maintainer has explicitly resolved and authorized every listed readiness item.
 
-- On the authorized disposable target, observe one successful issue-to-PR/check/review/conditional-merge path and one failing-required-check path.
-- Use the future live entry point only after the complete readiness GO condition: `python3 tests/live_validation.py --issue N --scenario success`, then `python3 tests/live_validation.py --issue N --scenario failing-check --explicit-retry`. The second invocation explicitly retries the same issue.
-- Confirm the failing path does not merge and is visibly reported by the dashboard.
+- On the authorized disposable target, first run `python3 tests/live_validation.py --issue N --scenario failing-check`. Require evidence of a failed required check on that attempt's exact PR head SHA, an unmerged PR, and the dashboard's required-check failure. Intake rejection or an unexecuted check does not satisfy this scenario.
+- Only after the first scenario is verified and the same issue is confirmed still open and eligible, run `python3 tests/live_validation.py --issue N --scenario success --explicit-retry`. Verify that the retry PR passes normal checks and independent review on its own head, GitHub confirms the automatic merge, and the dashboard reports that result.
 - Record only observed results as PASS or FAIL; use SKIP or UNKNOWN where the live behavior could not be exercised or confirmed.
 
 The two live-validation invocations above are future gated commands and must not be run as part of Phase 1 documentation work.

@@ -14,6 +14,8 @@ uat_status: pending
 
 This follow-up checks the revised planning documents only. It does not execute product code or the future live-validation entry point.
 
+The table below records the original documentation follow-up. A subsequent frontier review found that the success-first sequence could close the issue before retry, that no task owned the live runner and failing-check fixture, and that merge eligibility did not require a confirmed merge. The spec and tasks now require failure first, explicit retry for success only while the same issue remains eligible, a deterministic fixture under normal repository protections, and a GitHub-confirmed automatic merge. The spec also distinguishes pre-GO entitlement evidence from later live CLI behavior. Neither manual checkpoint is marked passed.
+
 ## Corrected Documentation Gaps
 
 | Finding | Current documentation evidence | Result |

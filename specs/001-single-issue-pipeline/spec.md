@@ -35,15 +35,15 @@ AC-03: (D-03) Repeat processing of an issue is refused by default and proceeds o
 AC-04: (D-04) One model is assigned to every model-calling role; `gpt-6.2-sol` remains BLOCKED as a candidate until authoritative, non-invoking evidence identifies the active Copilot CLI account and organization and explicitly confirms availability to that exact CLI context. Record the evidence source/reference. Do not infer access from a model name, plan name, generic model catalog, or static doctor output.
 AC-05: (D-05) Independent code review uses the same model in a separate, fresh reviewer invocation. Record its distinct invocation ID, input manifest, and reviewed PR head SHA. Reviewer inputs contain no builder transcript, builder commentary, or builder self-assessment.
 AC-06: (D-06) If the candidate is unavailable, stop before work and require explicit remapping and restart, with no automatic substitute.
-AC-07: (D-07) The mapping is a functional candidate only, makes no equivalence claim for quality, latency, context size, or cost, and leaves entitlement and live behavior unverified until authorized validation.
-AC-08: The pipeline runs the target repository's normal checks and one independent code review against the exact PR head SHA being merged. Invalidate stale check or review results when that head changes; block merge until current results pass and all repository-required approvals are met.
+AC-07: (D-07) The mapping is a functional candidate only and makes no equivalence claim for quality, latency, context size, or cost. AC-04 requires non-invoking entitlement evidence before GO; actual CLI behavior remains unverified until authorized live validation.
+AC-08: The pipeline runs the target repository's normal checks and one independent code review against the exact PR head SHA being merged. Invalidate stale check or review results when that head changes. When current results pass, all repository-required approvals are met, and policy permits, the factory automatically merges that head without an additional routine human approval step and records GitHub's confirmed merge outcome. Otherwise it blocks merge and reports the reason.
 AC-09: The dashboard provides persisted progress and actual outcomes, including source issue and PR links, latest activity, blockers, and available artifacts. Report “usage unavailable” whenever no reliable per-job usage source exists.
 AC-10: Automated validation uses one future live entry point to exercise both the successful path and failing-required-check path, with honest PASS, FAIL, SKIP, and UNKNOWN outcomes. Run these invocations only after the complete readiness GO condition:
 ```sh
-python3 tests/live_validation.py --issue N --scenario success
-python3 tests/live_validation.py --issue N --scenario failing-check --explicit-retry
+python3 tests/live_validation.py --issue N --scenario failing-check
+python3 tests/live_validation.py --issue N --scenario success --explicit-retry
 ```
-The second invocation explicitly retries the same maintainer-supplied issue. A failing required check blocks merge and is visibly reported.
+The first invocation must observe a deterministic required-check failure on the first attempt's PR head SHA, an unmerged PR, and the dashboard's failure report. Intake rejection or a check that never ran is not a pass. Run the second invocation only after the first scenario is verified and the same issue is confirmed still open and eligible. Explicit retry permits repeat processing; it does not bypass eligibility. The success attempt must pass the normal checks and independent review and record the GitHub-confirmed merge and dashboard outcome.
 
 ## Requirement Traceability
 
@@ -66,4 +66,4 @@ Phase 1 has no product requirement IDs. Phase 2/3 mappings above preserve the ex
 
 ## Evidence Boundary
 
-Local tests can establish deterministic behavior and document structure only. Live Copilot entitlement, actual selected-model behavior, repository checks, review, merge, and dashboard outcomes require the separately authorized Phase 3 validation. Never report an unexecuted live scenario as passed. The candidate model remains BLOCKED without the exact-context non-invoking evidence above; document-only checks do not provide that evidence or authorize Phase 2 or Phase 3.
+Local tests can establish deterministic behavior and document structure only. The candidate model remains BLOCKED without the exact-context non-invoking entitlement evidence required before GO. Actual selected-model behavior, repository checks, review, merge, and dashboard outcomes require separately authorized Phase 3 live validation. Never report an unexecuted live scenario as passed. Document-only checks do not provide entitlement evidence or authorize Phase 2 or Phase 3.
