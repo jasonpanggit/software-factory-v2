@@ -39,7 +39,7 @@ Plans:
 **Goal**: As a maintainer, I want one eligible issue processed through the pipeline with dashboard visibility, so that I can observe a verified change before it is merged.
 **Mode**: mvp
 **Depends on**: Phase 1
-**Execution gate**: Do not begin implementation or live execution until Phase 1's detailed plan has been reviewed and the separate target repository, identities, permissions, repository policy, and usage limit have been resolved and explicitly authorized by the user.
+**Execution gate**: Do not begin implementation or live execution until Phase 1's detailed plan has been reviewed; every item in `.planning/phases/01-planning-validation-readiness/01-READINESS.md` has been resolved; authoritative, non-invoking evidence identifies the active Copilot CLI account and organization and explicitly confirms candidate-model availability to that exact CLI context; and the user has explicitly authorized the target repository, identities, permissions, repository policy, usage limit, and work. A model name, plan name, generic model catalog, or static doctor output is not entitlement evidence. Until all conditions are met, Phase 2 remains blocked and unauthorized.
 **Requirements**: PIPE-01, PIPE-02, PIPE-03, PIPE-04, PIPE-05, DASH-01, DASH-02, DASH-03, MODEL-01
 **Success Criteria** (what must be TRUE):
   1. A maintainer can nominate one eligible issue in the authorized target repository and identify the resulting factory job in the dashboard.
