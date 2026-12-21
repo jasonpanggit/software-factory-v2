@@ -19,6 +19,10 @@ The gated implementation and live-validation tasks are listed in `specs/001-sing
 | Copilot CLI model entitlement (active account and organization) | BLOCKED | Require authoritative, non-invoking evidence that identifies the active Copilot CLI account and organization and explicitly confirms candidate-model availability to that exact CLI context; record the source/reference. The candidate remains BLOCKED until that evidence is provided. Do not infer access from a model name, plan name, generic model catalog, or static doctor output. No entitlement evidence is recorded by this document-only task. |
 | Authorized usage limit | BLOCKED | Set an explicit maximum usage/cost limit and define the stop behavior when it is reached or cannot be measured. |
 
+## Proposed Disposable Target
+
+The maintainer accepted `jasonpanggit/software-factory-v2-sandbox` as the proposed public GitHub target for planning. It would contain synthetic fixtures only: no project code, credentials, or private logs. The repository has not been created or inspected. Accepting the proposal is not permission to create or write to the target, and does not resolve any readiness item.
+
 ## Locked Pipeline Decisions
 
 - **D-01:** Use a maintainer-supplied, pre-created issue number from a configured repository. Reusable issue-queue/label intake is excluded from v1; issue-queue intake remains deferred to v2.
