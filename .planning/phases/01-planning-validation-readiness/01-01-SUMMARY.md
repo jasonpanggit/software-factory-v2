@@ -83,7 +83,7 @@ status: complete
 1. **Task 1: Write the feature specification and gated implementation/validation tasks** — `b72e4aa`, with dependency-gate follow-up `7f3bbff`
 2. **Task 2: Record blocked readiness and the explicit stop/go authorization gate** — `d3d9b92`
 
-**Plan and security metadata:** Plan completion `a0d37b1`; milestone progress repair `527fb9c`; summary reference update `f4c8873`; security register `7271533`.
+**Plan and security metadata:** Plan completion `a0d37b1`; milestone progress repair `527fb9c`; summary reference update `f4c8873`; security register `7271533`; MVP goal alignment `7087ad0`.
 
 ## Files Created/Modified
 
