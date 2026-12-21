@@ -22,7 +22,7 @@ Phase 1 produces the detailed Spec Kit feature specification and implementation 
 - **D-04:** Use one model for every model-calling role in the first proof to reduce variables. `gpt-6.2-sol` is the named candidate, subject to confirming actual account and organization entitlement before any run.
 - **D-05:** The independent code review uses the same model in a separate, clean reviewer context. Independence for this proof means a distinct review context, not a different model.
 - **D-06:** If `gpt-6.2-sol` is unavailable, stop before work and require an explicit model remapping and restart. Do not automatically substitute another model.
-- **D-07:** The model mapping is a candidate functional assignment, not a claim of equivalent quality, latency, context size, or cost. Model entitlement and live behavior remain unverified until the authorized validation.
+- **D-07:** The model mapping is a candidate functional assignment, not a claim of equivalent quality, latency, context size, or cost. The readiness gate requires authoritative, non-invoking entitlement evidence for the exact CLI context before GO. Actual CLI behavior remains unverified until authorized live validation.
 
 ### The agent's Discretion
 No decisions were delegated to the agent during this discussion.

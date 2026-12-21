@@ -27,7 +27,7 @@ The gated implementation and live-validation tasks are listed in `specs/001-sing
 - **D-04:** Use one model for every model-calling role. `gpt-6.2-sol` is a candidate only, pending account and organization entitlement confirmation.
 - **D-05:** The independent code review uses the same model in a separate, clean reviewer context.
 - **D-06:** If the candidate is unavailable, stop before work and require explicit model remapping and restart; do not automatically substitute another model.
-- **D-07:** The mapping is a functional candidate assignment only. It makes no claim of equivalent quality, latency, context size, or cost; entitlement and live behavior remain unverified until authorized validation.
+- **D-07:** The mapping is a functional candidate assignment only, not a claim of equivalent quality, latency, context size, or cost. Authoritative, non-invoking entitlement evidence for the exact CLI context is required before GO; without it, readiness remains BLOCKED. Actual CLI behavior remains unverified until authorized live validation.
 
 ## Stop/Go Boundary
 

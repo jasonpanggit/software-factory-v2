@@ -86,6 +86,7 @@ Precondition: `.planning/phases/01-planning-validation-readiness/01-READINESS.md
 
 - On the authorized disposable target, first run `python3 tests/live_validation.py --issue N --scenario failing-check`. Require evidence of a failed required check on that attempt's exact PR head SHA, an unmerged PR, and the dashboard's required-check failure. Intake rejection or an unexecuted check does not satisfy this scenario.
 - Only after the first scenario is verified and the same issue is confirmed still open and eligible, run `python3 tests/live_validation.py --issue N --scenario success --explicit-retry`. Verify that the retry PR passes normal checks and independent review on its own head, GitHub confirms the automatic merge, and the dashboard reports that result.
+- Record both PR identities and their evaluated head SHAs. After the retry, recheck both GitHub outcomes: the first PR must still be unmerged and only the retry PR may have merged.
 - Record only observed results as PASS or FAIL; use SKIP or UNKNOWN where the live behavior could not be exercised or confirmed.
 
 The two live-validation invocations above are future gated commands and must not be run as part of Phase 1 documentation work.
