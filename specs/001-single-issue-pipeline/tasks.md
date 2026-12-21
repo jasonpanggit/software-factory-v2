@@ -76,6 +76,7 @@ Precondition: `.planning/phases/01-planning-validation-readiness/01-READINESS.md
 
 - Extend deterministic offline tests for successful progression and required-check failure blocking merge.
 - Implement `tests/live_validation.py` for both scenarios. Define a disposable-repository fixture whose normal required check fails deterministically on the first attempt and passes on retry without disabling or weakening repository protections. Keep the issue open and eligible after the first attempt; isolate the retry from the failed attempt's outstanding PR and verdicts so only the retry PR can merge.
+- Count factory-started model invocations, including failed ones, across both attempts and report the advisory alert at 10. Enforce one failing-check attempt and one explicit retry with no automatic reruns. Report token or credit usage as unavailable when it cannot be measured reliably.
 - Ensure output distinguishes PASS, FAIL, SKIP, and UNKNOWN; label mock/static results as offline evidence, not live validation.
 
 ### T005 — Validate both live outcomes on the authorized disposable repository

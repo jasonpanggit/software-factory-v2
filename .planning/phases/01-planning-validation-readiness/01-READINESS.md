@@ -17,13 +17,15 @@ The gated implementation and live-validation tasks are listed in `specs/001-sing
 | Permissions | BLOCKED | Confirm the exact repository and account permissions required and granted for issue, branch, pull request, checks, review, and merge operations. |
 | Repository protections and policy (including merge authority) | BLOCKED | Record required status checks, review rules, merge method, and whether repository policy grants authority for conditional automatic merge. |
 | Copilot CLI model entitlement (active account and organization) | BLOCKED | Require authoritative, non-invoking evidence that identifies the active Copilot CLI account and organization and explicitly confirms candidate-model availability to that exact CLI context; record the source/reference. The candidate remains BLOCKED until that evidence is provided. Do not infer access from a model name, plan name, generic model catalog, or static doctor output. No entitlement evidence is recorded by this document-only task. |
-| Authorized usage limit | BLOCKED | Set an explicit maximum usage/cost limit and define the stop behavior when it is reached or cannot be measured. |
+| Authorized usage limit | BLOCKED | The maintainer approved the advisory threshold and attempt limit below for planning. Record explicit authorization for live usage before GO; the advisory threshold is not a token, credit, or spend cap. |
 
 ## Proposed Disposable Target
 
 The maintainer accepted `jasonpanggit/software-factory-v2-sandbox` as the proposed public GitHub target for planning. It would contain synthetic fixtures only: no project code, credentials, or private logs. The repository has not been created or inspected. Accepting the proposal is not permission to create or write to the target, and does not resolve any readiness item.
 
-For the two-scenario proof, the maintainer accepted planning around one operator account and a separate reviewer context. Use a separate GitHub reviewer identity only if repository policy requires one. Keep required checks and merge protections enabled, and stop if usage cannot be measured reliably against an approved cap. The actual accounts, permissions, policy, and numeric usage cap are not approved or verified.
+For the two-scenario proof, the maintainer accepted planning around one operator account and a separate reviewer context. Use a separate GitHub reviewer identity only if repository policy requires one. Keep required checks and merge protections enabled. The actual accounts, permissions, and repository policy are not approved or verified.
+
+The approved planning policy is to alert at 10 factory-started model invocations across both scenarios combined. Count each factory-started invocation, including failed ones. The alert is advisory; the run is limited to one failing-check attempt and one explicit retry of the same eligible issue, with no automatic reruns. If reliable per-job token or credit usage is unavailable, report it as unavailable. This does not verify subscription limits or authorize live usage.
 
 ## Locked Pipeline Decisions
 
