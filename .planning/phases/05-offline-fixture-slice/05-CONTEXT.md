@@ -17,20 +17,20 @@ The deliverable is the offline fixture slice and its outcome reporting. Dashboar
 ## Implementation Decisions
 
 ### Nomination and eligibility
-- D-01: Accept only a newly created exact `/factory run` comment on the target issue, attributed to the actor from event provenance; labels are discovery-only. Reject a comment when `issue.pull_request` is present.
-- D-02: Require both current repository write/maintain/admin permission and configured allowlist membership; uncertainty denies.
-- D-03: Unauthorized attempts produce only a bounded local audit rejection, never an issue denial comment.
-- D-04: Deduplicate active nominations by durable request identity. A terminal job requires a fresh eligible comment. Edits and deletions do not authorize a new request.
+- **D-01:** Accept only a newly created exact `/factory run` comment on the target issue, attributed to the actor from event provenance; labels are discovery-only. Reject a comment when `issue.pull_request` is present.
+- **D-02:** Require both current repository write/maintain/admin permission and configured allowlist membership; uncertainty denies.
+- **D-03:** Unauthorized attempts produce only a bounded local audit rejection, never an issue denial comment.
+- **D-04:** Deduplicate active nominations by durable request identity. A terminal job requires a fresh eligible comment. Edits and deletions do not authorize a new request.
 
 ### Permission loss and controller recovery
-- D-05: Re-check eligibility before every protected effect. On loss, pause future effects and reconcile dispatched operations.
-- D-06: Resume the same job from its last confirmed step only after a fresh eligible nomination and confirmed outcomes for all in-flight operations. Otherwise remain paused with UNKNOWN; an effect whose permission cannot be bound stays blocked.
-- D-07: State revision/CAS, timeout, lease age, heartbeat loss, and Actions concurrency are not external-effect fences or takeover authority. Do not blindly cancel or replay ambiguous effects. Enforce at-most-one controller, bounded concurrency defaulting to one, deferral without mutation, late-write quarantine, explicit genesis/divergence, and wake-up-only hints without authority.
+- **D-05:** Re-check eligibility before every protected effect. On loss, pause future effects and reconcile dispatched operations.
+- **D-06:** Resume the same job from its last confirmed step only after a fresh eligible nomination and confirmed outcomes for all in-flight operations. Otherwise remain paused with UNKNOWN; an effect whose permission cannot be bound stays blocked.
+- **D-07:** State revision/CAS, timeout, lease age, heartbeat loss, and Actions concurrency are not external-effect fences or takeover authority. Do not blindly cancel or replay ambiguous effects. Enforce at-most-one controller, bounded concurrency defaulting to one, deferral without mutation, late-write quarantine, explicit genesis/divergence, and wake-up-only hints without authority.
 
 ### Projection and truthful fixture outcomes
-- D-08: A heartbeat no more than five minutes old is live; older is STALE; absent is UNKNOWN.
-- D-09: Preserve last-known stage; stale or missing heartbeat does not imply failure/completion or permit takeover/replay.
-- D-10: Keep source-refresh age distinct from heartbeat age; source older than five minutes is stale even when cached heartbeat is recent.
+- **D-08:** A heartbeat no more than five minutes old is live; older is STALE; absent is UNKNOWN.
+- **D-09:** Preserve last-known stage; stale or missing heartbeat does not imply failure/completion or permit takeover/replay.
+- **D-10:** Keep source-refresh age distinct from heartbeat age; source older than five minutes is stale even when cached heartbeat is recent.
 - Each fixture scenario in the Phase 04 specification has its own PASS/FAIL/SKIP/UNKNOWN result; unrun, ambiguous, or skipped cases are never PASS.
 - Test the v0.1 regression suite with v0.2 inactive and ensure its issue-comment routing remains unchanged.
 
