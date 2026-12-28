@@ -13,6 +13,7 @@ from http.client import HTTPException
 from pathlib import Path
 
 from _dashboard_proof import capture_ui_snapshot, dashboard_asset, observe_checkpoint
+from _effect_checkpoint import effect_checkpoint
 from _intake_admission import (accepted_intake, active_action, check_action, identity as intake_identity, staged_run)
 from _nominated_evidence import ConfirmedMismatch
 from _nominated_git_guard import action_binding, scope as git_guard_scope
@@ -429,6 +430,11 @@ def check_launch_boundary(root, operation, stage, *, job_id=None, approval=None,
         require(all(current.get(key) == action["context"].get(key)
                     for key in ("job", "branch", "head", "git_head", "git_branch", "git_base")),
                 "role launch changed the assigned branch or head")
+    if operation in ROLES and stage in {"before-role", "after-role"}:
+        # Per-effect checkpoint around the role launch (AC-305). A no-op for a job without the
+        # nomination marker; for a bound job it refuses before the launch, and after the launch
+        # records the launch UNKNOWN (never gated) when the nomination was lost during it.
+        effect_checkpoint(job, "launch", digest, "before" if stage == "before-role" else "after")
     return _local_risk_worktree(root, run, grant, must_exist=operation in
                                 {"spec-writer", "builder", "reviewer-code", "approver"})
 
