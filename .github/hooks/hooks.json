@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "hooks": {
+    "agentStop": [
+      {
+        "type": "command",
+        "bash": "bash scripts/factory-python.sh .github/hooks/agent-stop.py",
+        "timeoutSec": 600
+      }
+    ]
+  }
+}

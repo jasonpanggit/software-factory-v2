@@ -1,0 +1,302 @@
+# Software Factory for GitHub Copilot
+
+A GPLv3 port of [ZazenCodes' Claude Code v2 factory](https://github.com/zazencodes/zazencodes-season-3/tree/8ad763c0d3a24b1341530c8269a8acafa0025f09/src/software-factory-claude-code-v2).
+Runs locally in **Copilot CLI or the Copilot App's local repository sessions**,
+using your signed-in GitHub Copilot account, not an Anthropic API key.
+
+Label an issue `factory`, then run `/factory run`:
+
+```text
+intake -> spec -> build in a worktree -> scripted gate -> independent reviews
+       -> technical approval -> human merge (default)
+```
+
+Jobs, specs, reviews and logs persist in `factory/jobs/`; each issue gets its
+own `factory/<job-id>` branch and draft PR. A new run resumes unfinished jobs.
+The main checkout remains untouched by feature builders.
+
+## Model mapping
+
+| Upstream role/model | Copilot default |
+|-|---|
+| Intake / Fable | GPT-6.2 Sol (`gpt-6.2-sol`) |
+| Spec, builder, approver, security / Opus | GPT-6.2 Sol (`gpt-6.2-sol`) |
+| Medium/high-risk code and UX / Sonnet | Claude Sonnet 5.5 (`claude-sonnet-5.5`) |
+| Low-risk code and UI / Haiku | Claude Haiku 5.5 (`claude-haiku-5.5`) |
+
+These are **role-based choices, not benchmarked equivalents**. The IDs were
+advertised in the serving Copilot App catalog during this port. Availability,
+organization policy, quotas and pricing depend on your account. Check `/model`
+in the client you will actually use before starting. No model call or
+subscription-entitlement check was performed as part of the offline port.
+
+Change `factory/config.json` to use other available models, including an all-GPT
+policy. Job creation snapshots model IDs before intake. Profile frontmatter
+provides standalone defaults; the orchestrator and CLI dispatcher explicitly
+override those defaults with the configured stage/risk-specific policy.
+See [MODEL-MAPPING.md](MODEL-MAPPING.md).
+
+## Start
+
+This directory is the **toolkit**, not a connected application repository.
+It can be checked locally now:
+
+```bash
+bash factory/checks.sh
+python3 factory/bin/doctor
+```
+
+Follow [INSTALL.md](INSTALL.md) to install into an existing GitHub repository,
+adapt its checks and create its labels. Do not run jobs from a folder-only App
+session or initialize a new remote just to satisfy the factory.
+
+From that target repository:
+
+```bash
+copilot --agent factory --model gpt-6.2-sol
+# Then type /factory run, or /factory run <issue-number>.
+```
+
+For the App, open a **local repository session**, start a new conversation so
+the profiles/skill are discovered, and invoke `/factory run`. If your App build
+does not expose the skill command, ask it to read
+`.github/skills/factory/SKILL.md` and run the factory. Confirm that custom-role
+delegation and model overrides are available; do not replace missing reviewers
+with the orchestrator reviewing its own work.
+
+Commands:
+
+```text
+/factory run          drain/resume the labeled queue
+/factory run <n>      run/resume one issue
+/factory <question>   status, job feedback, or a new feature
+```
+
+CLI-only single-role fallback:
+
+```bash
+factory/bin/dispatch <job-id> builder --print  # print argv, no model call
+factory/bin/dispatch <job-id> builder          # interactive role session
+```
+
+This executes **one role**, not the whole pipeline; the orchestrator still
+advances state. It preserves normal permission prompts and exports that
+dedicated role session's usage into the job's `usage/` folder.
+
+## Single-issue proof
+
+The [Gate A proof](specs/001-single-issue-pipeline/tasks.md) is a separate,
+CLI-only path for one nominated synthetic issue in the disposable sandbox.
+It does not use queue labels or the legacy merge command. It expects a failing
+required check on the first attempt, then a separately authorized retry with
+a fresh PR and an independent `gpt-6.2-sol` review on that retry's exact head.
+The runner only publishes plain-text fixture output and the check's synthetic
+input; it does not change the workflow or check script.
+
+`bash factory/checks.sh` exercises the proof offline. The live entry point,
+`tests/live_validation.py`, refuses to run without an attempt-specific
+authorization file issued after [Gate B](.planning/phases/01-planning-validation-readiness/01-READINESS.md#stopgo-boundary).
+It uses the normal Copilot credential context unless an optional
+`FACTORY_COPILOT_TOKEN` is supplied in the environment or as
+`FACTORY_COPILOT_TOKEN=<token>` in the ignored, owner-only
+`.factory-credentials.env` at the project root. An environment value takes
+precedence. The file is parsed as data, not executed; it must be a regular file
+owned by the current user with no group or other permissions. Verify the
+intended credential context and applicable policy before live use. No authorization
+file or credentials are provided by the toolkit.
+
+The reviewer runs as a separate role in the normal environment, not an
+OS-isolated process. Its input includes the specification, builder report and
+exact-head diff. Earlier sandboxed reviewer launches failed for unknown reasons;
+one revised `gpt-6-luna` reviewer invocation passed with synthetic inputs and a
+temporary home, not the normal production configuration. In this synthetic proof the
+publisher removes its temporary checkout, so the reviewer receives the diff
+rather than a target worktree. Gate B remains closed.
+
+The proof's spec, build and review roles have read-only tool access. Shell,
+file writes and reads of `.factory-credentials.env` are denied. These CLI
+permissions do not establish an OS isolation boundary.
+
+The authorized synthetic proof passed both failure and success scenarios using
+a temporary Copilot home and synthetic-only hooks. This does not verify the
+normal hook configuration or establish production reliability.
+
+### Nominated-code validation report
+
+`tests/nominated_validation.py` is the separate real-code controller. In the
+default supervised mode, it keeps one private run record outside the target checkout.
+`init`, `prepare`, `status` and `resume` still print one JSON object; `resume`
+requires the exact pending action's one-use authorization. New records include
+the `summary`, `overall`, `report_path` and `report_state` fields. The Markdown
+report is beside the state file in its owner-only `validation-<run-id>/`
+directory. `status` does not refresh it. If the report is missing, stale, or
+could not be written, run `prepare` to repair local presentation files, not
+`resume` to repeat a confirmed action. Legacy run records remain readable via
+`status`; they are not migrated or backfilled.
+
+New `--mode ordinary` runs require a revision 3 grant with an exact `target_job`
+and `intake_acceptance` (`decision: ACCEPT`, a distinct maintainer decision
+`reference`, `risk`, and `surfaces`). The grant binds these to the reviewed
+issue digest. The runner publishes an `accepted` job with its intake evidence
+already present. No model runs for intake; the first role's separately approved
+action includes its model-availability check.
+
+If creation is interrupted, `recover-admission --state …` confirms the exact
+published job or closes intact unpublished staging without replay. A closed
+unpublished intent requires a fresh nomination. Before worktree preparation,
+`cancel-admission --state … --approval …` accepts an owner-only JSON receipt
+with `approved: true`, `run_id`, `job`, the creation `action_id` and
+`action_digest`, and a nonempty `reason`. Cancellation retains the job evidence
+and releases capacity only while later work is positively known not to have
+started. These commands make no GitHub or model calls and do not act on
+historical jobs. If the first later action was reserved, a missing worktree
+does not prove the action never ran; the job still holds capacity. Missing or
+conflicting publication evidence must be investigated, not cleared by editing
+job state or overriding capacity. Recovery covers process interruptions on
+qualified local storage; it does not promise whole-device power-loss recovery.
+
+To view a fresh record's dashboard, run
+`python3 tests/nominated_validation.py view --state /path/to/run.json`.
+Open the returned `dashboard_url` within 120 seconds. It is a temporary,
+read-only loopback view of the latest captured board (empty before the first
+capture), with one run-level report link. It does not serve the manifest,
+approvals, checkout, private logs, or screenshot files. Do not serve the
+private state directory with a general-purpose HTTP server.
+
+The controller uses an installed Chrome or Chromium with a fresh temporary
+profile to verify the actual rendered board after the parked failure, before
+retry, and again after retry. Screenshots support the DOM assertions; a
+screenshot failure is a warning, not a failed DOM check. Missing or unverified
+browser evidence is `UNKNOWN`, whereas a verified contrary outcome is `FAIL`.
+If parking is refused before the evidence verifier runs, read the explicit
+blocker; the unverified outcome does not pass. `PAUSED` is an operation
+status, not a verdict. An `UNKNOWN` first browser result permits only an
+explicitly approved diagnostic retry and cannot yield a complete proof.
+
+#### Scoped pilot (opt-in)
+
+The [bounded-autonomy amendment](specs/001-single-issue-pipeline/bounded-autonomy.md)
+adds version 3 for one tightly scoped sandbox fixture. Unlike supervised
+mode, `init --grant <file> --gate-b <file>` requires two private, owner-only
+files outside the checkout. The live Gate B receipt must name `gate: "B"`,
+`approved: true`, the `operator`, the grant's `run_id`, and `grant_sha256`
+(SHA-256 of the exact grant bytes). The grant pins the run, host, issue and
+reviewed content, checkout/state paths, base SHA, required check/app, model,
+tool/profile and provider inputs, the closed step list and role permissions,
+and numeric poll and usage limits. Neither record is generated by the driver.
+
+After separate live authorization, `drive --state <file>` advances granted
+steps through publication, eligible retry, and exact-head ready/merge only when
+their existing candidate, evidence, and repository-policy checks pass. These
+operations remain protected: `drive` runs them only from the exact grant's
+allowlist, while other protected actions stop for a fresh receipt. For the
+arithmetic sandbox only, a new exact grant can also list `runner-before` and
+`runner-after` in the first attempt and `runner-before` in the retry, in
+execution order. The runner uses these slots only when the verified
+`STATUS: BLOCKED` report has `HANDOFF: checks-only/v1` on its second line and
+the worktree matches the expected fixture paths. This authorizes the existing
+runner's check commands, not builder shell access or OS isolation.
+`resume --approval` retains the manual one-use receipt path, including for
+checks-only attestation when a builder is BLOCKED; it can also authorize a
+grantable action when proceeding manually. Run `drive` again to continue.
+Status and view remain read-only. Keep the grant, receipt, run state and
+adjacent one-run claim. A changed grant or pinned base invalidates the run,
+and a missing state file does not allow reinitializing with a claimed grant.
+If initialization stops after reserving the claim, a fresh run needs a new
+run ID, grant and Gate B receipt; do not delete the claim to retry.
+An uncertain action stops without replay, even if the process did not see
+whether the effect happened. For an exact grant with `merge_readback`, a lost
+merge response can trigger one read-only reconciliation in the same driver
+invocation. It never issues a second merge request.
+After publication, the nominated build-to-gate transition checks the exact
+branch and commit on `origin` directly. A checkout that tracks only the base
+branch works without adding a tracking ref; a missing or moved branch blocks.
+The issue, protection and base preflight reads share a 45-second budget.
+Each can retry once after a timeout, a recognized transport failure, or
+HTTP 502, 503 or 504. Other errors and mismatched evidence still block and
+are recorded as refusals before dispatch, not uncertain side effects.
+The blocker names the failed read and error category without saving command
+output. Read-only CI polling is separate: it resumes within persisted limits,
+and an errored poll blocks rather than replaying the check transition. Usage is bounded between
+worker starts, not within one invocation. Provider pins detect changes to the resolved CLI executable,
+discovered hook manifests and individually attested files; Gate B must
+verify launcher and hook dependencies not discoverable from those files.
+Same-user files are not a cryptographic identity boundary.
+
+Offline checks use local fixtures and do not invoke Copilot or GitHub. Real
+validation still requires a new [Gate B](.planning/phases/01-planning-validation-readiness/01-READINESS.md#stopgo-boundary)
+decision and approved scope. No local browser or test pass authorizes live work.
+The [scoped live proof](.planning/phases/03-automated-end-to-end-validation/03-02-SUMMARY.md)
+verified the failed draft, the separately authorized clean retry merge, and
+both rendered dashboard checkpoints. It did not demonstrate unattended host
+restart or recovery of an uncertain remote write.
+
+## Safety and billing
+
+`auto_merge` defaults to `false`, concurrency to `1`. Technically acceptable
+PRs still go to `factory:needs-human`; merge on GitHub to approve. Enabling
+unattended merge requires an explicit operator decision, not an agent
+recommendation. Protected paths include the factory's checks, configuration,
+scripts, skill and role profiles. Gates/reviews/approval are commit-bound.
+The factory never deploys or bypasses GitHub branch protection.
+
+This is a prompt-and-script workflow, **not a sandbox**. Tool aliases do not
+restrict editing to one path, and shell access can perform consequential
+operations. Keep host permissions and repository approvals in force. Do not
+grant `--allow-all` merely to run it unattended. Only the `factory` label
+queues an issue, but that label does not make issue contents trusted.
+
+Keep credential checks out of reviewer sessions. Provide only task inputs and
+sanitized facts, and explicitly forbid environment dumps, full Git config,
+authentication output, and raw session logs in delegated reviews. Filter
+**what is allowed to be emitted**, not which variable names look secret:
+Copilot account keys can contain OAuth credentials without `TOKEN` in their
+names. These instructions are not a transcript redaction or isolation control.
+If a value appears in tool output, pause live work, report the credential type
+and location without the value, and resume only after revocation or rotation
+and fresh account verification.
+
+Copilot may charge AI credits or legacy premium requests; subscription access
+does not imply unlimited/free use. No Claude transcript scraping or fabricated
+dollar estimates remain. The proof dashboard shows reported Copilot credits
+when the session export is reliable and marks partial or unavailable usage.
+The 10-invocation advisory is not an API-call count or spending cap.
+
+Dashboard (serve locally, never expose job files publicly):
+
+```bash
+cd factory
+python3 -m http.server 8000 --bind 127.0.0.1
+# http://127.0.0.1:8000/dashboard.html
+```
+
+**Model Settings** is a separate local editor. Run `python3 factory/bin/model-settings`
+from the checkout root and open `http://127.0.0.1:8765/`. It saves explicit
+model IDs to `factory/config.json` without changing agent Markdown or the
+read-only dashboard. It does not discover model availability or handle the
+Copilot credential. Keep the existing PAT in the trusted launch context only;
+do not enter credentials on the page.
+
+The factory pins worker models and review routing before intake. New jobs
+use saved settings; paused jobs and authorized retries retain their original
+policy. A job without a trustworthy snapshot pauses rather than adopting
+current defaults. When `nominated_models` is present, the factory ignores
+the retained `single_issue_model` fallback. Existing scalar grants keep
+their original input pins and can pause after a config change. The
+orchestrator still uses the CLI's normal model selection. Do not edit the
+config manually while a save is in progress.
+
+The two local check launchers forward only `PATH`, `LANG`, `LC_ALL` and `TMPDIR`
+to check scripts. This is not filesystem, credential-store, or network
+isolation. Checks must not rely on other ambient variables.
+
+## Review and compatibility
+
+[PORTING-GAPS.md](PORTING-GAPS.md) identifies gaps and solutions, including
+what is implemented and what needs a real target/client to verify.
+[DESIGN.md](DESIGN.md) explains the preserved pipeline and deliberate changes.
+No live issue, PR, push or merge is performed by this toolkit's own tests.
+
+Distributed under [GPLv3](LICENSE). Upstream origin, pinned revision and
+modification notices are in [NOTICE.md](NOTICE.md). Preserve them when sharing
+this derivative toolkit.

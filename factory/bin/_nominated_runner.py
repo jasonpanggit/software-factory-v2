@@ -1,0 +1,1060 @@
+"""Persistence boundary for a supervised nominated-validation action."""
+
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import nullcontext
+from datetime import datetime, timezone
+from http.client import HTTPException
+from pathlib import Path
+
+from _dashboard_proof import capture_ui_snapshot, dashboard_asset, observe_checkpoint
+from _intake_admission import (accepted_intake, active_action, check_action, identity as intake_identity, staged_run)
+from _nominated_evidence import ConfirmedMismatch
+from _nominated_git_guard import action_binding, scope as git_guard_scope
+from _nominated_grant import (PROTECTED, STEPS, capabilities, check_candidate, check_context, check_role_budget,
+                              check_preflight, check_slot, checks_only, covers, fresh_create_scope,
+                              provider_context, read_scope, reject_spent_create_attempt,
+                              _selected_source_paths)
+from _nominated_remote import read_interrupted_merge, sample_pending_check
+from _nominated_usage import report_usage
+from _nominated_validation import (ORDINARY_APPROVALS, ORDINARY_LOCAL, ORDINARY_READBACK,
+                                   ROLES, child_approval, context, current_job, execute_command, next_operation, ordinary_steps,
+                                   ordinary_decisions, validate_authorization)
+from _proof import evidence_digest
+from _validation_report import (checkpoint_action, checkpoint_verdict, checkpoints_for, expected_cards,
+                                persist_screenshot, refresh_report, verdicts)
+from _validation_state import (ACCEPTED_HOOKS, DECISION_REF, HOOK_MODES, ORDINARY, RUN_ID, PreDispatchRefused,
+                               ValidationError, begin, finish,
+                               locked_run, matching_model_binding, open_directory, protected_checkout, propose, read_run,
+                               read_regular, require, require_unprotected_run, save_run, write_private)
+from _worktree import WorktreeError, git, names, text
+
+PROOF_ERRORS = (OSError, ValueError, ValidationError, subprocess.TimeoutExpired, HTTPException)
+
+
+class UncertainAction(ValidationError):
+    """The uncertain outcome was saved and published."""
+
+
+class LaunchAlreadyReserved(ValidationError):
+    """A prior reservation may represent a launch with unknown effects."""
+
+
+def _publish(path, root, run, report_error):
+    observed_changed = False
+    if run.get("mode") == ORDINARY:
+        row = run["scenarios"][ORDINARY]
+        job = current_job(root, run) or {}
+        candidate = job.get("candidate") or {}
+        state = candidate.get("publication", "absent")
+        require(state in {"absent", "not-started", "push-started", "pr-started", "confirmed"},
+                "ordinary publication state is invalid")
+        observed = {"job": job.get("id"), "head": candidate.get("head"), "base": candidate.get("base"),
+                    "pr": job.get("pr"), "check": run["check"], "publication_state": state,
+                    "publication": ("confirmed" if state == "confirmed" else
+                                    "uncertain" if state in {"push-started", "pr-started"} else "not-started"),
+                    "merge_state": candidate.get("merge")}
+        if staged_run(run):
+            observed["intake"] = {
+                "source": "maintainer" if job else None,
+                "state": (job.get("admission") or {}).get("effect"),
+                "recovery": (run.get("intake_recovery") or {}).get("result"),
+            }
+        if job.get("remote_gate") == "PASS" and any(
+                item.get("operation") == "remote-check" and item.get("outcome") == "confirmed"
+                and (item.get("context") or {}).get("head") == candidate.get("head")
+                for item in run["history"]):
+            observed["remote_check"] = "PASS"
+        observed_changed = row.get("observed") != observed
+        row["observed"] = observed
+    try:
+        usage = report_usage(root, run)
+    except (OSError, ValidationError):
+        usage = None
+    try:
+        if observed_changed or usage != run["presentation"]["usage"]:
+            run["presentation"]["usage"] = usage
+            save_run(path, run)
+        refresh_report(path, run)
+    except (OSError, ValidationError):
+        if report_error is not None:
+            report_error()
+        else:
+            raise ValidationError("report write failed; use local prepare to repair") from None
+
+
+def _record_observation(path, run, record, result):
+    require(result.get("result") in ("PASS", "FAIL", "UNKNOWN"), "invalid browser proof result")
+    for key in ("result", "observed", "reason", "warning"):
+        if key in result:
+            record[key] = result[key]
+    if "png" in result:
+        try:
+            record["screenshot"] = persist_screenshot(path, run, record, result["png"])
+        except (OSError, ValidationError):
+            record["warning"] = "screenshot-unavailable"
+    record["state"] = "recorded"
+    record["observed_at"] = datetime.now(timezone.utc).isoformat()
+    _, run["dashboard"], _ = verdicts(run)
+    save_run(path, run)
+
+
+def settle_checkpoint(path, root, run, which, observer):
+    record = run["presentation"]["checkpoints"].get(which)
+    if not checkpoint_action(run, which, record) or record["state"] == "recorded":
+        return False
+    if (len(run["history"]) != record["sequence"] or run.get("active")
+            or run.get("pending") or record["observation_attempts"] >= 2):
+        _record_observation(path, run, record, {"result": "UNKNOWN",
+                                              "reason": "observation-interrupted"})
+        return True
+
+    if record["state"] == "pending":
+        try:
+            record["expected"] = expected_cards(run, which)
+            record["ui_snapshot"] = capture_ui_snapshot(root, run, which)
+            record["dashboard_digest"] = hashlib.sha256(dashboard_asset()).hexdigest()
+        except PROOF_ERRORS:
+            _record_observation(path, run, record, {"result": "UNKNOWN",
+                                                  "reason": "dashboard-input-unavailable"})
+            return True
+    else:
+        try:
+            current = hashlib.sha256(dashboard_asset()).hexdigest()
+        except PROOF_ERRORS:
+            current = None
+        if not current or current != record.get("dashboard_digest") or not record.get("ui_snapshot"):
+            _record_observation(path, run, record, {"result": "UNKNOWN",
+                                                  "reason": "dashboard-snapshot-stale"})
+            return True
+    record["state"] = "attempting"
+    record["observation_attempts"] += 1
+    save_run(path, run)
+    try:
+        result = observer(run, record)
+    except PROOF_ERRORS:
+        result = {"result": "UNKNOWN", "reason": "dashboard-observation-unavailable"}
+    _record_observation(path, run, record, result)
+    return True
+
+
+def _retry_binding(run):
+    record = run["presentation"]["checkpoints"].get("first")
+    require(run["scenarios"]["failing-check"]["result"] == "PASS"
+            and checkpoint_action(run, "first", record)
+            and record.get("state") == "recorded"
+            and record["sequence"] == len(run["history"]),
+            "a confirmed first attempt and its pre-retry dashboard disposition are required")
+    result = checkpoint_verdict(run, "first")
+    require(record.get("result") == result and result in ("PASS", "UNKNOWN"),
+            "the first dashboard disposition failed or no longer matches its evidence")
+    return {"action_id": record["action_id"], "result": result,
+            "digest": evidence_digest(record), "diagnostic_only": result == "UNKNOWN"}
+
+
+def _context(reader, root, run, operation):
+    first = _retry_binding(run) if operation == "retry" else None
+    current = reader(root, run, operation)
+    if first is not None:
+        current = {**current, "first_checkpoint": first}
+    return current
+
+
+def _check_path(run, root):
+    require(run["version"] in (2, 3), "legacy runs are read-only; use a fresh validation record")
+    if run.get("checkout") is not None:
+        require(Path(run["checkout"]).resolve() == Path(root).resolve(), "validation checkout changed")
+
+
+def _record_skip(path, root, run):
+    steps = ordinary_steps(run) if run.get("mode") == ORDINARY else STEPS[run["scenario"]]
+    operation = steps[run["cursor"]]
+    require(operation in {"runner-before", "runner-after"}, "invalid derived skip slot")
+    check_slot(run, operation)
+    job = current_job(root, run)
+    folder = root / "factory" / "jobs" / job["id"]
+    with open_directory(folder) as directory:
+        report = read_regular(directory, "build.md", 1024 * 1024)
+    require(report.splitlines()[:1] == [b"STATUS: READY"], "builder report changed before skip")
+    run["history"].append({"operation": "skip-runner-check", "outcome": "skipped",
+                           "scenario": run["scenario"], "cursor": run["cursor"],
+                           "report_digest": hashlib.sha256(report).hexdigest()})
+    run["cursor"] += 1
+    save_run(path, run)
+
+
+def _prepare(path, root, run, read_context, observer, report_error):
+    if not run.get("active"):
+        for which in checkpoints_for(run):
+            if settle_checkpoint(path, root, run, which, observer):
+                _publish(path, root, run, report_error)
+    if run["active"] is not None or run["status"] != "PAUSED":
+        _publish(path, root, run, report_error)
+        return None
+    if run["pending"] is not None:
+        if run["pending"].get("operation") == "retry":
+            _retry_binding(run)
+        _publish(path, root, run, report_error)
+        return run["pending"]
+    while (operation := next_operation(root, run)) == "skip-runner-check":
+        if run["version"] == 3:
+            _record_skip(path, root, run)
+        else:
+            run["cursor"] += 1
+    pending = propose(run, operation, run["scenario"], _context(read_context, root, run, operation))
+    save_run(path, run)
+    _publish(path, root, run, report_error)
+    return pending
+
+
+def prepare(path, root, *, observer=observe_checkpoint, report_error=None):
+    """Repair supervised presentation evidence and show the next action."""
+    if protected_checkout(root):
+        require_unprotected_run(root, read_run(path))
+    with locked_run(path) as run:
+        _check_path(run, root)
+        require_unprotected_run(root, run)
+        require(run["version"] == 2, "scoped runs prepare through drive")
+        return _prepare(path, root, run, context, observer, report_error)
+
+
+def _require_no_git_hooks(root):
+    try:
+        monitor = git(root, "config", "--get", "core.fsmonitor", allowed=(0, 1))
+        require(monitor.returncode == 1 or text(monitor).lower() in {"false", "no", "off", "0"},
+                "ordinary validation cannot authorize a configured Git filesystem monitor")
+        hooks = Path(text(git(root, "rev-parse", "--path-format=absolute", "--git-path", "hooks")))
+        require(hooks.is_absolute() and not hooks.is_symlink(),
+                "ordinary Git hooks directory is not verified")
+        if hooks.exists():
+            require(hooks.is_dir() and not any(
+                not entry.name.endswith(".sample") and (entry.is_symlink() or entry.stat().st_mode & 0o111)
+                for entry in hooks.iterdir()), "ordinary validation cannot authorize active Git hooks")
+    except (OSError, ValueError, WorktreeError) as exc:
+        raise ValidationError("could not verify ordinary Git hook scope") from exc
+
+
+def _scoped_reader(grant, reader, read_provider):
+    def capture(root, run, operation):
+        provider = read_provider(root, grant["provider"]["hook_files"])
+        if run.get("mode") == ORDINARY:
+            if grant.get("hook_mode") not in HOOK_MODES:
+                require(not provider.get("manifests") and not provider.get("hook_files"),
+                        "ordinary validation cannot authorize configured Copilot hooks")
+            _require_no_git_hooks(root)
+            job = current_job(root, run)
+            if job is not None:
+                worktree = root / ".worktrees" / job["id"]
+                if worktree.exists():
+                    require(worktree.resolve() == worktree, "ordinary worktree changed")
+                    _require_no_git_hooks(worktree)
+        current = reader(root, run, operation)
+        current["provider"] = provider
+        if grant.get("hook_mode") == "local-risk":
+            current["risk_digest"] = run["grant"]["risk_digest"]
+            if operation == "preflight":
+                current["launches"] = ["acp-session-new"]
+            elif operation in ROLES:
+                current["launches"] = ["acp-session-new", "model-role"]
+        elif grant.get("hook_mode") == ACCEPTED_HOOKS:
+            current["risk_digest"] = run["grant"]["risk_digest"]
+            if operation in ROLES:
+                current["launches"] = ["acp-session-new", "model-role"]
+        check_context(run, grant, current)
+        if run.get("mode") == ORDINARY and operation == "publish":
+            current["target_check_scope"] = {
+                "check": run["check"], "base": run["base"], "base_sha": grant["base_sha"],
+                "poll": grant["poll"],
+            }
+        return current
+    return capture
+
+
+def _local_risk_worktree(root, run, grant, *, must_exist=False):
+    """Observe the assigned worktree only; this does not contain hook effects."""
+    job = current_job(root, run)
+    if job is None:
+        require(not must_exist, "assigned worktree is missing")
+        return "absent"
+    worktree = root / ".worktrees" / job["id"]
+    require(Path(job["worktree"]) == worktree, "assigned worktree changed")
+    if not worktree.exists():
+        require(not must_exist, "assigned worktree is missing")
+        return "absent"
+    require(not (root / ".worktrees").is_symlink() and not worktree.is_symlink()
+            and worktree.resolve(strict=True) == worktree, "assigned worktree changed")
+    _require_no_git_hooks(root)
+    _require_no_git_hooks(worktree)
+    if job.get("candidate"):
+        check_candidate(root, run, grant, "committed-gate")
+    else:
+        try:
+            require(Path(text(git(worktree, "rev-parse", "--show-toplevel"))).resolve() == worktree
+                    and text(git(worktree, "branch", "--show-current")) == job["branch"]
+                    and text(git(worktree, "rev-parse", "HEAD")) == grant["base_sha"],
+                    "assigned worktree branch or head changed")
+            changed = names(git(worktree, "diff", "--no-renames", "--name-only", "-z", "HEAD", "--"))
+            changed |= names(git(worktree, "ls-files", "--others", "--exclude-standard", "-z"))
+            selected, _ = _selected_source_paths(grant)
+            require(changed <= selected, "assigned worktree contains unexpected paths")
+        except (OSError, ValueError, WorktreeError) as exc:
+            raise ValidationError("cannot verify assigned worktree") from exc
+    return "checked"
+
+
+def _launch_claim(run, action_id, digest, operation, launch):
+    require(isinstance(action_id, str) and RUN_ID.fullmatch(action_id)
+            and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
+            and operation in ROLES | {"preflight"} and launch in {"acp", "role"}
+            and (operation != "preflight" or launch == "acp"), "invalid launch reservation")
+    name = f"validation-{run['id']}-{action_id}-{launch}.claim"
+    value = {"run_id": run["id"], "action_id": action_id, "action_digest": digest,
+             "operation": operation, "launch": launch}
+    return name, value
+
+
+def reserve_launch(operation, launch):
+    """Durably reserve a single hook-capable start without authorizing it."""
+    state, action_id, digest = action_binding()
+    run = read_run(state)
+    if staged_run(run):
+        active_action(Path(run["checkout"]), {operation})
+    action = run.get("active") or {}
+    require(run.get("status") == "RUNNING" and action.get("id") == action_id
+            and action.get("digest") == digest and action.get("operation") == operation,
+            "launch reservation does not match the active action")
+    name, value = _launch_claim(run, action_id, digest, operation, launch)
+    try:
+        with open_directory(state.parent) as directory:
+            write_private(directory, name, json.dumps(value, sort_keys=True).encode(), replace=False)
+    except FileExistsError as exc:
+        raise LaunchAlreadyReserved("launch was already reserved; do not retry") from exc
+
+
+def _require_launch_claim(state, run, action_id, digest, operation, launch):
+    name, expected = _launch_claim(run, action_id, digest, operation, launch)
+    try:
+        with open_directory(state.parent) as directory:
+            observed = json.loads(read_regular(directory, name, 65536, private=True))
+    except (OSError, ValueError) as exc:
+        raise ValidationError("launch reservation is unavailable") from exc
+    require(observed == expected, "launch reservation changed")
+
+
+def check_launch_boundary(root, operation, stage, *, job_id=None, approval=None, local_writes=None):
+    """Revalidate the persisted action and observed inputs around one hook-capable launch."""
+    require(stage in {"before-acp", "after-acp", "before-role", "after-role"},
+            "unknown launch boundary")
+    state, action_id, digest = action_binding()
+    root = Path(root)
+    require(state.is_absolute() and not state.resolve().is_relative_to(root),
+            "launch state must be outside the checkout")
+    run = read_run(state)
+    action = run.get("active")
+    admitted = staged_run(run)
+    if admitted:
+        active_action(root, {operation} & ROLES)
+    require(run.get("status") == "RUNNING" and run.get("pending") is None
+            and run.get("mode") == ORDINARY
+            and (admitted or (run.get("grant") or {}).get("hook_mode") == "local-risk")
+            and Path(run["checkout"]) == root and isinstance(action, dict)
+            and action.get("id") == action_id and action.get("digest") == digest
+            and action.get("operation") == operation and action.get("run") == run["id"]
+            and action.get("scenario") == ORDINARY and action.get("cursor") == run["cursor"]
+            and action.get("mode") == ORDINARY and action.get("grant_digest") == run["grant"]["digest"]
+            and action.get("authority") == {"human": action_id}
+            and all(action.get(key) == run.get(key) for key in
+                    ("repository", "operator", "issue", "base", "check", "checkout"))
+            and matching_model_binding(run, action),
+            "active launch authority does not match the run")
+    details = {key: value for key, value in action.items() if key not in {"digest", "authority", "decisions"}}
+    require(evidence_digest(details) == digest
+            and not any(item.get("id") == action_id for item in run["history"]),
+            "active launch action changed or was already consumed")
+    grant = read_scope(state, run)
+    require(admitted or grant.get("hook_mode") == "local-risk", "local-risk acceptance is unavailable")
+    check_slot(run, operation)
+    if stage in {"after-acp", "before-role", "after-role"}:
+        _require_launch_claim(state, run, action_id, digest, operation, "acp")
+    if stage == "after-role":
+        _require_launch_claim(state, run, action_id, digest, operation, "role")
+    if operation in ROLES:
+        decisions = action.get("decisions")
+        flags = ORDINARY_APPROVALS[operation]
+        require(isinstance(decisions, dict) and set(decisions) == set(flags)
+                and all(isinstance(value, str) and DECISION_REF.fullmatch(value)
+                        for value in decisions.values())
+                and len(set(decisions.values())) == len(flags)
+                and grant["read_only_decision"] not in decisions.values(),
+                "role launch decisions are unavailable")
+        used = {value for item in run["history"] for value in (item.get("decisions") or {}).values()}
+        require(used.isdisjoint(decisions.values()), "role launch decisions were already used")
+        require(isinstance(approval, dict) and approval.get("action_id") == action_id
+                and approval.get("action_digest") == digest and approval.get("decisions") == decisions,
+                "role child approval is not bound to the active action")
+        job = current_job(root, run)
+        require(job is not None and job.get("id") == job_id
+                and (action.get("context") or {}).get("job") == job_id,
+                "role launch job does not match the active action")
+        check_preflight(run, grant)
+    else:
+        require(operation == "preflight" and job_id is None and approval is None
+                and stage in {"before-acp", "after-acp"}, "invalid preflight launch boundary")
+    current = _scoped_reader(grant, context, provider_context)(root, run, operation)
+    if stage in {"before-acp", "after-acp"}:
+        require(current == action["context"], "launch inputs changed")
+    elif stage == "before-role":
+        require(isinstance(local_writes, dict), "role launch local evidence is unavailable")
+        prefix = f"round-{job['round']}"
+        usage_pattern = re.compile(rf"usage/[0-9]+-{re.escape(operation)}-round-{job['round']}\.meta\.json")
+        usage = [name for name in local_writes if isinstance(name, str) and usage_pattern.fullmatch(name)]
+        review = f"{prefix}/review-input.json"
+        require(len(usage) == 1 and set(local_writes) == (
+                    {usage[0], review} if operation == "reviewer-code" else {usage[0]})
+                and all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                        for value in local_writes.values()),
+                "role launch local evidence is invalid")
+        expected = dict(action["context"])
+        records = dict(expected.get("job_evidence") or {})
+        require(records.keys().isdisjoint(local_writes), "role launch local evidence was already present")
+        records.update(local_writes)
+        expected["job_evidence"] = records
+        require(current == expected, "role launch inputs changed")
+    elif stage == "after-role":
+        require(all(current.get(key) == action["context"].get(key)
+                    for key in ("job", "branch", "head", "git_head", "git_branch", "git_base")),
+                "role launch changed the assigned branch or head")
+    return _local_risk_worktree(root, run, grant, must_exist=operation in
+                                {"spec-writer", "builder", "reviewer-code", "approver"})
+
+
+def _ordinary_authority(root, run, grant, operation, approval, current):
+    if operation == "preflight" and grant.get("hook_mode") == "local-risk":
+        pending = run["pending"]
+        require(isinstance(approval, dict) and approval.get("approved") is True
+                and approval.get("run_id") == run["id"]
+                and approval.get("grant_sha256") == run["grant"]["digest"]
+                and approval.get("risk_sha256") == run["grant"]["risk_digest"]
+                and approval.get("action_id") == pending["id"]
+                and approval.get("digest") == pending["digest"],
+                "separate action-bound preflight approval is required")
+        return approval, None, None
+    if operation in ORDINARY_APPROVALS:
+        decisions = ordinary_decisions(run, operation, approval)
+        require(grant["read_only_decision"] not in decisions.values(),
+                "read-only scope does not authorize an ordinary operation")
+        if staged_run(run):
+            require(accepted_intake(grant)["reference"] not in decisions.values(),
+                    "nomination acceptance does not authorize a later operation")
+        if operation in ROLES:
+            check_role_budget(root, run, grant)
+        if operation == "runner-before":
+            require(checks_only(current), "ordinary runner check requires the checks-only handoff")
+        if operation in {"runner-before", "candidate", "committed-gate", "publish", "merge"}:
+            check_candidate(root, run, grant, operation)
+        if operation == "committed-gate":
+            require(current.get("head") and current.get("worktree")
+                    and current["factory_files"].get("factory/checks.sh"),
+                    "committed gate inputs are missing")
+        if operation == "publish":
+            gates = [item for item in run["history"] if item.get("operation") == "committed-gate"
+                     and item.get("outcome") == "confirmed"
+                     and (item.get("context") or {}).get("job") == current.get("job")
+                     and item["context"].get("head") == current.get("head")]
+            require(len(gates) == 1, "the ordinary committed gate is not confirmed for this head")
+        flags = dict.fromkeys(decisions, True)
+        if operation == "merge":
+            flags.update(ready=True, merge=True)
+        return {**approval, **flags}, None, decisions
+    require(approval is None, "ordinary resume cannot execute this operation")
+    if operation == "preflight" or operation in ORDINARY_LOCAL:
+        return None, {"derived": grant["read_only_decision"], "operation": operation}, None
+    require(operation in ORDINARY_READBACK, "ordinary operation has no authority")
+    job = current_job(root, run)
+    publishes = [item for item in run["history"] if item.get("operation") == "publish"
+                 and item.get("outcome") == "confirmed"]
+    require(job is not None and len(publishes) == 1, "ordinary publication is not confirmed")
+    publish = publishes[0]
+    candidate = job.get("candidate") or {}
+    scope = publish["context"]
+    details = {key: value for key, value in publish.items()
+               if key not in {"digest", "authority", "outcome", "decisions", "published_pr"}}
+    require(evidence_digest(details) == publish["digest"]
+            and publish["run"] == run["id"] and publish.get("mode") == ORDINARY
+            and publish.get("grant_digest") == run["grant"]["digest"]
+            and publish["authority"] == {"human": publish["id"]}
+            and publish["decisions"].get("target_check")
+            and scope.get("job") == current.get("job") == job["id"]
+            and scope.get("head") == current.get("head") == candidate.get("head")
+            and scope.get("branch") == current.get("branch") == job["branch"]
+            and scope.get("target_check_scope") == {"check": run["check"], "base": run["base"],
+                                                   "base_sha": grant["base_sha"], "poll": grant["poll"]}
+            and candidate.get("publication") == "confirmed" and candidate.get("base") == grant["base_sha"]
+            and type(job.get("pr")) is int and job["pr"] > 0 and job["pr"] == publish.get("published_pr"),
+            "ordinary readback no longer matches the approved published candidate")
+    return None, {"derived": publish["decisions"]["target_check"], "publication": publish["id"]}, None
+
+
+def _require_confirmed_preflight(run, grant):
+    check_preflight(run, grant)
+    require(any(item.get("operation") == "preflight" and item.get("outcome") == "confirmed"
+                for item in run["history"]), "confirmed preflight is required")
+
+
+def _run_action(path, root, run, approval, operation_executor, read_context, observer, report_error,
+                *, grant=None, granted=False):
+    require_unprotected_run(root, run)
+    pending = run.get("pending")
+    require(isinstance(pending, dict), "no action is pending")
+    expected = next_operation(root, run)
+    require(pending["operation"] == expected, "pending action no longer matches the cursor")
+    if grant is not None and grant.get("hook_mode") == "local-risk":
+        if expected != "preflight":
+            _require_confirmed_preflight(run, grant)
+        require(read_scope(path, run) == grant, "local-risk authority changed")
+        _local_risk_worktree(root, run, grant, must_exist=expected not in
+                             {"preflight", "create", "intake", "route", "advance-spec"})
+    elif grant is not None and grant.get("hook_mode") == ACCEPTED_HOOKS:
+        require(read_scope(path, run) == grant, "hook acceptance changed")
+    if staged_run(run) and expected != "preflight":
+        _require_confirmed_preflight(run, grant)
+    current = _context(read_context, root, run, expected)
+    grant_digest = None
+    derived = decisions = None
+    if grant is not None:
+        check_slot(run, expected)
+        if run.get("mode") == ORDINARY:
+            require(not granted, "ordinary actions cannot use grant-derived capabilities")
+            if grant.get("hook_mode") in HOOK_MODES:
+                require(read_scope(path, run) == grant, "hook authority changed")
+            approval, derived, decisions = _ordinary_authority(root, run, grant, expected, approval, current)
+        elif granted:
+            approval = capabilities(root, run, grant, expected, current)
+            grant_digest = run["grant"]["digest"]
+        else:
+            require(expected in PROTECTED, "scoped routine actions must use drive")
+        if run.get("mode") != ORDINARY and expected in ("candidate", "publish", "merge"):
+            check_candidate(root, run, grant, expected)
+    validate_authorization(root, run, expected, approval, current)
+    action = begin(run, approval, current, grant_digest=grant_digest, derived=derived)
+    if decisions is not None:
+        action["decisions"] = dict(decisions)
+    save_run(path, run)
+    executor_returned = False
+    try:
+        if (expected == "create" and run.get("mode") == ORDINARY and grant is not None
+                and grant.get("hook_mode") == "local-risk"):
+            try:
+                fresh_create_scope(path, run, grant)
+            except ValidationError as exc:
+                reject_spent_create_attempt(path, run)
+                raise PreDispatchRefused("create authority durability guard refused") from exc
+        operation_executor(root, run, expected, approval)
+        executor_returned = True
+        if grant is not None and expected == "preflight":
+            check_preflight(run, grant)
+        if grant is not None and ((grant.get("hook_mode") == "local-risk" and expected in ROLES | {"preflight"})
+                                  or (grant.get("hook_mode") == ACCEPTED_HOOKS and expected in ROLES)):
+            require(read_scope(path, run) == grant, "hook authority changed after launch")
+            after = _context(read_context, root, run, expected)
+            if expected in ROLES:
+                require(all(after.get(key) == current.get(key)
+                            for key in ("job", "branch", "head", "git_head", "git_branch", "git_base")),
+                        "role launch changed the assigned branch or head")
+            observation = _local_risk_worktree(
+                root, run, grant, must_exist=expected in {"spec-writer", "builder", "reviewer-code", "approver"})
+            run.setdefault("launch_observations", {})[action["id"]] = {
+                "action_digest": action["digest"], "worktree": observation}
+        if run.get("mode") == ORDINARY:
+            if expected == "candidate":
+                check_candidate(root, run, grant, "committed-gate")
+            if expected == "publish":
+                job = current_job(root, run)
+                require(job.get("candidate", {}).get("publication") == "confirmed"
+                        and type(job.get("pr")) is int and job["pr"] > 0
+                        and job["candidate"].get("head") == current["head"],
+                        "ordinary publication was not confirmed for the approved head and PR")
+                action["published_pr"] = job["pr"]
+        if expected in {"verify-failure", "verify-success", "verify-ordinary"}:
+            require(run["scenarios"][run["scenario"]]["result"] == "PASS",
+                    "scenario evidence is incomplete")
+    except BaseException as exc:
+        if run.get("mode") == ORDINARY and isinstance(exc, ConfirmedMismatch):
+            row = run["scenarios"][ORDINARY]
+            row.update(result="FAIL", evidence={**(row.get("evidence") or {}),
+                                                **{key: current.get(key) for key in ("job", "head")},
+                                                "check": run["check"], **exc.evidence})
+            run["presentation"]["blocker_code"] = "verified-contradiction"
+        contradicted = (expected in ("verify-failure", "verify-success", "verify-ordinary", "remote-check")
+                        and run["scenarios"][run["scenario"]]["result"] == "FAIL"
+                        and run["presentation"].get("blocker_code") == "verified-contradiction")
+        contradicted |= run.get("mode") == ORDINARY and isinstance(exc, ConfirmedMismatch)
+        detail = ("local-risk action was not confirmed" if grant is not None
+                  and grant.get("hook_mode") == "local-risk" else
+                  str(exc) if isinstance(exc, ValidationError) else type(exc).__name__)
+        refused = isinstance(exc, PreDispatchRefused) and not executor_returned
+        if refused:
+            run["presentation"]["blocker_code"] = "pre-dispatch-refused"
+            blocker = f"{expected} did not start: {detail}"
+        elif contradicted:
+            blocker = "Verified evidence contradicted the intended outcome."
+        else:
+            blocker = f"{expected} was not confirmed; inspect before recovery: {detail}"
+        outcome = "refused" if refused or contradicted else "uncertain"
+        finish(run, outcome, blocker=blocker)
+        save_run(path, run)
+        try:
+            _publish(path, root, run, report_error)
+        except ValidationError as report_exc:
+            raise ValidationError(f"{run['blocker']} Also: {report_exc}") from exc
+        # Preserve process-control exceptions after the uncertain result is
+        # durable and reported; they must not silently become normal failures.
+        if not isinstance(exc, Exception):
+            raise
+        error = UncertainAction if outcome == "uncertain" else ValidationError
+        raise error(run["blocker"]) from exc
+    finish(run, "confirmed")
+    which = None
+    if expected == "verify-failure":
+        which = "first"
+        run["scenario"], run["cursor"] = "success", 0
+    elif expected in {"verify-success", "verify-ordinary"}:
+        which = "final"
+        run["status"] = "COMPLETE"
+    else:
+        run["cursor"] += 1
+    if which:
+        run["presentation"]["checkpoints"][which] = {
+            "checkpoint": which, "action_id": pending["id"], "run_id": run["id"],
+            "sequence": len(run["history"]), "state": "pending", "observation_attempts": 0,
+            "result": "UNKNOWN",
+        }
+    save_run(path, run)
+    _publish(path, root, run, report_error)
+    if which and settle_checkpoint(path, root, run, which, observer):
+        _publish(path, root, run, report_error)
+
+
+def execute(path, root, approval, operation_executor, context_reader=context, *,
+            observer=observe_checkpoint, report_error=None, read_provider=provider_context):
+    """Consume one exact human receipt; drive handles grant-covered steps by default."""
+    if protected_checkout(root):
+        require_unprotected_run(root, read_run(path))
+    with locked_run(path) as run, (git_guard_scope(root, path, run)
+                                   if staged_run(run) or (run.get("grant") or {}).get("hook_mode") == "local-risk"
+                                   else nullcontext()):
+        _check_path(run, root)
+        require_unprotected_run(root, run)
+        grant = read_scope(path, run) if run["version"] == 3 else None
+        if run.get("mode") == ORDINARY:
+            operation = next_operation(root, run)
+            require(operation in ORDINARY_APPROVALS or
+                    (grant.get("hook_mode") == "local-risk" and operation == "preflight"),
+                    "ordinary resume requires a protected operation")
+            if isinstance(approval, dict) and approval.get("approved") is False:
+                pending = run.get("pending")
+                require(run["status"] == "PAUSED" and isinstance(pending, dict)
+                        and approval.get("action_id") == pending["id"]
+                        and approval.get("digest") == pending["digest"],
+                        "declined receipt does not match the ordinary action")
+                run["status"], run["blocker"] = "BLOCKED", "Operator declined the pending ordinary action."
+                save_run(path, run)
+                _publish(path, root, run, report_error)
+                return run
+        reader = (_scoped_reader(grant, context_reader, read_provider) if grant is not None
+                  else context_reader)
+        _run_action(path, root, run, approval, operation_executor, reader, observer, report_error,
+                    grant=grant)
+        return run
+
+
+def _intake_create_action(run, grant):
+    in_flight = run.get("active")
+    actions = [action for action in run["history"] if action.get("operation") == "create"]
+    if isinstance(in_flight, dict) and in_flight.get("operation") == "create":
+        actions.append(in_flight)
+    require(len(actions) == 1, "the exact consumed creation action is unavailable")
+    action = actions[0]
+    check_action(run, action, grant, "create")
+    expected = intake_identity(run, action)
+    require(action["context"].get("target_job") == expected["job"] == grant["target_job"]
+            and expected["issue_digest"] == grant["issue_digest"],
+            "intake action does not match the maintainer acceptance")
+    return action, expected
+
+
+def recover_admission(path, root, *, report_error=None):
+    """Confirm exact interrupted local publication, or permanently close it as unpublished."""
+    from _nominated_executor import with_job_intake
+
+    with locked_run(path, nonblocking=True) as run:
+        _check_path(run, root)
+        require_unprotected_run(root, run)
+        require(staged_run(run), "historical intake jobs cannot use local admission recovery")
+        grant = read_scope(path, run)
+        action, expected = _intake_create_action(run, grant)
+        prior = run.get("intake_recovery")
+        if prior is not None:
+            require(prior["action_digest"] == action["digest"], "intake recovery binding changed")
+            _publish(path, root, run, report_error)
+            return run
+        observed_job = run["scenarios"][ORDINARY]["job"]
+        require(run.get("status") in {"RUNNING", "BLOCKED"} and not run.get("pending")
+                and run["cursor"] == action["cursor"] and observed_job in (None, expected["job"])
+                and (run.get("active") == action if run["status"] == "RUNNING"
+                     else run["history"][-1] == action and action.get("outcome") == "uncertain"),
+                "only an interrupted local creation can be recovered")
+        _require_confirmed_preflight(run, grant)
+        confirmed = with_job_intake(root, grant, "recover_intake", expected)
+        require(confirmed or observed_job is None, "creation record contradicts unpublished intake")
+        outcome = action.get("outcome", "interrupted")
+        if run.get("active") is not None:
+            finish(run, "uncertain", blocker="Creation acknowledgement was interrupted.")
+        run["intake_recovery"] = {"action_digest": expected["action_digest"],
+                                  "prior_outcome": outcome,
+                                  "result": "published" if confirmed else "unpublished"}
+        if confirmed:
+            run["history"][-1]["outcome"] = "confirmed"
+            run["scenarios"][ORDINARY]["job"] = expected["job"]
+            run.update(status="PAUSED", blocker=None, cursor=run["cursor"] + 1)
+            run["presentation"]["blocker_code"] = None
+        else:
+            run.update(status="BLOCKED", blocker="Intake was not published. A fresh nomination is required.")
+            run["presentation"]["blocker_code"] = "intake-unpublished"
+        save_run(path, run)
+        _publish(path, root, run, report_error)
+        return run
+
+
+def cancel_admission(path, root, approval, *, report_error=None):
+    """Consume an exact local cancellation while later effects are still provably absent."""
+    from _nominated_executor import with_job_intake
+
+    with locked_run(path, nonblocking=True) as run:
+        _check_path(run, root)
+        require_unprotected_run(root, run)
+        require(staged_run(run), "historical intake jobs cannot use local admission cancellation")
+        grant = read_scope(path, run)
+        action, expected = _intake_create_action(run, grant)
+        require(isinstance(approval, dict) and set(approval) == {
+            "approved", "run_id", "job", "action_id", "action_digest", "reason"}
+            and approval["approved"] is True and approval["run_id"] == expected["run"]
+            and all(approval[key] == expected[bound] for key, bound in (
+                ("job", "job"), ("action_id", "action"), ("action_digest", "action_digest"))),
+            "cancellation must authorize the exact accepted intake")
+        active = run.get("active")
+        if active is not None:
+            require(run["status"] == "RUNNING" and not run.get("pending")
+                    and active.get("operation") in {"route", "advance-spec"}
+                    and active.get("cursor") == run["cursor"],
+                    "later work may have started; do not cancel or release this job")
+            check_action(run, active, grant, active["operation"])
+        require(run["status"] in {"PAUSED", "BLOCKED", "CANCELLED", "RUNNING"}
+                and action.get("outcome") == "confirmed"
+                and run["scenarios"][ORDINARY]["job"] == expected["job"]
+                and all(item["operation"] in {"preflight", "create", "route"}
+                        or (item["operation"] == "advance-spec" and item["outcome"] != "confirmed")
+                        for item in run["history"]),
+                "later work may have started; do not cancel or release this job")
+        with_job_intake(root, grant, "cancel_intake", expected, approval["reason"])
+        if active is not None:
+            finish(run, "uncertain", blocker="An interrupted controller action was closed by cancellation.")
+        run.update(status="CANCELLED", pending=None, blocker="Intake cancelled before later work began.")
+        run["presentation"]["blocker_code"] = "intake-cancelled"
+        save_run(path, run)
+        _publish(path, root, run, report_error)
+        return run
+
+
+def _await_remote_check(path, root, run, grant, sample, clock, sleep, report_error):
+    policy = grant["poll"]
+    pending = run["pending"]
+    poll = run["polling"].setdefault(
+        run["scenario"], {"action_id": pending["id"], "reads": 0,
+                          "deadline": clock() + policy["seconds"]})
+    require(poll["action_id"] == pending["id"], "poll allowance is bound to a different action")
+    expected = "FAIL" if run["scenario"] == "failing-check" else "PASS"
+    try:
+        while poll["reads"] < policy["reads"] and clock() < poll["deadline"]:
+            poll["reads"] += 1
+            save_run(path, run)
+            remaining = poll["deadline"] - clock()
+            if remaining <= 0:
+                break
+            result = sample(root, run, remaining)
+            if clock() >= poll["deadline"]:
+                break
+            if result == expected:
+                return True
+            if result in ("FAIL", "PASS"):
+                run["scenarios"][run["scenario"]]["result"] = "FAIL"
+                run["presentation"]["blocker_code"] = "verified-contradiction"
+                raise ValidationError("required check completed with the opposite result")
+            require(result == "PENDING", "required check sample was invalid")
+            if poll["reads"] < policy["reads"]:
+                sleep(min(policy["interval"], max(0, poll["deadline"] - clock())))
+        blocker = "required check was not confirmed within the granted poll allowance"
+    except (ValidationError, OSError) as exc:
+        blocker = f"required check polling stopped: {exc}"
+    run.update(status="BLOCKED", blocker=blocker)
+    save_run(path, run)
+    _publish(path, root, run, report_error)
+    return False
+
+
+def _ordinary_check(path, root, run, grant, sample, clock, sleep):
+    policy = grant["poll"]
+    require(ORDINARY not in run["polling"], "ordinary check wait must not be replayed")
+    poll = {"action_id": run["active"]["id"], "reads": 0, "deadline": clock() + policy["seconds"],
+            "max_reads": policy["reads"], "interval": policy["interval"], "state": "reserved"}
+    run["polling"][ORDINARY] = poll
+    save_run(path, run)
+    while poll["reads"] < policy["reads"] and clock() < poll["deadline"]:
+        poll["reads"] += 1
+        poll["state"] = "started"
+        save_run(path, run)
+        remaining = poll["deadline"] - clock()
+        if remaining <= 0:
+            break
+        result = sample(root, run, remaining)
+        if clock() >= poll["deadline"]:
+            break
+        require(result in ("PASS", "FAIL", "PENDING"), "invalid ordinary check observation")
+        poll["state"] = result
+        save_run(path, run)
+        if result == "PASS":
+            return
+        if result == "FAIL":
+            run["scenarios"][ORDINARY].update(result="FAIL", evidence={
+                "remote_check": "FAIL", "check": run["check"], "head": run["active"]["context"]["head"],
+                "pr": current_job(root, run)["pr"], "pr_state": "OPEN"})
+            run["presentation"]["blocker_code"] = "verified-contradiction"
+            raise ConfirmedMismatch("the ordinary check completed with a failure", {})
+        if poll["reads"] < policy["reads"]:
+            sleep(min(policy["interval"], max(0, poll["deadline"] - clock())))
+    raise PreDispatchRefused("required check was not confirmed within the approved wait")
+
+
+def _interrupted_merge(run):
+    if run["scenario"] != "success" or run["cursor"] != STEPS["success"].index("merge"):
+        return None
+    if run["status"] == "RUNNING":
+        action = run["active"]
+    elif run["status"] == "BLOCKED" and not run["active"] and run["history"]:
+        action = run["history"][-1]
+        if action.get("outcome") != "uncertain":
+            return None
+    else:
+        return None
+    return (action if action and action.get("operation") == "merge"
+            and "grant" in action.get("authority", {}) else None)
+
+
+def _observe_interrupted_merge(intent, read_merge):
+    if read_merge is None:
+        return "merge-acknowledgement-unavailable", None
+    if intent["method"] != "merge":
+        return "merge-observation-method-unsupported", None
+    try:
+        observed = read_merge(dict(intent))
+    except (OSError, ValueError, TypeError, RuntimeError, KeyError, ValidationError, HTTPException):
+        return "merge-observation-unavailable", None
+    if not isinstance(observed, dict):
+        return "merge-effect-unconfirmed", None
+    commit = observed.get("commit")
+    if (any(observed.get(key) != value for key, value in intent.items())
+            or type(observed.get("pr")) is not int or observed.get("state") != "MERGED"
+            or not isinstance(commit, str) or re.fullmatch(r"[a-f0-9]{40}", commit) is None
+            or commit in {intent["base_sha"], intent["head"]}
+            or observed.get("parents") != [intent["base_sha"], intent["head"]]
+            or observed.get("on_base") is not True):
+        return "merge-effect-unconfirmed", None
+    return "merge-effect-observed-cause-unproven", commit
+
+
+def _record_verified_merge(root, receipt):
+    with tempfile.TemporaryDirectory(prefix="factory-merge-readback-") as directory:
+        path = Path(directory) / "receipt.json"
+        path.write_text(json.dumps(receipt))
+        code, _ = execute_command(root, [sys.executable, str(root / "factory" / "bin" / "job"),
+                                        "record-verified-merge", receipt["job"], str(path)])
+    require(code == 0, "could not save the verified merge; do not replay")
+
+
+def _reconcile_interrupted_merge(path, root, run, grant, reader, read_merge, record_merge, report_error):
+    action = _interrupted_merge(run)
+    if action is None:
+        return False
+    prior = run.get("merge_recovery")
+    if prior:
+        require(prior.get("action_id") == action["id"] and prior.get("action_digest") == action["digest"],
+                "interrupted merge recovery record changed")
+    details = {key: value for key, value in action.items()
+               if key not in {"digest", "authority", "outcome"}}
+    require(evidence_digest(details) == action["digest"]
+            and action["run"] == run["id"] and action["cursor"] == run["cursor"]
+            and all(action.get(key) == run.get(key) for key in
+                    ("repository", "operator", "issue", "base", "scenario", "checkout", "check"))
+            and matching_model_binding(run, action)
+            and not run["pending"]
+            and action.get("authority") == {"grant": run["grant"]["digest"]}
+            and "merge" in grant["steps"]["success"], "interrupted merge authority changed")
+    recorded = action["context"]
+    # Older runs never recorded an action-bound acknowledgement.
+    if "merge_pr" not in recorded:
+        return False
+    current = _context(reader, root, run, "merge")
+    check_candidate(root, run, grant, "merge")
+    require(all(recorded[key] == current[key] for key in ("job", "branch", "head", "merge_pr", "merge_method"))
+            and recorded.get("first_attempt") == current.get("first_attempt")
+            and {key: value for key, value in recorded["job_evidence"].items() if key != "job.json"}
+            == {key: value for key, value in current["job_evidence"].items() if key != "job.json"},
+            "interrupted merge inputs changed")
+    job = current_job(root, run)
+    candidate = job["candidate"]
+    approval = child_approval({**run, "active": action}, job, "merge", {"ready": True, "merge": True})
+    digest = evidence_digest(approval)
+    acknowledged = (job.get("stage") == "merged" and candidate.get("merge") == "confirmed"
+                    and candidate.get("merge_acknowledgement") == digest)
+    reason = "merge-acknowledged" if acknowledged else "merge-acknowledgement-unavailable"
+    intent = {"repository": run["repository"], "pr": recorded["merge_pr"], "head": recorded["head"],
+              "base": run["base"], "base_sha": grant["base_sha"], "branch": recorded["branch"],
+              "operator": run["operator"], "method": recorded["merge_method"]}
+    verified = None
+    if not acknowledged and grant.get("merge_readback") is True and intent["method"] != "merge":
+        reason = "merge-observation-method-unsupported"
+    elif not acknowledged and grant.get("merge_readback") is True:
+        saved = run.get("merge_readback")
+        if saved is not None:
+            require(saved.get("action") == action["digest"], "merge read-back reservation changed")
+            verified = saved.get("receipt")
+            if verified is not None:
+                require(saved.get("digest") == evidence_digest(verified)
+                        and all(verified.get(key) == value for key, value in intent.items())
+                        and verified.get("job") == job["id"] and verified.get("intent") == digest,
+                        "saved merge read-back changed")
+            reason = saved.get("result", "merge-readback-interrupted")
+        elif candidate.get("merge") == "started" and candidate.get("merge_intent") == digest:
+            run["merge_readback"] = saved = {"action": action["digest"]}
+            save_run(path, run)
+            source = read_merge or (lambda expected: read_interrupted_merge(root, expected, run=run))
+            reason, commit = _observe_interrupted_merge(intent, source)
+            if commit:
+                verified = {**intent, "commit": commit, "job": job["id"], "intent": digest,
+                            "state": "MERGED", "parents": [intent["base_sha"], intent["head"]],
+                            "on_base": True, "request_attribution": "unknown"}
+                reason = "merge-verified-on-github"
+                saved.update(receipt=verified, digest=evidence_digest(verified))
+            saved["result"] = reason
+            save_run(path, run)
+        else:
+            reason = "merge-intent-unconfirmed"
+        if verified is not None:
+            record_merge(root, verified)
+    if acknowledged or verified is not None:
+        if run["active"]:
+            finish(run, "confirmed")
+        else:
+            action.update(outcome="confirmed", initial_outcome="uncertain")
+            run.update(status="PAUSED", blocker=None)
+        if verified is not None:
+            run["history"][-1].update(initial_outcome="uncertain", request_attribution="unknown")
+        run["cursor"] += 1
+    else:
+        if prior and reason == prior["result"]:
+            return False
+        if not grant.get("merge_readback"):
+            if prior:
+                return False
+            reason, _ = _observe_interrupted_merge(intent, read_merge)
+        if run["active"]:
+            finish(run, "uncertain", blocker=reason)
+        else:
+            run["blocker"] = reason
+    run["merge_recovery"] = {"action_id": action["id"], "action_digest": action["digest"], "result": reason}
+    if acknowledged:
+        run["merge_recovery"]["acknowledgement"] = digest
+    if prior and (acknowledged or verified is not None):
+        run["merge_recovery"]["initial_result"] = prior["result"]
+    save_run(path, run)
+    _publish(path, root, run, report_error)
+    return acknowledged or verified is not None
+
+
+def drive(path, root, operation_executor, context_reader=context, *, observer=observe_checkpoint,
+          report_error=None, read_provider=provider_context, sample=sample_pending_check,
+          clock=time.time, sleep=time.sleep, read_merge=None, record_merge=_record_verified_merge):
+    """Continue a scoped run until an ungranted protected step, blocker, or completion."""
+    if protected_checkout(root):
+        require_unprotected_run(root, read_run(path))
+    with locked_run(path) as run, (git_guard_scope(root, path, run)
+                                   if staged_run(run) or (run.get("grant") or {}).get("hook_mode") == "local-risk"
+                                   else nullcontext()):
+        _check_path(run, root)
+        require_unprotected_run(root, run)
+        require(run["version"] == 3, "drive requires a scoped run and Gate B receipt")
+        while True:
+            grant = read_scope(path, run)
+            reader = _scoped_reader(grant, context_reader, read_provider)
+            ordinary = run.get("mode") == ORDINARY
+            if (ordinary and grant.get("hook_mode") == "local-risk"
+                    and run["status"] == "PAUSED" and run["cursor"] != 0):
+                _require_confirmed_preflight(run, grant)
+            if not ordinary and _reconcile_interrupted_merge(path, root, run, grant, reader, read_merge, record_merge,
+                                            report_error):
+                continue
+            pending = _prepare(path, root, run, reader, observer, report_error)
+            if pending is None:
+                return run
+            operation = next_operation(root, run)
+            require(operation == pending["operation"], "pending action no longer matches the cursor")
+            check_slot(run, operation)
+            if ordinary:
+                if operation in ORDINARY_APPROVALS or (grant.get("hook_mode") == "local-risk"
+                                                        and operation == "preflight"):
+                    return run
+
+                def ordinary_executor(where, record, step, approval):
+                    if step == "remote-check":
+                        def check_inputs():
+                            latest = read_scope(path, record)
+                            require(latest == grant and _context(reader, where, record, step) == pending["context"],
+                                    "ordinary review inputs changed while waiting for the required check")
+
+                        def exact_sample(checkout, state, seconds):
+                            check_inputs()
+                            return sample(checkout, state, seconds)
+
+                        _ordinary_check(path, where, record, grant, exact_sample, clock, sleep)
+                        check_inputs()
+                    operation_executor(where, record, step, approval)
+
+                _run_action(path, root, run, None, ordinary_executor, reader, observer, report_error,
+                            grant=grant)
+                continue
+            if not covers(run, grant, operation, pending["context"]):
+                require(operation in PROTECTED, "operation is not in the grant")
+                return run
+            if operation == "remote-check":
+                require(_context(reader, root, run, operation) == pending["context"],
+                        "pending action inputs changed before polling")
+                if not _await_remote_check(path, root, run, grant, sample, clock, sleep, report_error):
+                    return run
+            grant = read_scope(path, run)
+            try:
+                _run_action(path, root, run, None, operation_executor, reader, observer, report_error,
+                            grant=grant, granted=True)
+            except UncertainAction as exc:
+                # Unexpected failures previously stopped here without starting
+                # merge reconciliation. Preserve that boundary while recording
+                # the uncertain result before returning the error.
+                if (not isinstance(exc.__cause__, (ValidationError, OSError, ValueError, KeyError, TypeError))
+                        or operation != "merge" or grant.get("merge_readback") is not True
+                        or not _reconcile_interrupted_merge(path, root, run, read_scope(path, run),
+                                                            reader, read_merge, record_merge, report_error)):
+                    raise

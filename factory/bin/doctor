@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Check local toolkit files; --repo also checks a target's GitHub prerequisites.
+
+No model calls or GitHub writes. Account-specific model entitlement is not
+discoverable from a static file check: verify the configured IDs in /model.
+"""
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from _config import load_config
+
+REPO = Path(__file__).resolve().parents[2]
+FACTORY = REPO / "factory"
+
+
+def run(argv):
+    result = subprocess.run(argv, cwd=REPO, capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(f"{' '.join(argv)}: {(result.stderr or result.stdout).strip()}")
+    return result.stdout.strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", action="store_true")
+    args = parser.parse_args()
+    try:
+        config = load_config(FACTORY)
+        if sys.version_info < (3, 10):
+            raise ValueError("Python 3.10 or newer is required")
+        for name in ("job", "gate", "route", "dispatch", "_config.py"):
+            if not (FACTORY / "bin" / name).is_file():
+                raise ValueError(f"missing factory/bin/{name}")
+        for role in ["factory", *config["models"],
+                     "reviewer-code", "reviewer-security", "reviewer-ux", "reviewer-ui"]:
+            name = role if role == "factory" else f"factory-{role}"
+            profile = REPO / ".github" / "agents" / f"{name}.agent.md"
+            if not profile.is_file():
+                raise ValueError(f"missing {profile.relative_to(REPO)}")
+        skill = REPO / ".github" / "skills" / "factory" / "SKILL.md"
+        if not skill.is_file():
+            raise ValueError("missing factory skill")
+        if not shutil.which("copilot"):
+            raise ValueError("install GitHub Copilot CLI before running the factory")
+        print(run(["copilot", "--version"]))
+        if args.repo:
+            for tool in ("git", "gh"):
+                if not shutil.which(tool):
+                    raise ValueError(f"missing {tool}")
+            run(["git", "rev-parse", "--show-toplevel"])
+            run(["git", "remote", "get-url", "origin"])
+            run(["gh", "auth", "status"])
+            repo = json.loads(run(["gh", "repo", "view", "--json", "defaultBranchRef,viewerPermission"]))
+            if repo["viewerPermission"] not in {"ADMIN", "MAINTAIN", "WRITE"}:
+                raise ValueError("the factory requires GitHub write access")
+            if repo["defaultBranchRef"]["name"] != config["base_branch"]:
+                raise ValueError("base_branch does not match the repository's default branch")
+            run(["git", "rev-parse", "--verify", f"refs/remotes/origin/{config['base_branch']}"])
+            print("GitHub repository prerequisites passed; no remote changes made.")
+        print("Toolkit files/configuration passed. Model access is NOT verified; check /model.")
+        print("auto_merge:", config["auto_merge"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        sys.exit(f"doctor: {exc}")
+
+
+if __name__ == "__main__":
+    main()
