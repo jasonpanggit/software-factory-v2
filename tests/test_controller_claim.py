@@ -14,6 +14,7 @@ import os
 import runpy
 import contextlib
 import io
+import shutil
 import sys
 import tempfile
 import unittest
@@ -30,7 +31,8 @@ from test_nomination_invalidation import Sandbox
 import _controller_claim
 import _effect_checkpoint
 import _nomination_store
-from _controller_claim import ClaimError
+from _controller_claim import (JOB_LOCAL_KINDS, SHARED_KINDS, ClaimError, classify, may_progress, report_failure,
+                               request_resume)
 from _effect_checkpoint import CheckpointRefused, bind_digest, effect_checkpoint
 from _nomination_store import ADMITTED, QUEUED, NominationDeferred
 from _validation_state import ValidationError
@@ -511,6 +513,135 @@ class ControllerClaimTests(CheckoutMixin, unittest.TestCase):
         with self.subTest("a legacy create needs no claim"):
             _controller_claim.reset_claim()
             self.assertEqual(self.legacy_create(401), "002-legacy-fixture")
+
+    # ---- Task 2 -------------------------------------------------------------
+
+    def jobs_box(self, name, count=3):
+        """A sandbox with `count` active nomination-bound jobs whose authority files exist."""
+        box = Sandbox(self, name)
+        jobs = []
+        for index in range(count):
+            job, _ = box.add_job(index)
+            box.authority.load(job)
+            jobs.append(job)
+        _effect_checkpoint.configure(box.store, box.provider, box.reader, fixture_allowlist_check)
+        return box, jobs
+
+    def report(self, box, kind, **kwargs):
+        return report_failure(box.directory, kind, authority=box.authority, store=box.store, clock=self.clock,
+                              **kwargs)
+
+    def progress(self, box, jobs):
+        return [may_progress(box.directory, job, authority=box.authority) for job in jobs]
+
+    def test_scenario_job_failure_isolation(self):
+        self.assertEqual(JOB_LOCAL_KINDS, ("check failed", "review failed", "build blocked", "action uncertain"))
+        for index, kind in enumerate(JOB_LOCAL_KINDS):
+            with self.subTest(kind=kind):
+                box, jobs = self.jobs_box(f"local-{index}")
+                self.assertEqual(classify(kind), "job-local")
+                others = [box.authority_path(job).read_bytes() for job in jobs[1:]]
+                result = self.report(box, kind, job_id=jobs[0]["id"])
+                self.assertEqual(result, {"scope": "job-local", "kind": kind, "paused": [jobs[0]["id"]],
+                                          "unreachable": []})
+                self.assertEqual([box.authority.load(job)["paused"] for job in jobs], [True, False, False])
+                self.assertEqual([box.authority_path(job).read_bytes() for job in jobs[1:]], others)
+                self.assertFalse((box.directory / "controller" / "shared-pause.json").exists())
+                self.assertEqual(self.progress(box, jobs), [False, True, True])
+                # The unrelated jobs stay eligible to progress: a protected effect still passes the checkpoint.
+                digest = bind_digest("push", jobs[1]["id"], {"label": kind})
+                self.assertEqual(effect_checkpoint(jobs[1], "push", digest, "before").job_id, jobs[1]["id"])
+                with self.assertRaises(CheckpointRefused) as caught:
+                    effect_checkpoint(jobs[0], "push", bind_digest("push", jobs[0]["id"], {"label": kind}), "before")
+                self.assertEqual(caught.exception.category, "paused")
+        with self.subTest("a job-local failure needs exactly one known active job"):
+            box, jobs = self.jobs_box("local-args")
+            snapshot = tree_digest(box.directory)
+            for bad_job in (None, "999-no-such-job", 5, ""):
+                with self.assertRaises(ClaimError) as caught:
+                    self.report(box, "check failed", job_id=bad_job)
+                self.assertEqual(caught.exception.category, "invalid argument" if bad_job is None else "unknown job")
+            with self.assertRaises(ClaimError) as caught:
+                self.report(box, "state divergence", job_id=jobs[0]["id"])  # a shared kind is not about one job
+            self.assertEqual(caught.exception.category, "invalid argument")
+            self.assertEqual(tree_digest(box.directory), snapshot)
+            self.assertEqual(self.progress(box, jobs), [True, True, True])
+
+    def test_scenario_shared_authority_pause(self):
+        self.assertEqual(SHARED_KINDS, ("claim lost", "ownership record unreadable", "genesis lost",
+                                        "state divergence", "repository-safety signal"))
+        legacy_job = {"id": "099-legacy-job", "issue": 55, "stage": "intake"}
+        for index, kind in enumerate(SHARED_KINDS):
+            with self.subTest(kind=kind):
+                box, jobs = self.jobs_box(f"shared-{index}")
+                ended, ended_nomination = box.add_job(3)  # a terminal job is not an active job
+                with creation_lock(box.lock_path) as handle:
+                    box.store.mark_terminal(ended["nomination"]["key"], creation_lock=handle)
+                self.assertEqual(classify(kind), "shared")
+                if kind == "claim lost":
+                    _controller_claim.reset_claim()  # the claim itself is what was lost: no claim needed
+                result = self.report(box, kind)
+                ids = sorted(job["id"] for job in jobs)
+                self.assertEqual(result, {"scope": "shared", "kind": kind, "paused": ids, "unreachable": []})
+                shared = json.loads((box.directory / "controller" / "shared-pause.json").read_text())
+                self.assertEqual(shared, {"version": 1, "at": self.clock.now, "kinds": [kind], "jobs": ids})
+                self.assertEqual([box.authority.load(job)["paused"] for job in jobs], [True, True, True])
+                self.assertEqual(self.progress(box, jobs), [False, False, False])
+                self.assertFalse(box.authority_path(ended).exists())  # the terminal job was not touched
+                self.assertTrue(may_progress(box.directory, legacy_job, authority=box.authority))
+                if kind != "claim lost":
+                    for job in jobs:
+                        with self.assertRaises(CheckpointRefused) as caught:
+                            effect_checkpoint(job, "push", bind_digest("push", job["id"], {"label": kind}),
+                                              "before")
+                        self.assertEqual(caught.exception.category, "paused")
+                # A resume request is refused by default and changes nothing.
+                snapshot = tree_digest(box.directory)
+                for call in (lambda: request_resume(box.directory),
+                             lambda: request_resume(box.directory, jobs[0]["id"])):
+                    with self.assertRaises(ClaimError) as caught:
+                        call()
+                    self.assertEqual(caught.exception.category, "recovery gate required")
+                self.assertEqual(tree_digest(box.directory), snapshot)
+                self.assertEqual(self.progress(box, jobs), [False, False, False])
+        with self.subTest("a second shared kind merges into the same record"):
+            self.clock.advance(7)
+            self.report(box, "genesis lost")
+            merged = json.loads((box.directory / "controller" / "shared-pause.json").read_text())
+            self.assertEqual((merged["kinds"], merged["at"]), (sorted([SHARED_KINDS[-1], "genesis lost"]),
+                                                               merged["at"]))
+            self.assertLess(merged["at"], self.clock.now)  # the first pause time is kept
+        with self.subTest("an unreadable shared pause record is still paused, and is replaced by a valid one"):
+            box, jobs = self.jobs_box("shared-corrupt")
+            path = box.directory / "controller" / "shared-pause.json"
+            path.write_text("{not json")
+            path.chmod(0o600)
+            self.assertEqual(self.progress(box, jobs), [False, False, False])
+            self.report(box, "state divergence")
+            self.assertEqual(json.loads(path.read_text())["kinds"], ["state divergence"])
+            self.assertEqual(self.progress(box, jobs), [False, False, False])
+        with self.subTest("without the controller directory every job is still paused, then the failure is reported"):
+            box, jobs = self.jobs_box("shared-no-directory")
+            shutil.rmtree(box.directory / "controller")
+            with self.assertRaises(ClaimError):
+                self.report(box, "ownership record unreadable")
+            self.assertEqual([box.authority.load(job)["paused"] for job in jobs], [True, True, True])
+            self.assertEqual(self.progress(box, jobs), [False, False, False])
+
+    def test_failure_kind_unclassified_refused(self):
+        self.assertEqual(set(SHARED_KINDS) & set(JOB_LOCAL_KINDS), set())
+        box, jobs = self.jobs_box("unclassified", 2)
+        self.report(box, "check failed", job_id=jobs[0]["id"])  # something already paused: it must stay so
+        snapshot = tree_digest(box.directory)
+        for bad in ("bogus", "", None, 5, ["claim lost"], "CLAIM LOST", "claim lost ", "check  failed",
+                    "state-divergence", "unknown"):
+            with self.subTest(kind=bad):
+                self.refused_claim("unclassified", classify, bad)
+                self.refused_claim("unclassified", self.report, box, bad)
+                self.refused_claim("unclassified", self.report, box, bad, job_id=jobs[1]["id"])
+                self.assertEqual(tree_digest(box.directory), snapshot)  # pauses nothing, clears nothing
+                self.assertEqual(self.progress(box, jobs), [False, True])
+                self.assertFalse((box.directory / "controller" / "shared-pause.json").exists())
 
 
 if __name__ == "__main__":

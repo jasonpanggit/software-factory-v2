@@ -41,18 +41,34 @@ import re
 import stat
 from pathlib import Path
 
+from _nomination_authority import AuthorityError
+from _nomination_store import JOB_ID, NominationBindingError, NominationStoreError
 from _validation_state import ValidationError, open_directory, read_regular, write_private
 
 CLAIM_DIRECTORY = "controller"
 RECORD_NAME = "claim.json"
 LOCK_NAME = "claim.lock"
+SHARED_PAUSE_NAME = "shared-pause.json"
 MAX_BYTES = 4096
 CONTROLLER_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RECORD_KEYS = frozenset({"version", "repository_id", "repository", "controller_id", "epoch", "acquired_at"})
+SHARED_PAUSE_KEYS = frozenset({"version", "kinds", "at", "jobs"})
+
+# Failure scopes (DR-08, AC-309). The two sets are closed and disjoint; a kind in neither is refused as
+# unclassified rather than guessed.
+SHARED_KINDS = ("claim lost", "ownership record unreadable", "genesis lost", "state divergence",
+                "repository-safety signal")
+JOB_LOCAL_KINDS = ("check failed", "review failed", "build blocked", "action uncertain")
+# The plan 08-02 pause-reason set is closed and has no failure-scope reason; this is the closest generic
+# fail-closed label ("leave the job paused"). The real failure kind lives in the shared pause record or is
+# known to the caller. Flagged in the 08-04 SUMMARY: a dedicated reason would need a change to
+# _nomination_authority.py, which this plan does not list.
+AUTHORITY_PAUSE_REASON = "transition conflict"
 
 # Fixed categories a ClaimError can carry (nothing else, never free text).
 CATEGORIES = ("not initialized", "already initialized", "record unreadable", "target mismatch", "contended",
-              "transfer not authorized", "not held", "claim lost", "invalid argument")
+              "transfer not authorized", "not held", "claim lost", "invalid argument", "unclassified",
+              "unknown job", "recovery gate required")
 
 
 class ClaimError(Exception):
@@ -272,3 +288,128 @@ def require_held():
     if record["epoch"] != held["epoch"] or record["controller_id"] != held["controller_id"]:
         raise ClaimError("claim lost")
     return dict(record)
+
+
+# ---- failure scopes, the shared pause and may_progress (DR-08, AC-309) --------
+
+
+def classify(kind):
+    """'shared' or 'job-local' for a declared failure kind. An unlisted kind is refused as
+    unclassified: it is never guessed, pauses nothing and clears nothing."""
+    if isinstance(kind, str) and kind in SHARED_KINDS:
+        return "shared"
+    if isinstance(kind, str) and kind in JOB_LOCAL_KINDS:
+        return "job-local"
+    raise ClaimError("unclassified")
+
+
+def _valid_shared_pause(data):
+    return (isinstance(data, dict) and set(data) == SHARED_PAUSE_KEYS and data["version"] == 1
+            and isinstance(data["kinds"], list) and data["kinds"]
+            and all(kind in SHARED_KINDS for kind in data["kinds"])
+            and data["kinds"] == sorted(set(data["kinds"])) and _int(data["at"])
+            and isinstance(data["jobs"], list) and data["jobs"] == sorted(set(data["jobs"]))
+            and all(isinstance(job, str) and JOB_ID.fullmatch(job) for job in data["jobs"]))
+
+
+def _read_shared_pause(directory):
+    """The shared pause record, or None when there is none. An unreadable or invalid record is
+    an error (the caller treats it as paused)."""
+    try:
+        data = json.loads(read_regular(directory, SHARED_PAUSE_NAME, MAX_BYTES, private=True))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, ValidationError):
+        raise ClaimError("record unreadable") from None
+    if not _valid_shared_pause(data):
+        raise ClaimError("record unreadable")
+    return data
+
+
+def _pause_authority(authority, job):
+    """Pause one job's authority (idempotent). Returns True when it is paused afterwards."""
+    for _ in range(2):  # one retry when a concurrent writer moved the revision
+        try:
+            state = authority.load(job)
+            if state is None:
+                return False
+            if not state["paused"]:
+                authority.pause(job, AUTHORITY_PAUSE_REASON, revision=state["revision"])
+            return True
+        except AuthorityError as error:
+            if error.category != "stale revision":
+                return False
+        except (NominationBindingError, NominationStoreError):
+            return False
+    return False
+
+
+def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
+    """Classify a failure and pause by scope.
+
+    job-local: pauses ONLY the named active job's authority. shared: writes the shared pause
+    record first (so a crash part-way still fails closed), then pauses the authority of EVERY
+    active nomination-bound job (store.active_bound_jobs). A shared failure needs no claim: the
+    claim itself may be what was lost. An authority that cannot be paused (unreadable, a
+    transition pending) is listed as unreachable; may_progress is already False for it.
+    An unlisted kind is refused as unclassified before anything is touched."""
+    scope = classify(kind)
+    if not callable(clock) or not _int(clock()):
+        raise ClaimError("invalid argument")
+    if (scope == "job-local") != (job_id is not None):
+        raise ClaimError("invalid argument")
+    try:
+        active = {job["id"]: job for job in store.active_bound_jobs()}
+    except NominationStoreError:
+        raise ClaimError("record unreadable") from None
+    if scope == "job-local":
+        if not (isinstance(job_id, str) and job_id in active):
+            raise ClaimError("unknown job")
+        targets = [active[job_id]]
+    else:
+        targets = [active[name] for name in sorted(active)]
+    record_error = None
+    if scope == "shared":
+        try:
+            with _Directory(state_root) as directory:
+                try:
+                    existing = _read_shared_pause(directory)
+                except ClaimError:
+                    existing = None  # an invalid record is replaced by a valid one: still paused
+                record = {"version": 1, "at": existing["at"] if existing else clock(),
+                          "kinds": sorted({*(existing["kinds"] if existing else ()), kind}),
+                          "jobs": sorted({*(existing["jobs"] if existing else ()), *active})}
+                try:
+                    write_private(directory, SHARED_PAUSE_NAME, _encode(record), replace=True)
+                except (OSError, ValidationError):
+                    raise ClaimError("record unreadable") from None
+        except ClaimError as error:
+            record_error = error  # still pause every job below, then report the failure
+    paused, unreachable = [], []
+    for job in targets:
+        (paused if _pause_authority(authority, job) else unreachable).append(job["id"])
+    if record_error is not None:
+        raise record_error
+    return {"scope": scope, "kind": kind, "paused": paused, "unreachable": unreachable}
+
+
+def may_progress(state_root, job, *, authority):
+    """May this job progress? A job without the nomination marker is unaffected (True, no reads).
+    A nomination-bound job may progress only when no shared pause record exists, its authority is
+    readable and it is not paused. Anything unreadable fails closed (False)."""
+    if not isinstance(job, dict) or "nomination" not in job:
+        return True
+    try:
+        with _Directory(state_root) as directory:
+            if _read_shared_pause(directory) is not None:
+                return False
+        state = authority.load(job)
+        return state is not None and not state["paused"]
+    except (ClaimError, AuthorityError, NominationBindingError, NominationStoreError):
+        return False
+
+
+def request_resume(state_root, job_id=None):
+    """A resume request after a failure pause. Refused by default and always, here: the recovery
+    gate of plan 08-07 supplies the only clearance. Nothing is read, written or cleared."""
+    raise ClaimError("recovery gate required")

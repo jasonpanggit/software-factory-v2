@@ -273,6 +273,19 @@ class NominationStore:
         with open_directory(self.directory) as directory:
             return self._entries(directory)
 
+    def active_bound_jobs(self):
+        """The markers of the active nomination-bound jobs, in job id order: ADMITTED records
+        bound to a job whose retention has not started. Each item carries what
+        nomination_binding needs (the job id and the original marker). Read only."""
+        found = []
+        for record in sorted(self.entries().values(), key=lambda item: item["job_id"] or ""):
+            if (record["tombstone"] or record["disposition"] != ADMITTED or record["job_id"] is None
+                    or record["terminal_at"] is not None):
+                continue
+            found.append({"id": record["job_id"], "issue": record["issue"],
+                          "nomination": {"key": record["key"], "digest": record["digest"]}})
+        return found
+
     # ---- refusal and audit ---------------------------------------------------
 
     def _refuse(self, category):
