@@ -129,6 +129,8 @@ def _valid_record(record, name):
         return False
     if record["disposition"] in NON_FINAL and record["terminal_at"] is not None:
         return False
+    if record["tombstone"] and (record["terminal_at"] is None or record["disposition"] in NON_FINAL):
+        return False
     if not record["tombstone"]:
         bound = record["nomination"]
         return (_int(record["recorded_at"]) and isinstance(bound, dict) and set(bound) == set(BOUND_KEYS)
@@ -315,7 +317,7 @@ class NominationStore:
         now = self._now()
         self._check_window(nomination, now)
         with open_directory(self.directory) as directory:
-            entries = self._entries(directory)
+            entries = self._maintain(directory, self._entries(directory), now)
             if nomination.key in entries:
                 return IGNORED_DUPLICATE
             same_issue = any(e["repository_id"] == nomination.repository_id and e["issue"] == nomination.issue
@@ -347,6 +349,106 @@ class NominationStore:
             if record is None or record["disposition"] != ADMITTED_UNPUBLISHED or record["job_id"] is None:
                 raise NominationStoreError("nomination record cannot be marked published")
             self._write(directory, {**record, "disposition": ADMITTED})
+
+    def mark_terminal(self, key, *, creation_lock):
+        """Start retention: the record's request reached a terminal outcome (for an
+        ADMITTED record, its job is terminal). Retention runs from this moment."""
+        self._require_lock(creation_lock)
+        with open_directory(self.directory) as directory:
+            record = self.read_record(key)
+            if (record is None or record["tombstone"] or record["disposition"] in NON_FINAL
+                    or record["terminal_at"] is not None):
+                raise NominationStoreError("nomination record cannot be marked terminal")
+            self._write(directory, {**record, "terminal_at": self._now()})
+
+    def admit_resume(self, nomination, *, creation_lock):
+        """Record a RESUME entry. Only RESUME kinds may use the reserved headroom."""
+        self._require_lock(creation_lock)
+        now = self._now()
+        self._check_window(nomination, now)
+        with open_directory(self.directory) as directory:
+            entries = self._maintain(directory, self._entries(directory), now)
+            if nomination.key in entries:
+                return IGNORED_DUPLICATE
+            self._write_new(directory, entries, nomination, RESUME, resume=True)
+            return RESUME
+
+    # ---- expiry, pruning and reconcile ---------------------------------------
+
+    def _maintain(self, directory, entries, now):
+        """Expire terminal full records into minimal tombstones after retention,
+        then prune tombstones strictly older than window plus margin (measured
+        from comment creation time). Runs before counting and never to make room
+        for new work; a non-final entry has no terminal time and is never touched."""
+        for key, record in list(entries.items()):
+            if record["tombstone"] or record["terminal_at"] is None:
+                continue
+            if now - record["terminal_at"] > self.limits.retention_seconds:
+                tombstone = {name: record[name] for name in TOMBSTONE_KEYS}
+                tombstone["tombstone"] = True
+                self._write(directory, tombstone)
+                entries[key] = tombstone
+        horizon = self.limits.window_seconds + self.limits.skew_margin_seconds
+        pruned = False
+        for key, record in list(entries.items()):
+            if record["tombstone"] and now - record["created_at"] > horizon:
+                os.unlink(_record_name(record["repository_id"], record["issue"], record["comment_id"]),
+                          dir_fd=directory)
+                del entries[key]
+                pruned = True
+        if pruned:
+            os.fsync(directory)
+        return entries
+
+    def maintain(self, *, creation_lock):
+        self._require_lock(creation_lock)
+        with open_directory(self.directory) as directory:
+            return self._maintain(directory, self._entries(directory), self._now())
+
+    def _job_marker_matches(self, record):
+        """True when the job directory exists with a matching marker; False when it
+        is absent. A present but unreadable or non-matching job fails closed."""
+        job_id = record["job_id"]
+        if job_id is None:
+            return False
+        job_file = self.jobs_dir / job_id / "job.json"
+        if not (self.jobs_dir / job_id).exists():
+            return False
+        try:
+            job = json.loads(job_file.read_text())
+        except (OSError, ValueError) as exc:
+            raise NominationStoreError("job exists but its nomination marker is unreadable") from exc
+        if not (isinstance(job, dict) and job.get("id") == job_id
+                and job.get("nomination") == {"key": record["key"], "digest": record["digest"]}):
+            raise NominationStoreError("job exists but its nomination marker does not match")
+        return True
+
+    def reconcile(self, *, creation_lock):
+        """Run on store open under the creation-lock proof. Removes orphan temporary
+        files (not done in the constructor, which cannot prove no writer is active),
+        then settles admitted-unpublished records: a matching job marker means
+        published; no job directory means closed-unpublished (consumed). It never
+        publishes and never creates a job."""
+        self._require_lock(creation_lock)
+        with open_directory(self.directory) as directory:
+            for name in os.listdir(directory):
+                if name.startswith(TEMPORARY_PREFIX):
+                    try:
+                        os.unlink(name, dir_fd=directory)
+                    except FileNotFoundError:
+                        pass
+            entries = self._entries(directory)
+            now = self._now()
+            for record in list(entries.values()):
+                if record["disposition"] != ADMITTED_UNPUBLISHED:
+                    continue
+                if self._job_marker_matches(record):
+                    updated = {**record, "disposition": ADMITTED}
+                else:
+                    updated = {**record, "disposition": CLOSED_UNPUBLISHED, "terminal_at": now}
+                self._write(directory, updated)
+                entries[record["key"]] = updated
+            return self._maintain(directory, entries, now)
 
 
 # ---- gate context: persists in sys.modules across job re-execution ----------

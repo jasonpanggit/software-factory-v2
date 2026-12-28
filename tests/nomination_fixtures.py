@@ -197,6 +197,25 @@ def make_store(directory, clock, lock_path, jobs_dir, **overrides):
                            lock_path, jobs_dir)
 
 
+def admit_under_lock(store, lock_path, nomination, *, active=(), full=False):
+    """Admit one nomination while holding the real creation lock (fixture callables)."""
+    with creation_lock(lock_path) as handle:
+        return store.admit(nomination, creation_lock=handle, active_jobs=lambda issue: list(active),
+                           capacity=lambda: full)
+
+
+def fill_store(store, lock_path, count, *, first_comment=5100, first_issue=400, created_at=FIXTURE_EPOCH,
+               full=False):
+    """Create `count` distinct-issue entries (admitted-unpublished, or QUEUED when full)."""
+    nominations = []
+    for offset in range(count):
+        nomination = fixture_nomination(first_comment + offset, issue=first_issue + offset,
+                                        created_at=created_at)
+        admit_under_lock(store, lock_path, nomination, full=full)
+        nominations.append(nomination)
+    return nominations
+
+
 def tree_digest(path):
     """A digest of every path and every file's content under a directory.
 
