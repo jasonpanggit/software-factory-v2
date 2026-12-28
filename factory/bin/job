@@ -967,6 +967,13 @@ def nomination_gate(nomination, number):
 
     from _controller_claim import require_held  # nomination branch only; legacy jobs never import it
     try:
+        token = getattr(nomination, "pass_token", None)
+        if token is not None:
+            # A queued nomination is promoted only by the claim-holder pass: the store accepts the token
+            # read from the Nomination object solely against the nonce _nomination_queue registered.
+            return gate_store().promote_queued(nomination, creation_lock=_creation_lock,
+                                               active_jobs=active_jobs, capacity=capacity,
+                                               claim_check=require_held, configured_concurrency=CONCURRENCY)
         return gate_store().admit(nomination, creation_lock=_creation_lock,
                                   active_jobs=active_jobs, capacity=capacity,
                                   claim_check=require_held, configured_concurrency=CONCURRENCY)

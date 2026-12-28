@@ -13,6 +13,7 @@ wall clock (the clock is injected).
 """
 
 import fcntl
+import hmac
 import json
 import os
 import re
@@ -40,7 +41,11 @@ ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID = "admitted-unpublished", "clo
 DISPOSITIONS = (ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE, ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID)
 NON_FINAL = (QUEUED, ADMITTED_UNPUBLISHED)
 TRANSITION = "authority transition"
-AUDIT_CATEGORIES = CATEGORIES + ("tombstone ceiling", TRANSITION)
+# A queued nomination that waited at least the long-wait threshold (plan 08-08): a fixed category and
+# the nomination key only (stable ids; never a body or a login).
+LONG_WAIT = "long wait"
+AUDIT_CATEGORIES = CATEGORIES + ("tombstone ceiling", TRANSITION, LONG_WAIT)
+LONG_WAIT_KEYS = frozenset({"seq", "at", "category", "key"})
 TRANSITION_KEYS = frozenset({"seq", "at", "category", "from_key", "from_author", "to_key", "to_author"})
 BOUND_KEYS = ("repository_id", "issue", "comment_id", "author_id", "body", "event_type", "created_at",
               "eligibility")
@@ -168,6 +173,8 @@ def _valid_audit_item(item):
         return (set(item) == TRANSITION_KEYS and all(isinstance(item[k], str) and KEY.fullmatch(item[k])
                                                     for k in ("from_key", "to_key"))
                 and _int(item["from_author"]) and _int(item["to_author"]))
+    if item["category"] == LONG_WAIT:
+        return set(item) == LONG_WAIT_KEYS and isinstance(item["key"], str) and bool(KEY.fullmatch(item["key"]))
     return set(item) == {"seq", "at", "category"}
 
 
@@ -379,7 +386,7 @@ class NominationStore:
 
     def audit(self, category):
         """Record a rejection: a fixed category, a sequence and a time. Nothing else."""
-        if category not in AUDIT_CATEGORIES or category == TRANSITION:
+        if category not in AUDIT_CATEGORIES or category in (TRANSITION, LONG_WAIT):
             raise ValueError("audit category is not in the fixed set")
         now = self._now()
         with open_directory(self.directory) as directory:
@@ -573,6 +580,80 @@ class NominationStore:
                 raise NominationStoreError("nomination record conflicts with the transition")
             return self._write_new(directory, entries, nomination, RESUME, resume=True, job_id=job_id)
 
+    # ---- queued nominations: the claim-holder wake-up pass (plan 08-08) ---------
+
+    def queued(self):
+        """The QUEUED full records, oldest first by durable sequence, then comment id. Read only: it
+        creates nothing and promotes nothing."""
+        found = [record for record in self.entries().values()
+                 if not record["tombstone"] and record["disposition"] == QUEUED]
+        return sorted(found, key=lambda record: (record["seq"], record["comment_id"]))
+
+    def promote_queued(self, nomination, *, creation_lock, active_jobs, capacity, claim_check=None,
+                       configured_concurrency=None):
+        """Promote ONE QUEUED record to admitted-unpublished while the caller holds the creation lock.
+
+        Only the claim-holder pass can call this successfully: the nomination must carry a pass token whose
+        nonce the queue module registered in this module's persisting context (register_pass_nonce); a
+        legacy or direct call carries no token and is refused before anything is read or written. The claim,
+        genesis and lock checks are the same as admit's. No admission window applies (the window is judged at
+        receipt, not at queue time). Returns ADMITTED (the record is now admitted-unpublished and the caller
+        goes on to bind and publish), QUEUED (capacity is still full: the record is unchanged and unconsumed)
+        or IGNORED_DUPLICATE (the issue gained an active job meanwhile: the record is consumed)."""
+        if not _pass_token_valid(getattr(nomination, "pass_token", None), getattr(nomination, "key", None)):
+            raise NominationStoreError("nomination pass token is not valid")
+        self._require_claim(claim_check, configured_concurrency)
+        self._require_genesis()
+        self._require_lock(creation_lock)
+        now = self._now()
+        with open_directory(self.directory) as directory:
+            record = self._entries(directory).get(nomination.key)
+            if (record is None or record["tombstone"] or record["disposition"] != QUEUED
+                    or record["digest"] != nomination.digest):
+                raise NominationStoreError("nomination record is not queued")
+            if active_jobs(record["issue"]):
+                self._write(directory, {**record, "disposition": IGNORED_DUPLICATE, "terminal_at": now})
+                return IGNORED_DUPLICATE
+            full = capacity()
+            if type(full) is not bool:
+                raise NominationStoreError("capacity answer must be a boolean")
+            if full:
+                return QUEUED
+            self._write(directory, {**record, "disposition": ADMITTED_UNPUBLISHED})
+            return ADMITTED
+
+    def mark_invalid(self, key, *, creation_lock):
+        """A QUEUED record failed re-validation at admission: it becomes INVALID and consumed (its comment
+        id is never admitted; only a fresh comment can ask again). Retention starts now."""
+        self._require_lock(creation_lock)
+        with open_directory(self.directory) as directory:
+            record = self.read_record(key)
+            if record is None or record["tombstone"] or record["disposition"] != QUEUED:
+                raise NominationStoreError("nomination record cannot be marked invalid")
+            self._write(directory, {**record, "disposition": INVALID, "terminal_at": self._now()})
+
+    def audit_long_wait(self, key):
+        """Record ONE long-wait entry for a queued nomination: the fixed category and the nomination key
+        only. Idempotent while an entry for the key is still inside the bounded audit window (the audit
+        store drops its oldest entries beyond the retention, so a later pass may write it again)."""
+        if not (isinstance(key, str) and KEY.fullmatch(key)):
+            raise ValueError("long-wait key is invalid")
+        now = self._now()
+        with open_directory(self.directory) as directory:
+            lock = os.open(AUDIT_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                data = self._audit_read(directory)
+                if any(item["category"] == LONG_WAIT and item["key"] == key for item in data["records"]):
+                    return False
+                data["records"].append({"seq": data["next_seq"], "at": now, "category": LONG_WAIT, "key": key})
+                data["next_seq"] += 1
+                data["records"] = data["records"][-self.limits.audit_retention:]
+                write_private(directory, AUDIT_NAME, _encode(data), replace=True)
+                return True
+            finally:
+                os.close(lock)
+
     # ---- expiry, pruning and reconcile ---------------------------------------
 
     def _maintain(self, directory, entries, now):
@@ -649,6 +730,31 @@ class NominationStore:
                 self._write(directory, updated)
                 entries[record["key"]] = updated
             return self._maintain(directory, entries, now)
+
+
+# ---- the pass token context: persists in sys.modules across job re-execution ----
+# Only the claim-holder pass (the _nomination_queue module) registers a nonce, for the duration of one
+# pass. The store accepts a promotion only from a nomination carrying a token with that nonce.
+
+_PASS_NONCE = None
+
+
+def register_pass_nonce(nonce):
+    global _PASS_NONCE
+    if not (isinstance(nonce, str) and len(nonce) >= 32):
+        raise NominationStoreError("pass nonce is invalid")
+    _PASS_NONCE = nonce
+
+
+def clear_pass_nonce():
+    global _PASS_NONCE
+    _PASS_NONCE = None
+
+
+def _pass_token_valid(token, key):
+    nonce = getattr(token, "nonce", None)
+    return (_PASS_NONCE is not None and isinstance(nonce, str) and isinstance(key, str)
+            and hmac.compare_digest(nonce.encode(), _PASS_NONCE.encode()) and getattr(token, "key", None) == key)
 
 
 # ---- gate context: persists in sys.modules across job re-execution ----------

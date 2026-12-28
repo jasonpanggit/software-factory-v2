@@ -38,7 +38,7 @@ from _nominated_grant import ROLE_FLAGS, pinned_inputs
 from _nominated_runner import drive, execute
 from _nominated_validation import ACCEPTED_STEPS, ORDINARY_APPROVALS, context as validation_context
 from _proof import evidence_digest
-from _validation_state import ORDINARY, PreDispatchRefused, model_binding, new_run, read_run
+from _validation_state import ORDINARY, PreDispatchRefused, ValidationError, model_binding, new_run, read_run
 from nominated_validation import create
 from test_nominated_integration import offline_effect_guard
 
@@ -678,3 +678,56 @@ class CheckoutMixin:
         drive(state, self.root, executor.perform, read_provider=provider)
         return execute(state, self.root, self.approved(state, "create"),
                        make_nominated_perform(nomination, outcomes), read_provider=provider)
+
+
+class FixtureAdmitter:
+    """FIXTURE-ONLY admitter for the queue pass (plan 08-08, P8-D1): no production admitter exists.
+
+    For each nomination it builds a fresh ordinary-run admission environment in the checkout and drives
+    the real create step through make_nominated_perform, exactly as the tracer does. It returns what
+    cmd_create returned: a job id (admitted), "QUEUED", "IGNORED_DUPLICATE", or None when the create step
+    was never reached. It keeps no state the pass could rely on: the pass token travels on the nomination.
+    """
+
+    def __init__(self, case, prefix="queue"):
+        self.case = case
+        self.prefix = prefix  # distinct prefixes keep two admitters' run-state files apart
+        self.calls = []      # the key of every nomination handed to it, in order
+        self.outcomes = []   # what cmd_create returned for each call
+
+    def next_target(self):
+        numbers = [int(m.group(1)) for entry in (self.case.jobs.iterdir() if self.case.jobs.exists() else [])
+                   if (m := re.match(r"^(\d+)-", entry.name))]
+        return f"{max(numbers, default=0) + 1:03d}-add-a-number"
+
+    def __call__(self, nomination):
+        name = f"{self.prefix}-{len(self.calls) + 1}"
+        state, target, provider, _ = self.case.configure_nominated_admission(
+            name=name, issue_number=nomination.issue, target=self.next_target())
+        outcomes = []
+        self.calls.append(nomination.key)
+        try:
+            self.case.run_nominated_create(state, provider, nomination, outcomes)
+        except ValidationError:
+            # A non-job disposition (QUEUED, IGNORED_DUPLICATE) makes the real runner block the create
+            # step; `outcomes` holds what cmd_create returned. Anything raised before cmd_create ran
+            # (no outcome) is a real failure and propagates.
+            if not outcomes:
+                raise
+        result = outcomes[-1] if outcomes else None
+        self.outcomes.append(result)
+        return result
+
+
+def finish_job(jobs_dir, job_id):
+    """Fixture helper: move a published job to the terminal stage `merged` so it frees its slot. The real
+    lifecycle validation only accepts `merged` for a started effect with a confirmed candidate, so the
+    helper writes exactly that shape (the job's identity binding does not include these fields). Test
+    setup only; nothing production calls it."""
+    path = Path(jobs_dir) / job_id / "job.json"
+    job = json.loads(path.read_text())
+    job["admission"] = {**job["admission"], "effect": "started", "started_by": "a" * 64}
+    job["candidate"] = {"publication": "confirmed", "merge": "confirmed"}
+    job["pr"] = 1
+    job["stage"] = "merged"
+    path.write_text(json.dumps(job, indent=2) + "\n")
