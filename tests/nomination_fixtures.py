@@ -28,6 +28,7 @@ import _controller_claim
 import _nominated_executor as executor
 import _nomination_authority
 import _nomination_store
+import _state_genesis
 from _config import load_config, nominated_policy
 from _effect_fence import FenceDescription, fence_evidence, transfer_authorizer
 from _intake_admission import REVISION
@@ -312,12 +313,26 @@ def fixture_claim_check():
 _KEEP = object()
 
 
+def ensure_genesis(state_root, clock=None):
+    """Explicitly initialize the local state genesis for `state_root` (TEST SETUP ONLY: no production
+    code path creates it). Idempotent for the fixture's own restarts: an existing record is left
+    untouched. A test that wants genesis LOST deletes the record afterwards and never calls this again
+    for that root (or builds its store with genesis=False)."""
+    try:
+        _state_genesis.create_genesis(state_root, FIXTURE_TARGET, clock=clock or FixtureClock())
+    except _state_genesis.GenesisError as error:
+        if error.category != "already exists":
+            raise
+
+
 def make_store(directory, clock, lock_path, jobs_dir, *, claim_check=_KEEP, configured_concurrency=_KEEP,
-               **overrides):
+               genesis=True, **overrides):
     if claim_check is _KEEP:
         claim_check = fixture_claim_check
     if configured_concurrency is _KEEP:
         configured_concurrency = overrides.get("concurrency", FixtureLimits.concurrency)
+    if genesis:
+        ensure_genesis(directory)
     return NominationStore(Path(directory) / "nominations", FixtureLimits.limits(**overrides), clock,
                            lock_path, jobs_dir, claim_check=claim_check,
                            configured_concurrency=configured_concurrency)
