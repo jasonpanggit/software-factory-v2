@@ -20,14 +20,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-21)
 
 **Core value:** A maintainer can nominate a well-scoped issue and see it carried through implementation, verification, review, and an accurately reported merge outcome.
-**Current focus:** v0.3 — Durable Intake and Controller Safety. Roadmap defined (Phases 7–9; INTAKE-01 and HOST-02 in scope, HOST-01 deferred). Next: plan Phase 7 (design and readiness only; no product code until Gate A, no live activity without Gate B).
+**Current focus:** v0.3 — Durable Intake and Controller Safety. Phase 7 (design and readiness) is complete: design documents written, independently reviewed, P-01 to P-07 accepted by the maintainer, P-08 (allowlist identity) open. Next: a Gate A decision for Phase 8 (offline local slice). No product code until Gate A; no live activity without Gate B.
 
 ## Current Position
 
-Phase: 7 of 9 (Design & Readiness) — not yet planned
-Plan: —
-Status: Roadmap ready for review
-Last activity: 2026-12-28 — Milestone v0.3 started; v0.2 closed with HOST-01, HOST-02 and INTAKE-01 carried forward
+Phase: 7 of 9 complete; Phase 8 not yet planned
+Plan: 3/3 for Phase 7
+Status: Phase 7 complete; awaiting maintainer direction on Phase 8 planning and Gate A
+Last activity: 2026-12-28 — Phase 7 completed (local branch planning/v0.3-milestone, not pushed)
 
 ## Performance Metrics
 

@@ -34,8 +34,8 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 ## v0.3 — Durable Intake and Controller Safety
 
-- [ ] **Phase 7: Design & Readiness** - Turn the Phase 04 intake and controller decisions into a reviewable v0.3 design, Spec Kit specification and tasks, and a readiness proposal; no implementation or live activity.
-- [ ] **Phase 8: Offline Intake and Controller-Safety Slice** - Offline, fixture-based implementation and verification of durable nomination and single-controller safety; requires explicit Gate A after plan review.
+- [x] **Phase 7: Design & Readiness** - Complete 2026-12-28: reviewable v0.3 design, Spec Kit specification and tasks, and a readiness proposal; maintainer accepted P-01 to P-07; P-08 (allowlist identity) open. No implementation or live activity.
+- [ ] **Phase 8: Offline Intake and Controller-Safety Slice** - Offline, fixture-based implementation and verification of the local slice of durable nomination and single-controller safety; requires explicit Gate A after plan review.
 - [ ] **Phase 9: Optional Controlled Live Proof** - Conditional. One separately authorized live scenario under an exact Gate B; otherwise recorded BLOCKED, SKIP, or UNKNOWN.
 
 ## v0.1 — Local Factory Proof (Phase Details)
@@ -166,23 +166,23 @@ Plans:
 ### Phase 7: Design & Readiness
 **Goal**: The maintainer can review a bounded v0.3 design for durable nomination and single-controller safety, and know exactly which decisions and evidence are required before implementation or any live proof.
 **Depends on**: Phase 6
-**Requirements**: None — this is a planning/readiness prerequisite; INTAKE-01 and HOST-02 have a single final acceptance phase in Phase 8 (offline) with optional live evidence in Phase 9.
+**Requirements**: None — this is a planning/readiness prerequisite. Phase 8 can accept only the local slice of INTAKE-01 and HOST-02 on offline evidence; the complete requirements stay unmet in v0.3 (the cross-host and live-only parts are not provable offline), with optional live evidence in Phase 9.
 **Success Criteria** (what must be TRUE):
   1. The maintainer can review a Spec Kit specification and sequenced tasks for INTAKE-01 and HOST-02 that build on the Phase 04 decisions (the `/factory run` comment trigger, eligibility re-check before each protected effect) and the Phase 06 local proof, with offline implementation and optional live proof clearly separated.
   2. A reviewable decision record resolves or explicitly marks unresolved: durable nomination storage and deduplication, request/actor provenance, controller exclusivity, the external-effect fence, ambiguous-effect handling, bounded concurrency and recovery, and state genesis/divergence. Anything that depends on a second host is marked as such and not claimed.
   3. The design states which existing code it extends (for example the maintainer-intake admission and the nominated runner) and which behaviors it must not change.
   4. The readiness proposal lists the evidence needed to accept INTAKE-01 and HOST-02, keeps HOST-01 deferred, and states that plan review alone authorizes neither Gate A nor Gate B.
-**Plans**: 0/3 plans executed
+**Plans**: 3/3 plans executed
 
 Plans:
-- [ ] 07-01-PLAN.md — Ground the design in the existing code: cited inventory of existing, operator-manual and gap behaviors for INTAKE-01 and HOST-02
-- [ ] 07-02-PLAN.md — Decision record (DR-01 to DR-13) and Spec Kit specification in specs/003-durable-intake-controller-safety/
-- [ ] 07-03-PLAN.md — Sequenced Spec Kit tasks, Phase 7 readiness proposal, and cross-document audit
+- [x] 07-01-PLAN.md — Ground the design in the existing code: cited inventory of existing, operator-manual and gap behaviors for INTAKE-01 and HOST-02
+- [x] 07-02-PLAN.md — Decision record (DR-01 to DR-13) and Spec Kit specification in specs/003-durable-intake-controller-safety/
+- [x] 07-03-PLAN.md — Sequenced Spec Kit tasks, Phase 7 readiness proposal, and cross-document audit
 
 **Artifacts**: Reviewable Spec Kit specification/tasks and a Phase 7 readiness proposal; no product-code changes or live actions.
 
 ### Phase 8: Offline Intake and Controller-Safety Slice
-**Goal**: A maintainer nomination and the controller's claim and recovery behavior are proven offline against fixtures, so INTAKE-01 and HOST-02 can be accepted on offline evidence for the local controller, within stated limits.
+**Goal**: A maintainer nomination and the controller's claim and recovery behavior are proven offline against fixtures, so the local slice of INTAKE-01 and HOST-02 can be accepted on offline evidence for the local controller, within stated limits. The complete requirements stay unmet: the cross-host and live-only parts are not provable offline.
 **Depends on**: Phase 7
 **Execution gate (A)**: Offline only. Requires explicit maintainer approval for local implementation and offline tests after plan review. Gate A permits no model call, sandbox write, GitHub change, Actions run, or merge.
 **Requirements**: INTAKE-01, HOST-02
@@ -218,6 +218,6 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 4. Design & Readiness | 4/4 | Verified complete (10/10 must-haves); HOST-01/HOST-02 remain blocked pending evidence | 2026-12-23 |
 | 5. Offline Fixture Slice | 2/2 | Offline verification passed (6/6); UAT accepted (6/6). Legacy regression remains UNKNOWN/unrun and deferred to Phase 06; no live acceptance. | 2026-12-23 |
 | 6. Optional Controlled Live Proof | 2/2 | Passed (qualified) 2026-12-28: one operator-nominated live attempt (issue 31, same-Mac runner, hooks intact) completed PASS and was independently re-reviewed; verification `passed` (5/5, truth 3 qualified). HOST-01, HOST-02 and INTAKE-01 remain unaccepted | 2026-12-28 |
-| 7. Design & Readiness (v0.3) | 0/0 | Not started | - |
+| 7. Design & Readiness (v0.3) | 3/3 | Complete: design documents written and independently reviewed; P-01 to P-07 accepted by the maintainer, P-08 open; no product code, no gate granted | 2026-12-28 |
 | 8. Offline Intake and Controller-Safety Slice (v0.3) | 0/0 | Not started; requires explicit Gate A | - |
 | 9. Optional Controlled Live Proof (v0.3) | 0/0 | Not started; conditional on a separate Gate B | - |

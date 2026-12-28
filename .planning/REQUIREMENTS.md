@@ -160,8 +160,8 @@ phase's verification accepts them; Phase 7 is design only and accepts nothing.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| INTAKE-01 | Phase 8 (offline); Phase 9 optional live evidence | Pending (unmet) |
-| HOST-02 | Phase 8 (offline); Phase 9 optional live evidence | Pending (unmet); the cross-host part needs a second host and is not claimable from offline fixtures |
+| INTAKE-01 | Phase 8 (offline local slice); Phase 9 optional live evidence | Pending (unmet); Phase 8 can accept only the local slice, and live-only parts (delivery authenticity, permission timing, edit-marker reliability) stay UNKNOWN |
+| HOST-02 | Phase 8 (offline local slice); Phase 9 optional live evidence | Pending (unmet); Phase 8 can accept only the local slice; the cross-host part needs a second host and is not claimable from offline fixtures |
 | HOST-01 | Deferred beyond v0.3 | **Deferred (unmet)**; blocked pending an eligible Actions publication identity and the normal required-check trigger path |
 
 **v0.3 coverage:** 3 requirements carried; 2 mapped to v0.3 phases; 1 deferred; 0 unmapped.

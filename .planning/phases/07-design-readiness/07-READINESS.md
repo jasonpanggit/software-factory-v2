@@ -91,6 +91,8 @@ These are real policy choices, not mechanisms the evidence can settle. Each has 
 | P-07 | DR-07 | Accept authoritative read-back as the reconciliation mechanism under the RESOLVED no-blind-replay policy | Accept | E-10 |
 | P-08 | DR-04 | Stable allowlist identity format, owner and change process (left open by Phase 04) | Maintainer to name the format and owner | U-09 |
 
+**Maintainer decisions recorded (2026-12-28).** The maintainer accepted the recommendation for P-01 to P-07 as written above. P-08 is left open and stays UNKNOWN (U-09) until the maintainer names the format and owner. These choices settle the policy questions only. The decisions they relate to keep their DR statuses (the mechanisms remain PROPOSED until Phase 8 produces the evidence), and this record grants neither Gate A nor Gate B.
+
 ## HOST-01 (Deferred)
 
 HOST-01 stays Deferred and unmet beyond v0.3. It is blocked pending an eligible Actions publication identity and the normal required-check trigger path. Nothing in v0.3 plans, evidences or accepts it: no task, evidence row or acceptance criterion concerns it, and no publisher, collector or shared-state source is selected. Phase 04 D-08, D-09 and D-10 (dashboard freshness and liveness) stay with HOST-01 and are not contradicted here; the one overlap, that heartbeat loss grants neither takeover nor replay, is carried by D-07 alone. INTAKE-01 and HOST-02 remain Pending (unmet) until a later phase's verification accepts them.
