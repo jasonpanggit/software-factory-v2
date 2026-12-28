@@ -9,12 +9,19 @@ race, real permission-query identity and real delivery authenticity stay UNKNOWN
 (U-06, U-07, U-10). Contract only (fake executor); real cmd_publish re-entry not changed (P8-D2).
 """
 
+import contextlib
+import io
+import json
+import runpy
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
 from nomination_fixtures import (FIRST_COMMENT, FakePermissionReader, FakeProvider, fixture_allowlist_check,
                                  offline_effect_guard)
 from test_nomination_invalidation import Sandbox
@@ -241,6 +248,157 @@ class CheckpointTestCase(unittest.TestCase):
             _nomination_store.reset_gate()
             self.refused("authority unreadable", job, "push", self.digest(job, "push", "store"))
         self.assertEqual(self.dispatched, ["control"])
+
+    # ---- the push-to-pull-request gap, through a runpy copy of the real cmd_publish -------------
+
+    def publish_case(self, name, index, *, after_push=None, bound=True):
+        """Run the real cmd_publish with fakes assigned through its own globals.
+
+        The job script is loaded with runpy.run_path (not through with_job_intake, which re-executes
+        it on every call and would discard fakes); fakes are assigned into cmd_publish.__globals__
+        (assigning into the dictionary run_path returns would not reach the functions). The checkpoint
+        context lives in _effect_checkpoint, a normally imported module that persists in sys.modules.
+        """
+        box, job = self.box_and_job(name, index)
+        folder = self.directory / f"job-{name}"
+        folder.mkdir()
+        head, base = "a" * 40, "b" * 40
+        if not bound:
+            job = {key: value for key, value in job.items() if key != "nomination"}
+        job.update(pipeline="nominated", stage="build", branch=f"factory/{job['id']}", title="Fixture",
+                   worktree=str(folder / "worktree"),
+                   candidate={"publication": "not-started", "head": head, "base": base})
+        approval = folder / "approval.json"
+        approval.write_text(json.dumps({"publish": True, "issue": job["issue"], "branch": job["branch"],
+                                        "head": head, "repository": "owner/repo", "operator": "fixture-operator"}))
+        namespace = runpy.run_path(str(ROOT / "factory" / "bin" / "job"))
+        publish = namespace["cmd_publish"]
+        scope = publish.__globals__
+        record = types.SimpleNamespace(box=box, job=job, pushes=[], pr_creates=[], git_calls=[], saves=[],
+                                       pushed=False, pr_exists=False, error=None, output="")
+
+        def git(_job, *args, check=True):
+            record.git_calls.append(args)
+            if args[:2] == ("status", "--porcelain"):
+                out = ""
+            elif args[0] == "branch":
+                out = job["branch"]
+            elif args[:2] == ("rev-parse", "HEAD"):
+                out = head
+            elif args[0] == "rev-parse":
+                out = base
+            elif args[0] == "ls-remote" and args[-1] == f"refs/heads/{scope['BASE']}":
+                out = f"{base}\t{args[-1]}"
+            elif args[0] == "ls-remote":
+                out = f"{head}\t{args[-1]}" if record.pushed else ""
+            elif args[0] == "push":
+                record.pushes.append(args)
+                record.pushed = True
+                if after_push is not None:
+                    after_push(record)
+                out = ""
+            else:
+                raise AssertionError(f"unexpected git call {args}")
+            return types.SimpleNamespace(stdout=out, stderr="", returncode=0)
+
+        def gh(*args):
+            if args[:2] == ("pr", "create"):
+                record.pr_creates.append(args)
+                record.pr_exists = True
+                return ""
+            if args[0] == "api":
+                return "fixture-operator\n"
+            raise AssertionError(f"unexpected gh call {args}")
+
+        def gh_json(*args):
+            if args[:2] == ("issue", "view"):
+                return {"state": "OPEN", "number": job["issue"]}
+            if args[:2] == ("pr", "list"):
+                return [{"number": 9, "url": "https://example.invalid/pull/9", "headRefOid": head,
+                         "baseRefName": scope["BASE"], "isCrossRepository": False}] if record.pr_exists else []
+            raise AssertionError(f"unexpected gh_json call {args}")
+
+        fakes = {"git": git, "gh": gh, "gh_json": gh_json, "origin_repository": lambda _job: "owner/repo",
+                 "job_dir": lambda _id: folder,
+                 "save_intent": lambda j: record.saves.append(("intent", j["candidate"]["publication"])),
+                 "save_confirmation": lambda j: record.saves.append(("confirmation", j["candidate"]["publication"]))}
+
+        def call():
+            with patch.dict(scope, fakes), contextlib.redirect_stdout(io.StringIO()) as out:
+                try:
+                    publish(job, str(approval))
+                except (scope["Refused"], CheckpointRefused) as error:
+                    record.error = str(error)
+                record.output = out.getvalue()
+            return record
+
+        record.call = call
+        return record
+
+    def assert_gap_blocked(self, record, expected_category):
+        """The shared outcome of a loss between the push and the pull-request creation."""
+        self.assertEqual(record.error, f"effect checkpoint refused: {expected_category}")
+        self.assertEqual(len(record.pushes), 1)  # the push ran once and is never repeated
+        self.assertEqual(record.pr_creates, [])  # the pull request was never created
+        # no rollback or replacement: the only state-changing git call is that one push
+        changing = [c for c in record.git_calls if c[0] in {"push", "reset", "checkout", "clean", "update-ref"}]
+        self.assertEqual(changing, [record.pushes[0]])
+        self.assertEqual(record.job["candidate"]["publication"], "push-started")  # state machine unchanged
+        self.assertEqual(record.saves, [("intent", "push-started")])  # pr-started was never reached
+        state = record.box.authority.load(record.job)
+        self.assertTrue(state["paused"])
+        # the ledger shows the push confirmed and no pr_create entry at all (not started)
+        self.assertEqual(len(state["ledger"]), 1)
+        (name, status), = state["ledger"].items()
+        self.assertTrue(name.startswith("push-"))
+        self.assertEqual(status, CONFIRMED)
+        return state
+
+    def test_scenario_permission_loss_between_push_and_pull_request_creation(self):
+        with self.subTest("positive control: without a loss the publication completes"):
+            record = self.publish_case("whole", 0).call()
+            self.assertIsNone(record.error)
+            self.assertEqual((len(record.pushes), len(record.pr_creates)), (1, 1))
+            self.assertEqual(record.job["candidate"]["publication"], "confirmed")
+            self.assertEqual(sorted(record.box.raw(record.job)["ledger"].values()), [CONFIRMED, CONFIRMED])
+        with self.subTest("eligibility lost after the push"):
+            record = self.publish_case("lost", 1, after_push=lambda r: setattr(r.box.reader, "role", "read")).call()
+            state = self.assert_gap_blocked(record, "eligibility lost")
+            self.assertEqual(state["pause_reason"], "eligibility lost")
+        with self.subTest("permission uncertain after the push"):
+            record = self.publish_case("uncertain", 2, after_push=lambda r: setattr(
+                r.box.reader, "error", RuntimeError("fixture permission read failed"))).call()
+            self.assert_gap_blocked(record, "permission uncertain")
+        with self.subTest("re-entry is unchanged: the existing refusal to continue still applies"):
+            again = record.call()
+            self.assertIn("publication already started", again.error)
+            self.assertEqual(len(record.pushes), 1)
+        with self.subTest("legacy job: cmd_publish makes zero checkpoint reads and behaves as before"):
+            spy_provider, spy_reader = FakeProvider(), FakePermissionReader("write")
+            record = self.publish_case("legacy", 3, bound=False)
+            _effect_checkpoint.configure(record.box.store, spy_provider, spy_reader, fixture_allowlist_check)
+            self.assertNotIn("nomination", record.job)
+            record.call()
+            self.assertIsNone(record.error)
+            self.assertEqual((len(record.pushes), len(record.pr_creates)), (1, 1))
+            self.assertEqual(record.job["candidate"]["publication"], "confirmed")
+            self.assertEqual((spy_provider.reads, spy_reader.reads), (0, 0))
+
+    def test_scenario_edit_between_push_and_pull_request_creation(self):
+        with self.subTest("edit after the push"):
+            record = self.publish_case("edited", 0, after_push=lambda r: r.box.provider.edit(
+                r.box.nomination.comment_id, "/factory run --now", r.box.clock.now + 5)).call()
+            state = self.assert_gap_blocked(record, "nomination edited")
+            self.assertEqual(state["pause_reason"], "nomination edited")
+        with self.subTest("deletion after the push"):
+            record = self.publish_case("deleted", 1, after_push=lambda r: r.box.provider.delete(
+                r.box.nomination.comment_id)).call()
+            state = self.assert_gap_blocked(record, "nomination deleted")
+            self.assertEqual(state["pause_reason"], "nomination deleted")
+        with self.subTest("unavailable re-fetch after the push"):
+            record = self.publish_case("unavailable", 2, after_push=lambda r: setattr(
+                r.box.provider, "unavailable", True)).call()
+            self.assert_gap_blocked(record, "re-fetch unavailable")
 
 
 if __name__ == "__main__":

@@ -49,9 +49,73 @@ SHA256 = re.compile(r"[a-f0-9]{64}")
 CATEGORIES = tuple(dict.fromkeys(AUTHORITY_CATEGORIES + (
     "unconfigured", "unbound effect", "permission uncertain", "unconfirmed effect")))
 
-# The call-site registry: "<file under factory/bin>:<function>" -> entry. Filled by
-# plan 08-03 task 2 (tests/test_effect_callsites.py reads it); empty here.
-CALL_SITES = {}
+# The call-site registry (DR-04, T-08-11): "<module under factory/bin, no extension>:<function>" ->
+#   {"status": "checkpointed", "gates": [{"effect_class", "checkpoint": call name, "marker": a constant
+#     among that call's positional arguments (or a tuple of constants that must all be among them), "effect":
+#     (call name, marker), optional "after": (call name, marker or None)}]}  or
+#     {"status": "excluded", "reason": written reason}.
+# tests/test_effect_callsites.py scans factory/bin with the AST and fails when a function that contains a
+# gh write subcommand, a git push or a model-launch argument is neither checkpointed nor excluded here, or
+# when a checkpointed site calls its checkpoint after (or without) the effect. Every excluded site is listed
+# for maintainer review in the plan 08-03 SUMMARY. The marker "**" means "a call with a ** keyword".
+CALL_SITES = {
+    "job:cmd_publish": {"status": "checkpointed", "gates": [
+        {"effect_class": "push", "checkpoint": "effect_checkpoint", "marker": ("push", "before"),
+         "effect": ("git", "push"), "after": ("effect_checkpoint", ("push", "confirm"))},
+        {"effect_class": "pr_create", "checkpoint": "effect_checkpoint", "marker": ("pr_create", "before"),
+         "effect": ("gh", "create"), "after": ("effect_checkpoint", ("pr_create", "confirm"))}]},
+    "job:cmd_merge_nominated": {"status": "checkpointed", "gates": [
+        {"effect_class": "pr_ready", "checkpoint": "effect_checkpoint", "marker": ("pr_ready", "before"),
+         "effect": ("gh", "ready"), "after": ("effect_checkpoint", ("pr_ready", "confirm"))},
+        {"effect_class": "merge", "checkpoint": "effect_checkpoint", "marker": ("merge", "before"),
+         "effect": ("gh", "merge"), "after": ("effect_checkpoint", ("merge", "confirm"))}]},
+    "dispatch:main": {"status": "checkpointed", "gates": [
+        {"effect_class": "launch", "checkpoint": "role_launch_boundary", "marker": "before-role",
+         "effect": ("run", "**"), "after": ("role_launch_boundary", "after-role")}]},
+    "job:comment": {"status": "excluded", "reason": (
+        "helper with no job in scope (kind and number only); every caller is a legacy v0.1 path under a "
+        "pipeline != nominated guard, and a nomination-bound job always has pipeline nominated")},
+    "job:label": {"status": "excluded", "reason": (
+        "helper with no job in scope (kind and number only); every caller is a legacy v0.1 path under a "
+        "pipeline != nominated guard, and a nomination-bound job always has pipeline nominated")},
+    "job:advance": {"status": "excluded", "reason": (
+        "its remote writes (issue comments and labels, pr close, pr ready, branch delete) sit only in branches "
+        "that require or test pipeline != nominated; the nominated branches run local git and reads only")},
+    "job:cmd_merge": {"status": "excluded", "reason": (
+        "the v0.1 merge path; it refuses every nominated job in its first statement, and a nomination-bound "
+        "job always has pipeline nominated")},
+    "job:cmd_candidate": {"status": "excluded", "reason": (
+        "no remote effect: the merge constant is a candidate state key and every git call is local")},
+    "_nominated_executor:invoke": {"status": "excluded", "reason": (
+        "runs the local factory command line for an operation; any remote effect happens inside that command "
+        "(job publish, job merge-nominated, dispatch), which are checkpointed at their own sites")},
+    "_nominated_grant:provider_context": {"status": "excluded", "reason": (
+        "resolves the copilot executable path only; it launches nothing")},
+    "_nominated_preflight:preflight": {"status": "excluded", "reason": (
+        "read-only GitHub requests (method GET); the merge constant is a configuration value check")},
+    "_nominated_remote:verify_failure": {"status": "excluded", "reason": (
+        "read-only verification of an already recorded outcome; the constants are state names")},
+    "_nominated_remote:verify_ordinary": {"status": "excluded", "reason": (
+        "read-only verification of an already recorded outcome; the constants are state names")},
+    "_nominated_validation:context": {"status": "excluded", "reason": (
+        "reads the observed inputs of an operation (local git rev-parse, branch and status reads) and holds "
+        "operation-name tables; it dispatches no remote effect")},
+    "_nominated_validation:factory_operation": {"status": "excluded", "reason": (
+        "builds and runs the local factory command line; remote effects happen inside the job commands, "
+        "which are checkpointed at their own sites")},
+    "_proof_cli:role_argv": {"status": "excluded", "reason": (
+        "validation proof harness argument builder; not job-based and carries no nomination")},
+    "_proof_cli:acp_has_model": {"status": "excluded", "reason": (
+        "validation proof harness model-availability probe; not job-based and carries no nomination")},
+    "_proof_cli:publish": {"status": "excluded", "reason": (
+        "validation proof harness sandbox publication (a real push, pull-request creation and merge through "
+        "the API); bound by the validation run's own action digest, not by a nomination, and has no job in "
+        "scope; MAINTAINER REVIEW: it is a remote write with no per-effect nomination checkpoint")},
+    "dispatch:command": {"status": "excluded", "reason": (
+        "builds the argument vector of a role launch only; the launch itself is dispatch:main")},
+    "doctor:main": {"status": "excluded", "reason": (
+        "environment self-check: copilot --version and gh auth status; no model call and no write")},
+}
 
 
 class CheckpointRefused(ValidationError):
@@ -60,7 +124,7 @@ class CheckpointRefused(ValidationError):
     def __init__(self, category):
         if category not in CATEGORIES:
             category = "authority unreadable"
-        super().__init__(category)
+        super().__init__(f"effect checkpoint refused: {category}")
         self.category = category
 
 

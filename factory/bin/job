@@ -1507,6 +1507,7 @@ def cmd_inject_sandbox_failure(job, approval_path):
 
 
 def cmd_publish(job, approval_path):
+    from _effect_checkpoint import bind_digest, effect_checkpoint  # per-effect checkpoint (DR-04)
     require(job.get("pipeline") == "nominated" and job["stage"] == "build",
             "publish requires a nominated job in the build stage")
     candidate = job.get("candidate") or {}
@@ -1558,6 +1559,9 @@ def cmd_publish(job, approval_path):
         require(not remote_branch, "the branch already exists on origin; inspect it before proceeding")
     body = job_dir(job["id"]) / "publication-body.md"
     body.write_text(f"Closes #{job['issue']}\n\nSee the factory build report for details.\n")
+    push_digest = bind_digest("push", job["id"], {"head": candidate["head"], "branch": job["branch"],
+                                                   "repository": repository})
+    effect_checkpoint(job, "push", push_digest, "before")
     candidate["publication"] = "push-started"
     save_intent(job)
     git(job, "push", "origin", f"{candidate['head']}:refs/heads/{job['branch']}")
@@ -1565,7 +1569,11 @@ def cmd_publish(job, approval_path):
                     f"refs/heads/{job['branch']}").stdout.split()
     require(len(published) == 2 and published[0] == candidate["head"],
             "pushed candidate head is unconfirmed; inspect before recovery")
+    effect_checkpoint(job, "push", push_digest, "confirm")
     if not previous_head:
+        pr_digest = bind_digest("pr_create", job["id"], {"head": candidate["head"], "branch": job["branch"],
+                                                          "base": BASE, "repository": repository})
+        effect_checkpoint(job, "pr_create", pr_digest, "before")
         candidate["publication"] = "pr-started"
         save_intent(job)
         gh("pr", "create", "--repo", repository, "--draft", "--base", BASE, "--head", job["branch"],
@@ -1576,6 +1584,8 @@ def cmd_publish(job, approval_path):
             and prs[0]["headRefOid"] == candidate["head"]
             and prs[0]["baseRefName"] == BASE and prs[0]["isCrossRepository"] is False,
             "PR creation is unconfirmed or the PR head/base differs; inspect before recovery")
+    if not previous_head:
+        effect_checkpoint(job, "pr_create", pr_digest, "confirm")
     job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
     candidate["publication"] = "confirmed"
     save_confirmation(job)
@@ -1583,6 +1593,7 @@ def cmd_publish(job, approval_path):
 
 
 def cmd_merge_nominated(job, approval_path):
+    from _effect_checkpoint import bind_digest, effect_checkpoint  # per-effect checkpoint (DR-04)
     require(job.get("pipeline") == "nominated" and job["stage"] == "approve",
             "nominated merge requires a job in the approval stage")
     candidate = job.get("candidate") or {}
@@ -1629,9 +1640,16 @@ def cmd_merge_nominated(job, approval_path):
     save_intent(job)
     pr = gh_json("pr", "view", str(job["pr"]), "--repo", repository, "--json", "isDraft")
     if pr["isDraft"]:
+        ready_digest = bind_digest("pr_ready", job["id"], {"pr": job["pr"], "head": candidate["head"],
+                                                            "repository": repository})
+        effect_checkpoint(job, "pr_ready", ready_digest, "before")
         gh("pr", "ready", str(job["pr"]), "--repo", repository)
+        effect_checkpoint(job, "pr_ready", ready_digest, "confirm")
     verify_previous_retry(job)
     check_nominated_remote(job)
+    merge_digest = bind_digest("merge", job["id"], {"pr": job["pr"], "head": candidate["head"],
+                                                     "repository": repository, "method": CONFIG["merge_method"]})
+    effect_checkpoint(job, "merge", merge_digest, "before")
     candidate["merge"] = "started"
     if "action_id" in approval:
         candidate["merge_intent"] = evidence_digest(approval)
@@ -1643,6 +1661,7 @@ def cmd_merge_nominated(job, approval_path):
     require(result["state"] == "MERGED" and result["headRefOid"] == candidate["head"]
             and result["baseRefName"] == BASE,
             "GitHub did not confirm the intended merge; inspect before recovery")
+    effect_checkpoint(job, "merge", merge_digest, "confirm")
     candidate["merge"] = "confirmed"
     if "action_id" in approval:
         candidate["merge_acknowledgement"] = evidence_digest(approval)
