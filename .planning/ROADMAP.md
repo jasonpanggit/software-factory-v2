@@ -191,7 +191,18 @@ Plans:
   2. A competing controller defers without dispatching model work or changing job, PR, check, or merge state; an ambiguous effect is never blindly replayed.
   3. Stale revisions, late writes, and divergence are quarantined or refused, and a failed job does not stop unrelated jobs.
   4. The existing offline suite (661 tests) and v0.1/v0.2 behavior still pass; local fakes are reported as offline evidence and not as proof of GitHub or Actions guarantees.
-**Plans**: 0/0 — not yet planned
+**Plans**: 0/8 plans executed — planned; not executable before explicit Gate A
+
+Plans:
+- [ ] 08-01-PLAN.md — Baseline, then tracer (nomination through durable record, dedup, provenance re-fetch, the real publish and holds path with fixtures only), the durable-record, tombstone and audit contract (T301), and structural guards (wave 1)
+- [ ] 08-02-PLAN.md — Provenance and eligibility matrix, active-nomination invalidation and the atomic authority transition (T302; wave 2)
+- [ ] 08-03-PLAN.md — Shared per-effect checkpoint with call-site coverage guard (T303; wave 3)
+- [ ] 08-04-PLAN.md — Target-wide controller claim, concurrency bound, failure scope and shared pause (T304; wave 4)
+- [ ] 08-05-PLAN.md — Fence contract, ambiguous-effect handling, unique attempt identities and quarantine (T305; wave 5)
+- [ ] 08-06-PLAN.md — Explicit sole state genesis, loss detection and local divergence pause (T306; wave 6)
+- [ ] 08-07-PLAN.md — Recovery gating and resume contract against a fake executor, recovery-attempt bound, retry budget as an unwired standalone API (T307, T308; wave 7)
+- [ ] 08-08-PLAN.md — Wake-up-only bounded queue pass with resume bypass, per-scenario report and exact-count full-suite regression (T309, T310; wave 8)
+
 **UI hint**: yes
 
 ### Phase 9: Optional Controlled Live Proof

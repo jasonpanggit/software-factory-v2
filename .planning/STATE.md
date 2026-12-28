@@ -27,7 +27,17 @@ See: .planning/PROJECT.md (updated 2026-12-21)
 Phase: 7 of 9 complete; Phase 8 not yet planned
 Plan: 3/3 for Phase 7
 Status: Phase 7 complete; awaiting maintainer direction on Phase 8 planning and Gate A
-Last activity: 2026-12-28 — Phase 7 completed (local branch planning/v0.3-milestone, not pushed)
+Last activity: 2026-12-28 — Phase 7 completed (local branch planning/v0.3-milestone, not pushed); Phase 8 planned (8 plans); Gate A granted for Phase 8
+
+## Gate A — Phase 8 (granted 2026-12-28 by the maintainer)
+
+Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 offline execution". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** executing Phase 8 plans 08-01 to 08-08 in order — local code edits under `factory/` and `tests/` on branch `planning/v0.3-milestone`, offline tests only, local commits only.
+
+**Not permitted (unchanged):** any push; any model call; any sandbox or GitHub write; any Actions run; any live runner or live validation; any merge; network access; reading credentials. This is NOT Gate B. Each plan's own stop rule applies: halt and report on any failing check; never weaken a test or check.
+
+**Maintainer decisions carried into the plans:** P8-D1 (fixture-only acceptance supplier; Phase 8 delivers the nomination contract against fakes, not a production path), P8-D2 (`cmd_publish` state machine and re-entry unchanged; checkpoint and ledger calls around its existing effects are in scope and flagged for the maintainer's confirmation), P8-D3 (abandon not built; retry budget unwired; E-14 NOT PRODUCED). P-08 (allowlist identity) remains open and injected.
 
 ## Performance Metrics
 
