@@ -1,0 +1,332 @@
+# Phase 7 Decision Record: Durable Intake and Controller Safety (DR-01 to DR-13)
+
+## Boundary Statement
+
+This record is documentation only. It changes no code, calls no model, writes nothing to GitHub, runs no Actions workflow and merges nothing. Recommendations are proposals for maintainer review, not authorization, and nothing here is described as implemented. This record and the review of its plan grant neither Gate A nor Gate B: Phase 8 offline implementation and Phase 9 optional live proof each need their own separate decision, and earlier grants do not carry over.
+
+Phase 04 decisions D-01 to D-07 are carried forward as locked and are not reopened or softened by anything below:
+
+- D-01: the nomination is a newly created comment containing the exact `/factory run` command, with the event actor attributed from GitHub event provenance; labels stay discovery-only.
+- D-02: eligibility needs both current repository `write`, `maintain` or `admin` permission and membership in the configured maintainer allowlist; permission uncertainty fails closed.
+- D-03: an unauthorized request is a bounded local audit rejection, with no denial comment on the issue.
+- D-04: a duplicate nomination while an issue has an active job is idempotent and creates no second run; after a terminal job a fresh authorized comment is needed; edits, reactions and label changes are not new requests.
+- D-05: eligibility is re-checked before each protected external effect; on loss, future effects pause, dispatched operations are reconciled and a fresh eligible nomination is required.
+- D-06: a fresh eligible nomination resumes the same paused job only after every in-flight operation has a confirmed outcome; otherwise the job stays paused with an explicit `UNKNOWN`; an effect whose permission cannot be bound stays blocked.
+- D-07: a state revision or CAS, a timeout, lease age or heartbeat loss is not an external-effect fence and is not authority to take over; an ambiguous operation is never blindly cancelled or replayed.
+
+The decisions below add detail and never weaken these. Phase 04 D-08, D-09 and D-10 (dashboard freshness and liveness: five-minute heartbeat, last-known stage, separate source-refresh age) belong to the deferred HOST-01 and are not carried into v0.3, but nothing in this record contradicts them; D-09 (a stale or missing heartbeat implies no failure and permits no takeover or replay) overlaps D-07 (heartbeat loss is not authority), and DR-06 and DR-11 rely on that shared point only.
+
+Status vocabulary: RESOLVED means settled by a named Phase 04 locked decision; PROPOSED means a recommendation awaiting maintainer review; UNRESOLVED means evidence is missing and the gap is stated. Where one decision has a settled part and an open part, the Status line gives the status of the decision as a whole and the text names the parts. Evidence identifiers (EX, OM, GAP, PROP) refer to `07-DESIGN-INVENTORY.md`; citations are at its base commit d6b100c and this record does not re-assert anything the inventory does not support. Requirement scope is INTAKE-01 and HOST-02 only for one GitHub.com target; HOST-01 is not specified here.
+
+## Decision Summary
+
+| ID | Decision | Status | Second host |
+|----|----------|--------|-------------|
+| DR-01 | Durable nomination storage and deduplication key | PROPOSED | NONE |
+| DR-02 | Request and actor provenance binding | PROPOSED | NONE |
+| DR-03 | Edited-nomination invalidation | PROPOSED | NONE |
+| DR-04 | Permission re-check before each protected effect, fail closed | PROPOSED | NONE |
+| DR-05 | Controller exclusivity (single local controller) | PROPOSED | NOT PROVABLE FROM OFFLINE FIXTURES |
+| DR-06 | External-effect fence | UNRESOLVED | NOT PROVABLE FROM OFFLINE FIXTURES |
+| DR-07 | Ambiguous-effect handling | RESOLVED | NONE |
+| DR-08 | Bounded concurrency and failure isolation | PROPOSED | NONE |
+| DR-09 | State genesis and divergence | PROPOSED | NOT PROVABLE FROM OFFLINE FIXTURES |
+| DR-10 | Late-write quarantine and unique attempt identities | PROPOSED | NOT PROVABLE FROM OFFLINE FIXTURES |
+| DR-11 | Recovery gating | PROPOSED | NOT PROVABLE FROM OFFLINE FIXTURES |
+| DR-12 | Bounded retries | PROPOSED | NONE |
+| DR-13 | Bounded wake-up-only reconciliation | PROPOSED | NONE |
+
+### DR-01 Durable nomination storage and deduplication key
+
+**Question**: What identity makes a nomination durable and deduplicated, where does that record live relative to the existing job and intent records, how long is it kept, and how is a redelivery of the same comment told apart from a genuinely new comment?
+
+**Owns**: INTAKE-01 "duplicate or concurrent deliveries do not create duplicate jobs" and "durable nominations" (the storage and deduplication key).
+
+**Existing code**: Today the key is the local issue number or job id, not a request identity (GAP-01). `_live_intents` refuses two live intents for one job id (`factory/bin/_intake_admission.py:375-384`), `existing` refuses a second job for an issue with a published job under the creation lock (`factory/bin/job:987-990`, EX-03), and pending and cancelled intents hold the slot (EX-01). The inventory records, as an inference from reading and not exercised, that a staged-but-unpublished admission is not seen by the `existing` check, so the cap is the only guard in that window (`factory/bin/job:313`, tracer Step 4). No delivery, event or comment identity exists (ABSENT webhook, issue_comment in GAP-01).
+
+**Alternatives**:
+1. Key on repository id, issue number and the created comment's stable id, in a new durable nomination record kept beside the existing intent record. Trade-off: exact redelivery is a no-op and a new comment is distinguishable, but a new record type is added and must be kept consistent with intents (PROP-01).
+2. Key on repository and issue number only (extend today's key). Trade-off: smallest change, but a redelivery cannot be told from a second comment, so D-04's "fresh comment after a terminal job" cannot be enforced as a request-level rule.
+3. Key on a hash of the exact comment body plus actor. Trade-off: no reliance on a GitHub id, but two genuinely separate identical comments collapse and the key is not an event identity.
+
+**Recommendation**: Alternative 1, holding the record under the same local state root as the job and intent records, written before any job is created and read before the `existing` check, so a staged-but-unpublished window is covered by the record rather than only by the cap. Retention is bounded: the record is kept for the life of the job and for a finite, Phase-8-declared number of terminal nominations or days afterwards, then dropped without affecting job records. D-04 fixes the behavior: a repeat while a job is active is idempotent and creates no second run; after a terminal job only a fresh authorized comment starts another. This is a proposal; it is not implemented.
+
+**Evidence needed**: Offline fixtures (Phase 8): redelivery of one comment id creates no second job; two concurrent deliveries of one comment create one job; a second distinct comment during an active job creates no second run; a distinct comment after a terminal job is admitted; a staged-but-unpublished admission is visible to the duplicate check; retention bound is declared and exercised. Only live evidence (Gate B, not requested here) could settle how GitHub actually redelivers events and whether the comment id is stable across them; fakes do not prove that.
+
+**Status**: PROPOSED
+
+**Second host**: NONE. The record is single-host local state; shared storage between hosts is not proposed here (see DR-05 and DR-09).
+
+### DR-02 Request and actor provenance binding
+
+**Question**: What exactly is bound to one request so that "who asked for what" is unambiguous and cannot be re-attributed later?
+
+**Owns**: INTAKE-01 "actor and event provenance identify the requester and exact request".
+
+**Existing code**: The admission identity binds run, grant, action, job, issue digest, repository, checkout and the runner's local login; there is no nominating actor or request reference (GAP-02, `factory/bin/_intake_admission.py:45-50`). The acting identity is the local `gh` login of the person running the factory (OM-02, `factory/bin/job:124-129`), and the maintainer acceptance is an operator-written field not tied to a GitHub actor (OM-01, `factory/bin/_intake_admission.py:26-38`). Nomination is a manual controller run (OM-04, `factory/bin/job:947-948`, GAP-23).
+
+**Alternatives**:
+1. Bind stable repository id, issue number, comment id, actor id (not only login), the exact comment body, the creation event type and a snapshot of the eligibility evidence used (permission value and allowlist entry), into the nomination record and carry the record's digest into the admission identity (PROP-02). Trade-off: strongest attribution and tamper evidence, but a larger record and a new field in `identity`.
+2. Bind only the comment id and actor login. Trade-off: small, but logins can be renamed and the body and eligibility basis are not frozen, so DR-03 and DR-04 have nothing exact to compare against.
+3. Keep operator-asserted acceptance and add only a free-text reference. Trade-off: no code change to the identity, but it leaves OM-01 to OM-04 as honor-system and does not meet the provenance obligation.
+
+**Recommendation**: Alternative 1, consistent with D-01 (actor from event provenance, created comment only) and D-02 (eligibility basis recorded). The eligibility snapshot is evidence of what was decided at admission, never an ongoing grant (DR-04). Proposal only.
+
+**Evidence needed**: Offline fixtures: a fake event carrying the identifiers yields a record that round-trips and whose digest changes if any field changes; a payload missing the actor, the comment id or the creation event type is rejected; a pull-request comment payload is rejected. Only live evidence could confirm which real GitHub event fields supply these identifiers and the permission-query identity; that is not provable from fakes and is not requested here.
+
+**Status**: PROPOSED
+
+**Second host**: NONE. Identity binding is local data; which host receives the event is outside this decision.
+
+### DR-03 Edited-nomination invalidation
+
+**Question**: How is a nomination invalidated when its comment is edited or deleted, and what must never count as authority?
+
+**Owns**: INTAKE-01 "Edited events invalidate the nomination and require a new request" and "Queue labels may aid discovery but do not grant authority".
+
+**Existing code**: Creation is refused when the issue title or body digest differs from the digest bound in the grant (`factory/bin/job:968-976`, `factory/bin/_nominated_grant.py:807-811`), but that is an issue-body digest, not an edit event or a request revision (GAP-03; ABSENT edited). A nominated creation skips the label check, while the v0.1 queue path still uses the label as eligibility for non-nominated issues (GAP-04, `factory/bin/job:966-967`, `factory/bin/job:939-940`); that v0.1 path must not change.
+
+**Alternatives**:
+1. Re-fetch the original comment and compare its exact body and its updated-at marker against the recorded nomination before start and before every resume; treat a missing (deleted) comment identically; any difference invalidates the nomination (PROP-03). Trade-off: no dependence on receiving an edit event, but costs one read per check and depends on the read being authoritative.
+2. Subscribe to edit and delete events and invalidate on receipt. Trade-off: prompt, but a lost or late event leaves a stale valid nomination, so it is not fail-closed.
+3. Keep only the issue-body digest. Trade-off: no new mechanism, but an edited command comment is not detected.
+
+**Recommendation**: Alternative 1, with Alternative 2 only as an optional hint that triggers the same re-fetch. Edits, reactions and label changes never grant authority and are never a new request (D-04); a changed or deleted request requires a fresh created comment. If the re-fetch fails or is ambiguous the nomination is treated as invalid (fail closed, D-02 spirit). v0.1 and v0.2 label routing is left unchanged.
+
+**Evidence needed**: Offline fixtures: an edited body, a deleted comment, a changed updated-at marker and a failed re-fetch each block start and resume with no protected effect dispatched; reactions and label changes leave authority unchanged; the existing label-driven queue behavior is unchanged under the regression suite. Whether GitHub reliably exposes an edit marker on the comment read, and whether an edit can race a read, can only be settled by live evidence, which is not provable from fakes.
+
+**Status**: PROPOSED
+
+**Second host**: NONE.
+
+### DR-04 Permission re-check before each protected effect and fail-closed behavior
+
+**Question**: Which protected effects must carry a fresh permission binding, what does "unbound" mean, and what happens to an effect whose permission cannot be bound?
+
+**Owns**: INTAKE-01 "Permission uncertainty fails closed", "Re-check eligibility before each protected effect" and "If permission evidence cannot be bound to a protected effect, that effect class remains blocked".
+
+**Existing code**: A malformed or missing acceptance fails closed (EX-15, GAP-05), and before each launch and effect the persisted action, grant, provider pins, issue digest and run state are revalidated (`factory/bin/_nominated_runner.py:349-433`, `factory/bin/_intake_admission.py:283-322`, GAP-06), but the nominator's current permission is not part of that re-check and there is no permission evidence to bind, so no effect class is blocked for lack of it (GAP-09). The only permission read found is the runner account's own check in the prerequisite script (`factory/bin/doctor:57-59`).
+
+**Alternatives**:
+1. Add the permission and allowlist re-check to the existing launch-boundary re-check, so every protected effect (model dispatch, job creation and branch push, pull-request creation or update, check or status publication, merge) passes one checkpoint that reads current permission through a fakeable reader (PROP-04, PROP-05). Trade-off: one checkpoint, no second code path, but every effect class must be enumerated and none may bypass the boundary.
+2. Re-check only at start and at resume. Trade-off: cheap, but it leaves later effects exposed and contradicts D-05.
+3. Add a separate permission checkpoint outside the launch boundary. Trade-off: independent, but two checkpoints can drift and an effect could pass one and skip the other.
+
+**Recommendation**: Alternative 1. Unbound means that no current permission and allowlist evidence, read at that effect's boundary and bound to that effect's action digest, is available; the effect then stays blocked and the job pauses (D-05, D-06). Per D-02 an unavailable or ambiguous permission read is a denial, not a pass. Per D-05 and D-06 the policy is already settled; what is proposed here is the enumeration of effect classes and the single re-check point.
+
+**Evidence needed**: Offline fixtures: a permission reader returning ineligible, unavailable, ambiguous or malformed data blocks each enumerated effect class and dispatches nothing; permission loss between two effects pauses the second and reconciles the first; an effect class with no binding remains blocked; the existing launch-boundary behavior is unchanged when permission is eligible. The identity under which GitHub answers the permission query and any permission race between check and effect are not provable from fakes; they stay open until live evidence exists.
+
+**Status**: PROPOSED
+
+**Second host**: NONE.
+
+### DR-05 Controller exclusivity
+
+**Question**: How is a single local controller made exclusive, and what would a second host additionally need?
+
+**Owns**: HOST-02 "A target has at most one active controller across local and Actions hosts; only that controller may claim work or initiate protected effects, and a competing host defers without dispatching model work or changing job, PR, check, or merge state".
+
+**Existing code**: Same-host advisory locks give local exclusivity: the run file lock and the creation lock (`factory/bin/_validation_state.py:437-462`, `factory/bin/job:143-171`, EX-03, EX-04), and a competing local process is refused before dispatch (GAP-11, `factory/bin/_validation_state.py:449-451`). There is no controller identity or ownership record and nothing spans hosts (GAP-10; ABSENT controller_id).
+
+**Alternatives**:
+1. Define a controller ownership record held under the local state root and test competing-controller deferral with a fake second controller on one host (PROP-06). Trade-off: proves local deferral and the shape of the record, but proves nothing across hosts.
+2. Rely on the existing advisory locks only. Trade-off: no change, but there is no controller identity to defer to or to report, and no claim about a competing controller beyond "refused".
+3. Adopt a shared broker or conditional-operation mechanism now. Trade-off: could address a second host, but it selects a mechanism that no evidence supports, so this record does not choose it.
+
+**Recommendation**: Alternative 1 for the single local controller only. A competing controller defers with no model dispatch and no job, PR, check or merge mutation, shown with a fake second controller on one host. What a second host would additionally need is a second host, a shared ownership source that both hosts can read and update atomically, and a way to prevent an old controller's delayed effects (DR-06); none of that is selected. The cross-host part is NOT PROVABLE FROM OFFLINE FIXTURES and remains blocked and UNKNOWN. Status reflects the local part only.
+
+**Evidence needed**: Offline fixtures: a fake competing controller on one host defers with zero model dispatch and zero job, PR, check and merge mutation; the ownership record cannot be claimed twice; an unowned or unreadable ownership record fails closed. Evidence that only a second host could supply: that two real hosts cannot both act, which requires two hosts and cannot be produced offline.
+
+**Status**: PROPOSED
+
+**Second host**: NOT PROVABLE FROM OFFLINE FIXTURES. Cross-host exclusivity needs a second host, so it is not claimed and no mechanism is selected.
+
+### DR-06 External-effect fence
+
+**Question**: What must an external-effect fence do, and which candidate mechanisms are explicitly not one?
+
+**Owns**: HOST-02 "State revision/CAS alone is not an external-effect fence" and "Timeout, lease age, or heartbeat loss does not authorize takeover".
+
+**Existing code**: No revision compare-and-set was found; an effect is ordered behind a durable reservation under a same-host lock, which is not an external fence (GAP-14, `factory/bin/_nominated_runner.py:321-336`, EX-09; ABSENT compare-and-swap). No lease, heartbeat or takeover path exists and an expired poll deadline ends BLOCKED rather than transferring authority (GAP-15, MET by absence, `factory/bin/_nominated_runner.py:801-806`); Phase 8 must keep it so. There is no fencing of a previous dispatch path (GAP-17; ABSENT fencing).
+
+**Alternatives**:
+1. Define the fence by its obligations only: before any transfer of authority it must exclude the old dispatch path and delayed or escaped requests from landing, and be observable to the reconciler; leave the mechanism open. Trade-off: honest and testable as a contract, but selects nothing.
+2. Treat a state revision or CAS as the fence. Trade-off: simple, but a revision protects the state record and not an effect already in flight at an external system, so a delayed request can still land.
+3. Treat a lease, a timeout or heartbeat loss as the fence. Trade-off: time-based and easy, but a slow or partitioned controller may still act, so expiry proves nothing about the old path.
+4. Adopt a broker, a sole executor or a provider-conditional operation. Trade-off: could provide real exclusion, but no evidence qualifies any of them here and selecting one is outside this phase.
+
+**Recommendation**: Alternative 1 for the contract, with Alternatives 2 and 3 rejected as fences. By D-07 a state revision or CAS is not an external-effect fence, a lease is not an external-effect fence, a timeout is not an external-effect fence and heartbeat loss is not an external-effect fence; none of them is authority to take over. That negative part is RESOLVED by D-07. The positive part, a mechanism that excludes the old dispatch path and delayed requests across hosts, is UNRESOLVED and Alternative 4 is not selected. Locally, the contract can be exercised with a fake: no transfer happens unless the fake reports the old path excluded.
+
+**Evidence needed**: Offline fixtures: a revision change alone grants no effect authority; neither a timeout nor lease age nor missing heartbeat transfers authority or permits replay; a fake fence reporting "not excluded" blocks transfer. Evidence missing: a qualified mechanism and proof that an escaped or delayed effect cannot land after transfer, which needs a second host and the external system; this is not provable from fakes.
+
+**Status**: UNRESOLVED. The positive cross-host fence has no evidence; only the non-fence statements are settled (by D-07).
+
+**Second host**: NOT PROVABLE FROM OFFLINE FIXTURES. Any cross-host fence is not claimed and stays UNKNOWN.
+
+### DR-07 Ambiguous-effect handling
+
+**Question**: What happens to an effect whose outcome is not confirmed?
+
+**Owns**: HOST-02 "ambiguous effects are not blindly replayed" and the INTAKE-01 rule to remain paused with UNKNOWN when in-flight outcomes are not confirmed.
+
+**Existing code**: Locally, a recorded create, an interrupted action, a reserved launch and an interrupted merge are refused or reconciled by read-back and not replayed (GAP-16 MET, EX-06, EX-09, EX-10); an uncertain outcome moves the run to BLOCKED and refuses further proposals (EX-08, `factory/bin/_validation_state.py:335-344`); a scenario result starts as UNKNOWN (`factory/bin/_validation_state.py:245-246`, GAP-08); cancellation is refused once later work may have started (EX-14). The inventory limits these to a local, single host, and the grant test for merge replay is cited by name only.
+
+**Alternatives**:
+1. Never replay or cancel an ambiguous effect; UNKNOWN stays UNKNOWN until authoritative reconciliation by read-back produces a confirmed outcome; keep the existing local behavior as the contract. Trade-off: safest and already how the code behaves locally, but the job can stay paused until a human or an authoritative read resolves it.
+2. Replay with an idempotency key after a timeout. Trade-off: faster recovery, but it is a blind replay and violates D-07.
+3. Cancel the in-flight operation on uncertainty. Trade-off: appears safe, but a blind cancel is also forbidden by D-07 and may itself be ambiguous.
+
+**Recommendation**: Alternative 1. This is settled by D-07 (no blind cancel or replay) and D-06 (remain paused with an explicit UNKNOWN when reconciliation cannot establish an outcome). UNKNOWN stays UNKNOWN: no timeout, retry or restart converts it to success or failure. The decision restates existing local behavior as a contract and extends it to the new nomination and attempt records (DR-01, DR-10); it adds no new mechanism.
+
+**Evidence needed**: Offline fixtures: for each effect class, a fake returning an ambiguous result leaves the job paused and UNKNOWN with no second dispatch; restart does not replay; reconciliation by read-back with a confirmed result lets the job continue only per DR-11; the existing uncertain-action and interrupted-merge tests continue to pass. What the authoritative read-back returns from real GitHub is not proven by fakes and is not claimed.
+
+**Status**: RESOLVED. Settled by D-07 and D-06 (Phase 04 locked decisions); Phase 8 supplies the offline evidence.
+
+**Second host**: NONE. The behavior is the same on one host; cross-host reconciliation is under DR-11.
+
+### DR-08 Bounded concurrency and failure isolation
+
+**Question**: What are the concurrency bounds, and how are a single job's failure and a shared-authority or repository-safety failure treated differently?
+
+**Owns**: HOST-02 "Per-controller concurrency is bounded and defaults to one; job failures do not stop unrelated jobs, while shared authority or repository-safety failures pause affected jobs" (the per-controller concurrency clause).
+
+**Existing code**: The cap is read from configuration and the checked-in value is 1; pending intents and held jobs count against it (GAP-12 MET, `factory/bin/job:88`, `factory/bin/job:383-392`, `factory/config.json:2`, EX-02, EX-01). The inventory marks the clause MET for that configured value; this record does not claim a code-level default beyond it. Jobs hold separate locks and only non-terminal, non-waiting jobs count (`factory/bin/job:359-373`); a failed action blocks its own run; no code read separates job-local failures from shared-authority failures to pause other jobs (GAP-13, partial).
+
+**Alternatives**:
+1. Keep the configured cap with default one and add an explicit classification of failure scope: a job-local failure blocks only that job (failure isolation), while a shared-authority or repository-safety failure (for example loss of the controller's own authority, or a safety signal about the repository) pauses all affected jobs. Phase 8 declares the finite bounds in its plan. Trade-off: small and testable, but the shared-authority class must be defined narrowly or it pauses too much.
+2. Keep today's behavior (jobs fail independently, no shared pause). Trade-off: no change, but a shared-authority failure would let unrelated jobs keep acting.
+3. Pause every job on any failure. Trade-off: very safe, but it violates job-failure isolation and stalls unrelated work.
+
+**Recommendation**: Alternative 1. Defaults stay at one. The finite bounds Phase 8 must declare are: the per-controller concurrency limit (default one, no unbounded setting), the set of failure kinds that count as shared-authority or repository-safety pauses, and the number of jobs a single controller may pause or hold at once. Those values are declared by the Phase 8 plan, not chosen here.
+
+**Evidence needed**: Offline fixtures: an admission at the cap is refused before an intent is written; a job-local failure leaves an unrelated job eligible within the limit (isolation); a shared-authority or repository-safety signal pauses the affected jobs and resumes only per DR-11; the declared limits are exercised at and beyond the boundary. Nothing here depends on a second host or on live evidence.
+
+**Status**: PROPOSED
+
+**Second host**: NONE.
+
+### DR-09 State genesis and divergence
+
+**Question**: How is state created exactly once, never silently recreated after loss, and paused when records diverge?
+
+**Owns**: HOST-02 "state genesis is explicit and never silently recreated after divergence or loss".
+
+**Existing code**: A missing or invalid run record raises instead of being recreated; `new_run` builds a run with a fresh random id and no genesis record; divergence is not modeled (GAP-20, `factory/bin/_validation_state.py:413-426`, `factory/bin/_validation_state.py:228-252`; ABSENT genesis, diverg). Retired job numbers, issues, retry lineages and admission runs are pinned and refused (EX-12, `factory/bin/_validation_state.py:128-147`).
+
+**Alternatives**:
+1. Record genesis explicitly: one sole genesis record per state root, created only by an explicit action, never by a fallback path; on loss of the record or on a mismatch between local records, pause affected jobs and require explicit action (PROP-08). Trade-off: provable with local files, but it covers only what one host's files can show.
+2. Rely on the existing refusal to load a missing record. Trade-off: no new code, but genesis is implicit, and a recreated or competing record is not detectable as divergence.
+3. Establish a shared canonical state source for both hosts. Trade-off: it is what cross-host divergence needs, but it selects a shared-state substrate that no evidence supports here.
+
+**Recommendation**: Alternative 1 for local files. Divergence between the genesis record, the nomination records and the job records pauses affected jobs rather than choosing a winner. Divergence between two hosts' states would need a shared canonical source, which is not selected; that part is NOT PROVABLE FROM OFFLINE FIXTURES.
+
+**Evidence needed**: Offline fixtures: initialization writes one genesis record and refuses a second or a competing one; deleting or corrupting the genesis record pauses rather than recreating; mismatched records pause; retired pins still hold. Evidence only a second host and a shared source could supply: that two hosts reach the same genesis and detect divergence between them.
+
+**Status**: PROPOSED
+
+**Second host**: NOT PROVABLE FROM OFFLINE FIXTURES, for divergence between hosts and the shared canonical source; the local-file part is provable offline.
+
+### DR-10 Late-write quarantine and unique attempt identities
+
+**Question**: How is each attempt uniquely identified, how is reuse refused, and how is a result that arrives after a transfer or pause quarantined?
+
+**Owns**: HOST-02 "Publication attempts have unique identities; late writes are quarantined".
+
+**Existing code**: Each controller action has a random id (EX-07), each create attempt a random attempt id in a marker that is never unlinked, and each launch claim is named by run and action id (GAP-18, `factory/bin/_validation_state.py:268-289`, `factory/bin/_nominated_grant.py:600-628`, `factory/bin/_nominated_runner.py:310-318`); a launch reserves once per action (EX-09). The push and pull-request publication paths were not read and are not claimed. Nothing isolates a write that lands after authority moved; the nearest code never removes a spent marker (GAP-19, `factory/bin/_nominated_grant.py:569-598`; ABSENT quarantine).
+
+**Alternatives**:
+1. Construct each attempt identity from the nomination record id, the action id and a monotonically increasing attempt number plus a random component; refuse reuse of any spent identity; define quarantine as an explicit stored state for any result carrying a spent or unknown identity or arriving after a pause or transfer, which cannot advance authoritative state (PROP-07). Trade-off: explicit and testable, adds a state and a record per attempt.
+2. Keep today's random ids and treat late writes as an implied refusal. Trade-off: no change, but there is no named state, and a late write is not distinguishable from an ordinary refusal.
+3. Discard late writes silently. Trade-off: simple, but it destroys evidence and hides an escaped effect.
+
+**Recommendation**: Alternative 1. A quarantined result is retained for reconciliation (DR-07, DR-11) and never advances job, PR, check or merge state by itself. Locally this can be exercised with fakes. A write that lands after a real cross-host transfer depends on the fence of DR-06 and is NOT PROVABLE FROM OFFLINE FIXTURES.
+
+**Evidence needed**: Offline fixtures: two permitted attempts get distinct stable identities; reconciliation does not start another attempt; reuse of a spent identity is refused; a result arriving after a pause is stored in quarantine and does not advance authoritative state. Evidence only a second host could supply: that a delayed write from a real previous host is excluded or quarantined after transfer.
+
+**Status**: PROPOSED
+
+**Second host**: NOT PROVABLE FROM OFFLINE FIXTURES, for late writes across a real transfer; the single-host part is provable.
+
+### DR-11 Recovery gating
+
+**Question**: When may a paused, interrupted or restarted job continue, and which recovery steps are local versus cross-host?
+
+**Owns**: HOST-02 "Recovery remains BLOCKED until the previous dispatch path is fenced, delayed effects cannot land after transfer, and in-flight effects are reconciled", and the INTAKE-01 resume and pause entry and exit rules (D-05, D-06).
+
+**Existing code**: An unconfirmed publication or merge operation refuses further effects (`factory/bin/job:354-356`, GAP-08), an uncertain outcome moves the run to BLOCKED (EX-08), and recovery of an unpublished intent ends BLOCKED and requires a fresh nomination (EX-16, `factory/bin/_nominated_runner.py:691-731`, GAP-07). Local recovery confirms or closes the exact consumed intent under the run lock; there is no transfer and no fencing of a previous dispatch path (GAP-17, `factory/bin/_nominated_runner.py:695-700`). No eligibility-loss trigger exists, so the pause, reconcile and fresh-nomination path is reached only through the unpublished-intent case (GAP-07). Resume is gated by operation state, not by a re-established nomination (GAP-08).
+
+**Alternatives**:
+1. Gate recovery on three conditions: every in-flight effect reconciled to a confirmed outcome, no automatic takeover by another controller, and for a cross-host transfer the previous dispatch path fenced and delayed effects unable to land. A shared-authority or repository-safety pause is entered by the failure classification of DR-08 and left only when that condition is cleared and the job is explicitly resumed. A distinct fresh eligible nomination resumes the same paused job per D-06, from the last confirmed step, and creates no second job. Trade-off: strict, and a job may remain paused for long, but it can be shown locally.
+2. Auto-resume on the next successful heartbeat or when permission returns. Trade-off: fast, but it contradicts D-06 (restored permission alone is not a nomination) and D-07.
+3. Allow another controller to take over after a timeout. Trade-off: availability, but it is exactly the takeover that D-07 forbids.
+
+**Recommendation**: Alternative 1. Local steps (provable offline): reconcile every in-flight effect by read-back, keep UNKNOWN as UNKNOWN (DR-07), require a distinct fresh eligible nomination (DR-01 to DR-04), resume the same job from the last confirmed step, and refuse automatic takeover. Cross-host steps: fencing the previous dispatch path and ensuring delayed effects cannot land after transfer depend on DR-06 and are NOT PROVABLE FROM OFFLINE FIXTURES; until a fence exists recovery across hosts stays BLOCKED. Status covers the local part; the cross-host part is not decided.
+
+**Evidence needed**: Offline fixtures: a paused job does not continue while any in-flight outcome is UNKNOWN; reconciliation to confirmed outcomes plus a distinct fresh eligible nomination resumes the same job; restored permission or reuse of the original request alone does not; a fake that reports the old path not fenced keeps recovery BLOCKED; no code path takes over automatically. Evidence only a second host could supply: that a previous dispatch path is really excluded and delayed effects really cannot land after transfer.
+
+**Status**: PROPOSED
+
+**Second host**: NOT PROVABLE FROM OFFLINE FIXTURES, for fencing a previous dispatch path and delayed effects after a real transfer; the local reconcile-and-resume gating is provable.
+
+### DR-12 Bounded retries
+
+**Question**: What retry limit applies, to which failures, and how does it survive restart?
+
+**Owns**: the bounded-retry obligation ("bounded retries") in the Proof obligations text of REQUIREMENTS.md, which applies to INTAKE-01 and HOST-02.
+
+**Existing code**: The ordinary check poll is bounded by granted reads and seconds and is never replayed (EX-11, `factory/bin/_nominated_runner.py:810-840`), and the launch reservation is single-use (EX-09). There is no general retry budget for nomination or effect attempts (GAP-22).
+
+**Alternatives**:
+1. Declare a finite retry limit, applied only to confirmed pre-dispatch failures (the effect demonstrably did not occur), counted in the durable nomination or attempt record so that restart does not reset it, with an ambiguous effect never retried and handled by DR-07. Trade-off: safe and testable, but it needs a clear test for "confirmed pre-dispatch failure" versus UNKNOWN.
+2. Retry any failure up to a limit. Trade-off: simple, but retrying an ambiguous effect is a blind replay and violates D-07.
+3. No retries at all. Trade-off: safest, but a transient confirmed pre-dispatch failure then needs a fresh nomination every time.
+
+**Recommendation**: Alternative 1. A confirmed failure is one where authoritative evidence shows the effect did not take place (for example the request was refused before dispatch); anything else is UNKNOWN and not retried. The counter persists across restart and is not reset by it; reaching the limit refuses another retry. Phase 8 declares the number; this record does not choose it.
+
+**Evidence needed**: Offline fixtures: a confirmed pre-dispatch failure is retried up to the declared limit and then refused; an ambiguous result is never retried; a restart mid-sequence keeps the count; reconciliation does not consume a retry or start another attempt. Whether real GitHub failures can be reliably classified as confirmed pre-dispatch is not provable from fakes.
+
+**Status**: PROPOSED
+
+**Second host**: NONE.
+
+### DR-13 Bounded wake-up-only reconciliation
+
+**Question**: How are durable nominations used as wake-up hints without granting authority, and how is reconciliation bounded?
+
+**Owns**: HOST-02 "Durable nominations use bounded, wake-up-only reconciliation; wake-up never grants controller authority" (the wake-up sentence).
+
+**Existing code**: There are no durable nominations and no wake-up; the nearest code is the label-driven queue listing run on demand, which must not change (GAP-21, `factory/bin/job:1101-1157`; ABSENT wake). The queue listing is v0.1 behavior outside this design.
+
+**Alternatives**:
+1. Treat a durable nomination as a hint only: a reconciliation pass reads a finite, declared number of nominations per pass (and a declared number of passes), each pass only re-reads state and queues the controller's own checks; it never dispatches, never claims controller authority and is harmless if duplicated or lost (PROP-09). Trade-off: safe and bounded, but latency depends on the pass schedule.
+2. Let a wake-up start work directly. Trade-off: fast, but a wake-up would carry authority, which HOST-02 forbids.
+3. Unbounded scan of all nominations. Trade-off: complete, but unbounded work and unbounded exposure.
+
+**Recommendation**: Alternative 1. Controller authority comes only from the controller claim (DR-05) and eligibility (DR-04), never from a wake-up. The reconciliation bound (nominations per pass, passes, and scan time) is declared by Phase 8. A lost wake-up is recovered by the next bounded pass; a duplicated wake-up is idempotent by DR-01.
+
+**Evidence needed**: Offline fixtures: a wake-up with no controller claim dispatches nothing and changes no job, PR, check or merge state; a duplicated wake-up is a no-op; a lost wake-up leaves the nomination for a later bounded pass; the pass stops at the declared bound; a wake-up for an invalid nomination (edited, deleted, ineligible) grants nothing. How real events are delivered, duplicated or lost by GitHub is not proven by fakes.
+
+**Status**: PROPOSED
+
+**Second host**: NONE. A wake-up from another host is just a hint; the authority question is DR-05 and DR-06.
+
+## Open Items for Maintainer Review
+
+PROPOSED and UNRESOLVED decisions, with the single question for each. Nothing here is an approval; neither Gate A nor Gate B is granted by answering them.
+
+| ID | Status | Single question for the maintainer |
+|----|--------|-------------------------------------|
+| DR-01 | PROPOSED | Accept a durable nomination record keyed on repository, issue and comment id, kept beside the intent record, with bounded retention? |
+| DR-02 | PROPOSED | Accept binding stable ids, exact body, creation event and an eligibility snapshot into the nomination and the admission identity? |
+| DR-03 | PROPOSED | Accept re-fetch and compare before start and resume (deletion treated the same) instead of relying on edit events? |
+| DR-04 | PROPOSED | Accept adding the permission and allowlist re-check to the existing launch boundary for the listed protected effect classes? |
+| DR-05 | PROPOSED | Accept a local controller ownership record with fake-competitor deferral, with cross-host exclusivity explicitly left unclaimed? |
+| DR-06 | UNRESOLVED | Accept that only the non-fence statements are settled and the positive fence stays open, with no mechanism selected, until a second host and evidence exist? |
+| DR-08 | PROPOSED | Accept default one with job-local versus shared-authority or repository-safety failure classes, with the numeric bounds declared by the Phase 8 plan? |
+| DR-09 | PROPOSED | Accept an explicit local genesis record with pause on loss or divergence, leaving a shared canonical source out of scope? |
+| DR-10 | PROPOSED | Accept explicit attempt identities and a stored quarantine state for late writes, with cross-host late writes left unclaimed? |
+| DR-11 | PROPOSED | Accept the three-part recovery gate, with local reconcile-and-resume provable offline and cross-host recovery staying BLOCKED? |
+| DR-12 | PROPOSED | Accept a finite retry limit applying only to confirmed pre-dispatch failures and persisting across restart, with the number declared in Phase 8? |
+| DR-13 | PROPOSED | Accept wake-up as a bounded, hint-only pass that grants no authority, with the bound declared in Phase 8? |
+
+DR-07 is RESOLVED by D-07 and D-06 and needs no decision, only confirmation that the contract wording matches the locked decisions.
