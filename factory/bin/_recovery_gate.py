@@ -205,7 +205,17 @@ class RecoveryGate:
         Returns {established, excluded, epoch, category, spent}. Any failure to establish exclusion (the
         run lock held by a survivor or not probeable, a claim still held by another process) is
         evidence of NON-exclusion: the claim is refused and nothing is replayed. When no prior epoch
-        exists (epoch 0) the claim has no previous holder and takes no authorizer, as in plan 08-04."""
+        exists (epoch 0) the claim has no previous holder and takes no authorizer, as in plan 08-04.
+
+        INTERPRETATION (remediation A, F2; maintainer confirmation required, it differs from the literal
+        AC-310 wording "the evidence required before transfer"): the claim EPOCH changes on same-host
+        exclusion evidence alone (the run lock was free), BEFORE escaped effects are known terminal. It
+        cannot be otherwise: every read-back writes the ledger and `reconcile` requires the claim held, so
+        terminality can only be established by the new epoch holder. The transfer of the authority TO
+        DISPATCH is what is gated: `evaluate` and `resume` dispatch nothing while any escaped effect is not
+        terminal or any previous epoch's identity is unspent, and the previous epochs' identities are
+        spent here (a late result is quarantined). Where spending fails, the result is not established and
+        the gate stays blocked ('exclusion not established')."""
         for job in jobs:
             self._job_id(job)
         try:

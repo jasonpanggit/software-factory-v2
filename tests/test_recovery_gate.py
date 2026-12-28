@@ -428,6 +428,55 @@ class RecoveryTestCase(unittest.TestCase):
             self.assertEqual((decision.allowed, decision.resume_point), (True, "push"))
             self.assertEqual(box.raw(job)["ledger"][stuck], REFUSED)
 
+    def test_remediation_f2_epoch_change_dispatches_nothing_until_escaped_effects_are_terminal(self):
+        """Remediation A, F2 (interpretation (b), maintainer confirmation required): take_over may change the claim
+        epoch on same-host exclusion evidence (the run lock was free), because every read-back writes the ledger
+        and so needs the new claim; no effect can be dispatched until every escaped effect is terminal and the
+        previous epochs' identities are spent. contract only (fake executor); real cmd_publish re-entry not
+        changed (P8-D2)."""
+        box, job = self.setup_job("f2")
+        self.confirmed_effect(box, job, "launch")
+        stuck = self.unknown_effect(box, job)
+        identity = box.registry.issue(job, stuck)
+        self.pause(box, job)
+        _controller_claim.reset_claim()
+        result = box.gate.take_over(SECOND, [job], box.run_path)
+        self.assertEqual((result["established"], result["epoch"], result["spent"]), (True, 2, 1))
+        event = box.fresh(FIRST_COMMENT + 1)
+        with self.subTest("the previous epoch's identity is spent; a late result is quarantined"):
+            self.assertTrue(box.registry.is_spent(job, identity))
+            outcome = box.registry.submit_result(job, identity, {"late": True}, authority=box.authority,
+                                                 clock=box.clock)
+            self.assertEqual(outcome, {"status": "quarantined", "reason": "spent identity"})
+        for label, kwargs, blocker in (
+                ("no read-back", {}, "in-flight unconfirmed"),
+                ("a fence that does not report exclusion", {"fence": FenceDescription(1, False)},
+                 "in-flight unconfirmed"),
+                ("a read-back that shows it absent", {"read_back": ReadBack("absent")}, "escaped effect not terminal"),
+                ("an unavailable read-back", {"read_back": ReadBack("unavailable")}, "escaped effect not terminal")):
+            with self.subTest(f"after the epoch change, with {label}: no effect is dispatched"):
+                decision = box.gate.evaluate(job, box.run_path, event=event, **kwargs)
+                self.assertEqual((decision.allowed, decision.blocker, decision.resume_point),
+                                 (False, blocker, None))
+                decision = self.resume(box, job, event, **kwargs)
+                self.assertEqual((decision.allowed, decision.blocker, decision.executed), (False, blocker, False))
+                self.assertEqual((box.executor.calls, sum(box.executor.counts.values())), ([], 0))
+                self.assertEqual((box.raw(job)["ledger"][stuck], box.raw(job)["paused"]), (UNKNOWN, True))
+        failing_box, failing_job = self.setup_job("f2-spend-fails")
+        failing_identity = failing_box.registry.issue(failing_job, "push-aaaa")
+        self.pause(failing_box, failing_job)
+        _controller_claim.reset_claim()
+        with self.subTest("the epoch changed but spending the previous identities failed: not established, blocked"):
+            with patch.object(failing_box.registry, "spend_epoch",
+                              side_effect=_effect_fence.FenceError("authority unreadable")):
+                result = failing_box.gate.take_over(SECOND, [failing_job], failing_box.run_path)
+            self.assertEqual((result["established"], result["epoch"], result["category"]),
+                             (False, 2, "authority unreadable"))
+            self.assertEqual(failing_box.registry.status(failing_job, failing_identity), "issued")
+            decision = self.resume(failing_box, failing_job, failing_box.fresh(FIRST_COMMENT + 1))
+            self.assertEqual((decision.allowed, decision.blocker), (False, "exclusion not established"))
+            self.assertEqual((failing_box.executor.calls, failing_box.raw(failing_job)["paused"]), ([], True))
+
     def test_scenario_recovery_attempt_limit(self):
         """contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""
         limit = FixtureLimits.recovery_attempts_per_job
