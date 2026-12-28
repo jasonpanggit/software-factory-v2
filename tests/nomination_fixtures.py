@@ -224,9 +224,11 @@ class FakePermissionReader:
 
     def __init__(self, role="write", error=None):
         self.role, self.error, self.reads = role, error, 0
+        self.asked = []  # spy: every actor id this reader was asked about
 
     def permission(self, repository_id, actor_id):
         self.reads += 1
+        self.asked.append(actor_id)
         if self.error is not None:
             raise self.error
         return self.role
@@ -245,6 +247,23 @@ def created_event(comment_id=FIRST_COMMENT, *, issue=FIRST_ISSUE, actor=FIRST_AC
     """The untrusted pointer an event delivers."""
     return {"event": "issue_comment", "action": "created", "comment_id": comment_id,
             "repository_id": repository_id, "issue_number": issue, "actor_id": actor}
+
+
+TARGET_FIXTURE = {"repository_id": REPOSITORY_ID}
+
+
+def rejection_category(event, provider, reader, allowlist_check=fixture_allowlist_check, target=None):
+    """Run the real validator and return the fixed category it rejected with.
+
+    Raises AssertionError when the request was NOT rejected (a nomination came back).
+    """
+    from _nomination_provenance import Rejected
+    try:
+        nomination = validate_event(event, provider, reader, allowlist_check,
+                                    TARGET_FIXTURE if target is None else target)
+    except Rejected as rejected:
+        return rejected.category
+    raise AssertionError(f"expected a rejection, got a nomination {nomination.key}")
 
 
 def fixture_nomination(comment_id=FIRST_COMMENT, *, issue=FIRST_ISSUE, actor=FIRST_ACTOR,

@@ -133,9 +133,18 @@ def validate_event(event, provider, reader, allowlist_check, target, clock=None)
         raise Rejected("re-fetch unavailable")
     if comment.get("is_pull_request") is True:
         raise Rejected("not an issue")
+    if comment.get("is_pull_request") is not False:
+        # The re-fetched record must positively say it is an issue; a missing or
+        # ambiguous answer is unestablished provenance, never a pass.
+        raise Rejected("provenance unestablished")
     if (comment.get("id") != event["comment_id"] or comment.get("repository_id") != event["repository_id"]
             or comment.get("issue_number") != event["issue_number"]):
         raise Rejected("comment mismatch")
+    # A payload may optionally CLAIM a body or creation time; a claim is only ever
+    # compared with the re-fetch (never trusted), and any difference is a mismatch.
+    for claim, actual in (("body", comment.get("body")), ("created_at", comment.get("created_at"))):
+        if claim in event and event[claim] != actual:
+            raise Rejected("comment mismatch")
     author = comment.get("author_id")
     if not _is_id(author) or author != event["actor_id"]:
         raise Rejected("actor mismatch")
