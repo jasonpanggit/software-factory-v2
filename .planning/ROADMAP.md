@@ -172,7 +172,13 @@ Plans:
   2. A reviewable decision record resolves or explicitly marks unresolved: durable nomination storage and deduplication, request/actor provenance, controller exclusivity, the external-effect fence, ambiguous-effect handling, bounded concurrency and recovery, and state genesis/divergence. Anything that depends on a second host is marked as such and not claimed.
   3. The design states which existing code it extends (for example the maintainer-intake admission and the nominated runner) and which behaviors it must not change.
   4. The readiness proposal lists the evidence needed to accept INTAKE-01 and HOST-02, keeps HOST-01 deferred, and states that plan review alone authorizes neither Gate A nor Gate B.
-**Plans**: 0/0 — not yet planned
+**Plans**: 0/3 plans executed
+
+Plans:
+- [ ] 07-01-PLAN.md — Ground the design in the existing code: cited inventory of existing, operator-manual and gap behaviors for INTAKE-01 and HOST-02
+- [ ] 07-02-PLAN.md — Decision record (DR-01 to DR-13) and Spec Kit specification in specs/003-durable-intake-controller-safety/
+- [ ] 07-03-PLAN.md — Sequenced Spec Kit tasks, Phase 7 readiness proposal, and cross-document audit
+
 **Artifacts**: Reviewable Spec Kit specification/tasks and a Phase 7 readiness proposal; no product-code changes or live actions.
 
 ### Phase 8: Offline Intake and Controller-Safety Slice
