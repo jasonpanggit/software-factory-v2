@@ -1,0 +1,386 @@
+"""Offline fixtures for the Phase 8 nomination tests. Fakes and fabricated values only.
+
+Nothing here touches a network, a model, GitHub or the real factory tree: every
+test injects a temporary directory. The acceptance supplier below is TESTS ONLY
+(P8-D1): no production default and no production comment-to-acceptance mapping
+exists.
+"""
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "factory" / "bin"))
+sys.path.insert(0, str(ROOT / "tests"))
+import _intake_admission
+import _nominated_executor as executor
+import _nomination_store
+from _config import load_config, nominated_policy
+from _intake_admission import REVISION
+from _nomination_provenance import validate_event
+from _nomination_store import Limits, NominationStore
+from _nominated_grant import ROLE_FLAGS, pinned_inputs
+from _nominated_runner import drive, execute
+from _nominated_validation import ACCEPTED_STEPS, ORDINARY_APPROVALS, context as validation_context
+from _proof import evidence_digest
+from _validation_state import ORDINARY, PreDispatchRefused, model_binding, new_run, read_run
+from nominated_validation import create
+from test_nominated_integration import offline_effect_guard
+
+# ---- declared clock, identifiers and finite limits (plan 08-01 context table) ----
+
+FIXTURE_EPOCH = 1800000000
+REPOSITORY_ID = 9001
+FIRST_ISSUE = 301
+FIRST_COMMENT = 5001
+FIRST_ACTOR = 7001
+REPOSITORY = "jasonpanggit/software-factory-v2-sandbox"
+FABRICATED_SECRET = "fixture-secret-not-a-real-credential-0000"
+FIXTURE_ALLOWLIST = frozenset({"fixture-actor-7001", "fixture-actor-7002"})
+
+
+class FixtureLimits:
+    """The declared fixture values. Fixture choices, not live configuration."""
+
+    concurrency = 1
+    window_seconds = 900
+    skew_margin_seconds = 60
+    retention_seconds = 300
+    tombstone_ceiling = 6
+    resume_headroom = 2
+    audit_retention = 8
+    recovery_attempts_per_job = 3
+    retry_limit = 2
+    wake_up_nominations_per_pass = 3
+    wake_up_passes = 1
+    wake_up_scan_deadline_seconds = 30
+    long_wait_audit_seconds = 600
+
+    STORE_FIELDS = ("window_seconds", "skew_margin_seconds", "retention_seconds", "tombstone_ceiling",
+                    "resume_headroom", "audit_retention")
+
+    @classmethod
+    def store_values(cls, **overrides):
+        values = {name: getattr(cls, name) for name in cls.STORE_FIELDS}
+        values.update(overrides)
+        return values
+
+    @classmethod
+    def limits(cls, **overrides):
+        return Limits(**cls.store_values(**overrides))
+
+
+def scenario_slug(name):
+    """Lower-case, collapse every run of non-alphanumerics to one underscore, trim."""
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+
+class FixtureClock:
+    """Injected callable returning integer seconds; only tests advance it."""
+
+    def __init__(self, start=FIXTURE_EPOCH):
+        self.now = start
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class ProviderUnavailable(Exception):
+    pass
+
+
+class FakeProvider:
+    """A fake comment provider with edit, delete and post hooks and a post count."""
+
+    def __init__(self):
+        self.comments = {}
+        self.unavailable = False
+        self.posts = []
+        self.reads = 0
+
+    def seed(self, comment_id=FIRST_COMMENT, *, issue=FIRST_ISSUE, author=FIRST_ACTOR, body="/factory run",
+             created_at=FIXTURE_EPOCH, updated_at=None, repository_id=REPOSITORY_ID, is_pull_request=False):
+        self.comments[comment_id] = {
+            "id": comment_id, "repository_id": repository_id, "issue_number": issue, "author_id": author,
+            "body": body, "created_at": created_at,
+            "updated_at": created_at if updated_at is None else updated_at, "is_pull_request": is_pull_request}
+
+    def get_comment(self, repository_id, comment_id):
+        self.reads += 1
+        if self.unavailable:
+            raise ProviderUnavailable("fixture provider is unavailable")
+        return dict(self.comments[comment_id])
+
+    def edit(self, comment_id, body, updated_at):
+        self.comments[comment_id].update(body=body, updated_at=updated_at)
+
+    def delete(self, comment_id):
+        del self.comments[comment_id]
+
+    def post(self, body):
+        self.posts.append(body)
+
+
+class FakePermissionReader:
+    """Returns a role string, nothing, or raises."""
+
+    def __init__(self, role="write", error=None):
+        self.role, self.error, self.reads = role, error, 0
+
+    def permission(self, repository_id, actor_id):
+        self.reads += 1
+        if self.error is not None:
+            raise self.error
+        return self.role
+
+
+def fixture_actor(actor_id):
+    return f"fixture-actor-{actor_id}"
+
+
+def fixture_allowlist_check(actor_id):
+    return fixture_actor(actor_id) in FIXTURE_ALLOWLIST
+
+
+def created_event(comment_id=FIRST_COMMENT, *, issue=FIRST_ISSUE, actor=FIRST_ACTOR,
+                  repository_id=REPOSITORY_ID):
+    """The untrusted pointer an event delivers."""
+    return {"event": "issue_comment", "action": "created", "comment_id": comment_id,
+            "repository_id": repository_id, "issue_number": issue, "actor_id": actor}
+
+
+def fixture_nomination(comment_id=FIRST_COMMENT, *, issue=FIRST_ISSUE, actor=FIRST_ACTOR,
+                       created_at=FIXTURE_EPOCH, provider=None, role="write"):
+    """A bound Nomination produced through the real validator against fakes."""
+    provider = provider or FakeProvider()
+    provider.seed(comment_id, issue=issue, author=actor, created_at=created_at)
+    return validate_event(created_event(comment_id, issue=issue, actor=actor), provider,
+                          FakePermissionReader(role), fixture_allowlist_check,
+                          {"repository_id": REPOSITORY_ID})
+
+
+class FixtureAcceptanceSupplier:
+    """TESTS ONLY (P8-D1). Supplies the acceptance a maintainer would record; no
+    mapping from a comment to risk or surfaces exists in production."""
+
+    def __call__(self, nomination=None):
+        return {"decision": "ACCEPT", "reference": "maintainer-nomination", "risk": "low", "surfaces": []}
+
+
+@contextmanager
+def creation_lock(path):
+    """A real blocking flock on a real file, like the factory creation lock."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o666)
+    handle = os.fdopen(fd, "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield handle
+    finally:
+        handle.close()
+
+
+def make_store(directory, clock, lock_path, jobs_dir, **overrides):
+    return NominationStore(Path(directory) / "nominations", FixtureLimits.limits(**overrides), clock,
+                           lock_path, jobs_dir)
+
+
+def tree_digest(path):
+    """A digest of every path and every file's content under a directory.
+
+    The ONLY exclusion is an empty regular file named `.lock`: the unmodified
+    legacy load() (reached through all_jobs()) creates one beside every existing
+    job on any listing (O_CREAT on job_dir/.lock), so it is legacy listing
+    behavior, not a nomination state change. A `.lock` with content, any other
+    file, any directory and any content change are all included.
+    """
+    digest = hashlib.sha256()
+    path = Path(path)
+    for item in sorted(path.rglob("*")):
+        if item.name == ".lock" and item.is_file() and not item.is_symlink() and item.stat().st_size == 0:
+            continue
+        digest.update(str(item.relative_to(path)).encode())
+        if item.is_file():
+            digest.update(item.read_bytes())
+    return digest.hexdigest()
+
+
+def install_spies(case):
+    """Wrap the real publish and holds on _intake_admission BEFORE job is re-executed.
+
+    with_job_intake re-runs the job script on every call, and its
+    `from _intake_admission import ...` binds whatever is patched at that moment.
+    Patching job.publish or job.holds would be lost.
+    """
+    calls = {"publish": 0, "holds": 0}
+    real_publish, real_holds = _intake_admission.publish, _intake_admission.holds
+
+    def publish(*args, **kwargs):
+        calls["publish"] += 1
+        return real_publish(*args, **kwargs)
+
+    def holds(*args, **kwargs):
+        calls["holds"] += 1
+        return real_holds(*args, **kwargs)
+
+    for name, wrapper in (("publish", publish), ("holds", holds)):
+        patcher = patch.object(_intake_admission, name, wrapper)
+        patcher.start()
+        case.addCleanup(patcher.stop)
+    return calls
+
+
+def make_nominated_perform(nomination, outcomes):
+    """Fixture-only: the production executor never passes a nomination.
+
+    Wraps with_job_intake for the create step only, so the real perform (and its
+    preflight, parity and admission checks) runs unchanged for every step.
+    A non-job disposition becomes PreDispatchRefused.
+    """
+    def nominated_perform(root, run, operation, approval):
+        real = executor.with_job_intake
+
+        def wrapped(root_, grant, name, *args, **kwargs):
+            if name != "cmd_create":
+                return real(root_, grant, name, *args, **kwargs)
+            result = real(root_, grant, name, *args, nomination=nomination, **kwargs)
+            outcomes.append(result)
+            if result != kwargs["expected_job_id"]:
+                raise PreDispatchRefused(f"nomination was not admitted: {result}")
+            return result
+
+        with patch.object(executor, "with_job_intake", wrapped):
+            return executor.perform(root, run, operation, approval)
+
+    return nominated_perform
+
+
+class CheckoutMixin:
+    """A temporary checkout copy plus the ordinary-run admission environment.
+
+    Mirrors NominatedIntegrationTests.setUp and configure_admission (copied, not
+    imported, so discovery does not run those tests twice).
+    """
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root, capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def make_checkout(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name).resolve()
+        self.root = self.directory / "checkout"
+        self.root.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Factory Test")
+        self.git("config", "user.email", "factory-test@example.invalid")
+        self.git("config", "commit.gpgsign", "false")
+        shutil.copytree(ROOT / "factory" / "bin", self.root / "factory" / "bin",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(ROOT / "factory" / "config.json", self.root / "factory" / "config.json")
+        shutil.copy2(ROOT / "factory" / "checks.sh", self.root / "factory" / "checks.sh")
+        shutil.copytree(ROOT / ".github" / "agents", self.root / ".github" / "agents")
+        self.git("add", ".")
+        self.git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "Baseline")
+        self.git("remote", "add", "origin", f"https://github.com/{REPOSITORY}.git")
+        self.git("update-ref", "refs/remotes/origin/main", self.git("rev-parse", "HEAD"))
+        guard = offline_effect_guard()
+        guard.__enter__()
+        self.addCleanup(guard.__exit__, None, None, None)
+        self.jobs = self.root / "factory" / "jobs"
+        self.lock_path = self.root / "factory" / ".creation.lock"
+
+    def configure_nominated_admission(self, *, name="admission", issue_number=FIRST_ISSUE,
+                                      target="001-add-a-number", acceptance=None):
+        state = self.directory / f"{name}.json"
+        grant_path = state.with_suffix(".grant.json")
+        receipt_path = state.with_suffix(".gate-b.json")
+        shutil.copy2(ROOT / "factory" / "dashboard.html", self.root / "factory" / "dashboard.html")
+        (self.root / "tests").mkdir(exist_ok=True)
+        shutil.copy2(ROOT / "tests" / "nominated_validation.py", self.root / "tests" / "nominated_validation.py")
+        config = load_config(self.root / "factory")
+        base = self.git("rev-parse", "HEAD")
+        policy = nominated_policy(config)
+        run = new_run(REPOSITORY, "operator", issue_number, policy, "main", config["single_issue_check"],
+                      mode=ORDINARY)
+        run["checkout"] = str(self.root)
+        issue = {"number": issue_number, "title": "Add a number", "body": "An offline fixture.",
+                 "state": "open", "user": {"login": "author"},
+                 "html_url": f"https://github.com/{REPOSITORY}/issues/{issue_number}"}
+        provider = {"name": "github-copilot", "hook_files": {}}
+        context_run = {**run, "version": 3, "grant": {"admission_revision": REVISION}}
+        grant = {
+            "version": REVISION, "mode": ORDINARY, "run_id": run["id"], "host": "github.com",
+            "state": str(state),
+            **{key: run[key] for key in ("repository", "operator", "issue", "base", "check", "checkout")},
+            **model_binding(run), "base_sha": base, "read_only_decision": "readonly",
+            "issue_digest": evidence_digest({key: issue[key] for key in ("title", "body")}),
+            "steps": {ORDINARY: list(ACCEPTED_STEPS)}, "role_limits": {ORDINARY: 4},
+            "role_flags": {key: value for key, value in ROLE_FLAGS.items() if key != "intake"},
+            "usage_nano_credits": 100, "provider": provider,
+            "inputs": pinned_inputs(validation_context(self.root, context_run, "preflight")),
+            "poll": {"reads": 3, "seconds": 10, "interval": 1},
+            "source_paths": ["fixture/arithmetic.py"],
+            "target_job": target,
+            "intake_acceptance": acceptance if acceptance is not None else FixtureAcceptanceSupplier()(),
+        }
+        grant_path.write_text(json.dumps(grant))
+        grant_path.chmod(0o600)
+        receipt_path.write_text(json.dumps({
+            "gate": "B", "approved": True, "run_id": run["id"], "operator": run["operator"],
+            "grant_sha256": hashlib.sha256(grant_path.read_bytes()).hexdigest(),
+            "read_only_decision": "readonly"}))
+        receipt_path.chmod(0o600)
+        with patch("nominated_validation.new_run", return_value=run):
+            create(state, self.root, run["repository"], run["operator"], issue_number, mode=ORDINARY,
+                   grant_path=grant_path, receipt_path=receipt_path)
+
+        def readonly(root, label, argv, deadline, *, attempts):
+            assert argv[:6] == ["gh", "api", "--hostname", "github.com", "--method", "GET"]
+            if label == "issue":
+                return json.dumps(issue)
+            if label == "protection":
+                return json.dumps({"required_status_checks": {"checks": [
+                    {"context": run["check"]["name"], "app_id": run["check"]["app_id"]}]},
+                    "enforce_admins": {"enabled": True}})
+            assert label == "base"
+            return base
+
+        for patcher in (patch("_nominated_executor._read_preflight", side_effect=readonly),
+                        patch("_nominated_executor.bound_environment", return_value={}),
+                        patch("_nominated_executor.acp_has_model", side_effect=AssertionError("no intake ACP"))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return state, target, Mock(return_value=provider), issue
+
+    def approved(self, state, operation):
+        pending = read_run(state)["pending"]
+        assert pending["operation"] == operation
+        return {"approved": True, "action_id": pending["id"], "digest": pending["digest"],
+                "decisions": {field: f"approve-{field}" for field in ORDINARY_APPROVALS[operation]}}
+
+    def configure_gate(self, clock, **overrides):
+        """Persist the gate context in the module that survives job re-execution."""
+        store = make_store(self.directory, clock, self.lock_path, self.jobs, **overrides)
+        _nomination_store.configure_gate(store)
+        self.addCleanup(_nomination_store.reset_gate)
+        return store
+
+    def run_nominated_create(self, state, provider, nomination, outcomes):
+        """Drive to the create step and execute it through the fixture wrapper."""
+        drive(state, self.root, executor.perform, read_provider=provider)
+        return execute(state, self.root, self.approved(state, "create"),
+                       make_nominated_perform(nomination, outcomes), read_provider=provider)

@@ -1,0 +1,403 @@
+"""Durable nomination records, replay protection and a bounded audit store.
+
+One file per nomination key holds the full record AND its disposition, so a
+single atomic write puts both on disk before anything is staged (DR-01,
+AC-302). Counts are derived from the entries on disk, never from a stored
+counter, and temporary files are never entries. Unauthorized and invalid
+requests reach only the audit store: they consume no tombstone capacity and
+post no comment (AC-304, D-03).
+
+Phase 8 delivers this contract against fakes. The store directory is injected;
+no limit has a production default; the module reads no network, environment or
+wall clock (the clock is injected).
+"""
+
+import fcntl
+import json
+import os
+import re
+import stat
+from pathlib import Path
+
+from _nomination_provenance import CATEGORIES, bound_digest
+from _validation_state import ValidationError, open_directory, read_regular, write_private
+
+MAX_BYTES = 65536
+SHA256 = re.compile(r"[a-f0-9]{64}")
+KEY = re.compile(r"([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*)")
+RECORD_NAME = re.compile(r"n-([1-9][0-9]*)-([1-9][0-9]*)-([1-9][0-9]*)\.json")
+JOB_ID = re.compile(r"[0-9]{3,}-[a-z0-9-]+")
+AUDIT_NAME = "audit.json"
+AUDIT_LOCK = ".audit.lock"
+TEMPORARY_PREFIX = ".validation-"
+
+ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE = "ADMITTED", "QUEUED", "RESUME", "IGNORED_DUPLICATE"
+ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID = "admitted-unpublished", "closed-unpublished", "INVALID"
+DISPOSITIONS = (ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE, ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID)
+NON_FINAL = (QUEUED, ADMITTED_UNPUBLISHED)
+AUDIT_CATEGORIES = CATEGORIES + ("tombstone ceiling",)
+BOUND_KEYS = ("repository_id", "issue", "comment_id", "author_id", "body", "event_type", "created_at",
+              "eligibility")
+TOMBSTONE_KEYS = frozenset({"version", "key", "repository_id", "issue", "comment_id", "created_at",
+                            "disposition", "job_id", "digest", "seq", "terminal_at", "tombstone"})
+FULL_KEYS = TOMBSTONE_KEYS | {"nomination", "recorded_at"}
+LIMIT_FIELDS = ("window_seconds", "skew_margin_seconds", "retention_seconds", "tombstone_ceiling",
+                "resume_headroom", "audit_retention")
+
+
+class NominationStoreError(Exception):
+    """The store cannot be trusted or used; fail closed with a fixed message."""
+
+
+class NominationRefused(Exception):
+    """A request was refused and audited; only a fixed category is carried."""
+
+    def __init__(self, category):
+        super().__init__(category)
+        self.category = category
+
+
+class NominationBindingError(Exception):
+    """A job.json nomination marker is present but not trustworthy."""
+
+    def __init__(self, category):
+        super().__init__(category)
+        self.category = category
+
+
+class LimitsError(ValueError):
+    pass
+
+
+class Limits:
+    """Finite limits. No defaults: every value is declared by the caller."""
+
+    __slots__ = LIMIT_FIELDS
+
+    def __init__(self, **values):
+        if set(values) != set(LIMIT_FIELDS):
+            raise LimitsError("limits must declare exactly: " + ", ".join(LIMIT_FIELDS))
+        for name in LIMIT_FIELDS:
+            value = values[name]
+            if type(value) is not int or value <= 0:
+                raise LimitsError(f"limit {name} must be a positive integer")
+        if values["resume_headroom"] >= values["tombstone_ceiling"]:
+            raise LimitsError("resume headroom must be below the tombstone ceiling")
+        for name in LIMIT_FIELDS:
+            object.__setattr__(self, name, values[name])
+
+    def __setattr__(self, name, value):
+        raise AttributeError("limits are immutable")
+
+    def __eq__(self, other):
+        return isinstance(other, Limits) and all(getattr(self, n) == getattr(other, n) for n in LIMIT_FIELDS)
+
+    __hash__ = None
+
+
+def _encode(value):
+    return (json.dumps(value, sort_keys=True) + "\n").encode()
+
+
+def _record_name(repository_id, issue, comment_id):
+    return f"n-{repository_id}-{issue}-{comment_id}.json"
+
+
+def _int(value):
+    return type(value) is int and value > 0
+
+
+def _valid_record(record, name):
+    if not isinstance(record, dict) or record.get("tombstone") not in (True, False):
+        return False
+    if set(record) != (TOMBSTONE_KEYS if record["tombstone"] else FULL_KEYS):
+        return False
+    if not (record["version"] == 1 and all(_int(record[k]) for k in
+                                           ("repository_id", "issue", "comment_id", "created_at", "seq"))):
+        return False
+    ids = (record["repository_id"], record["issue"], record["comment_id"])
+    if record["key"] != "{}:{}:{}".format(*ids) or name != _record_name(*ids):
+        return False
+    if record["disposition"] not in DISPOSITIONS:
+        return False
+    if record["job_id"] is not None and not (isinstance(record["job_id"], str)
+                                             and JOB_ID.fullmatch(record["job_id"])):
+        return False
+    if not (isinstance(record["digest"], str) and SHA256.fullmatch(record["digest"])):
+        return False
+    if record["terminal_at"] is not None and not _int(record["terminal_at"]):
+        return False
+    if record["disposition"] in NON_FINAL and record["terminal_at"] is not None:
+        return False
+    if not record["tombstone"]:
+        bound = record["nomination"]
+        return (_int(record["recorded_at"]) and isinstance(bound, dict) and set(bound) == set(BOUND_KEYS)
+                and all(bound[k] == record[k] for k in ("repository_id", "issue", "comment_id", "created_at"))
+                and bound_digest(bound) == record["digest"])
+    return True
+
+
+class NominationStore:
+    """The durable nomination, tombstone and audit store for one factory checkout."""
+
+    def __init__(self, directory, limits, clock, lock_path, jobs_dir):
+        if not isinstance(limits, Limits):
+            raise NominationStoreError("finite limits are required")
+        if not callable(clock):
+            raise NominationStoreError("an injected clock is required")
+        self.directory = Path(directory)
+        self.limits = limits
+        self._clock = clock
+        self._lock_path = Path(lock_path)
+        self.jobs_dir = Path(jobs_dir)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            with open_directory(self.directory) as handle:
+                metadata = os.fstat(handle)
+                if metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+                    raise NominationStoreError("nomination state directory must be owner-only")
+        except (OSError, ValidationError) as exc:
+            raise NominationStoreError("nomination state directory is unavailable") from exc
+
+    # ---- time and lock proof -------------------------------------------------
+
+    def _now(self):
+        value = self._clock()
+        if type(value) is not int or value <= 0:
+            raise NominationStoreError("the injected clock must return positive integer seconds")
+        return value
+
+    def _require_lock(self, handle):
+        """Prove the caller holds the creation lock (the same pattern as the controller lock)."""
+        try:
+            held = os.fstat(handle.fileno())
+            current = os.stat(self._lock_path, follow_symlinks=False)
+            if not (stat.S_ISREG(held.st_mode) and (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)):
+                raise NominationStoreError("creation lock is not held")
+            probe = os.open(self._lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise NominationStoreError("creation lock is not held")
+            finally:
+                os.close(probe)
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise NominationStoreError("creation lock is not held by this caller") from None
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            raise NominationStoreError("creation lock is not held") from exc
+
+    # ---- record files --------------------------------------------------------
+
+    def _load(self, directory, name):
+        try:
+            record = json.loads(read_regular(directory, name, MAX_BYTES, private=True))
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError, ValidationError) as exc:
+            raise NominationStoreError("nomination record is unreadable") from exc
+        if not _valid_record(record, name):
+            raise NominationStoreError("nomination record is invalid")
+        return record
+
+    def _entries(self, directory):
+        """Entries come only from record files; temporary files are never entries."""
+        entries = {}
+        for name in sorted(os.listdir(directory)):
+            if RECORD_NAME.fullmatch(name):
+                try:
+                    record = self._load(directory, name)
+                except FileNotFoundError:
+                    raise NominationStoreError("nomination record disappeared while counting") from None
+                entries[record["key"]] = record
+        return entries
+
+    @staticmethod
+    def _write(directory, record):
+        name = _record_name(record["repository_id"], record["issue"], record["comment_id"])
+        write_private(directory, name, _encode(record), replace=True)
+
+    def read_record(self, key):
+        match = KEY.fullmatch(key) if isinstance(key, str) else None
+        if match is None:
+            raise NominationStoreError("nomination key is invalid")
+        try:
+            with open_directory(self.directory) as directory:
+                return self._load(directory, _record_name(*(int(part) for part in match.groups())))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValidationError) as exc:
+            raise NominationStoreError("nomination state is unavailable") from exc
+
+    def entries(self):
+        with open_directory(self.directory) as directory:
+            return self._entries(directory)
+
+    # ---- refusal and audit ---------------------------------------------------
+
+    def _refuse(self, category):
+        self.audit(category)
+        raise NominationRefused(category)
+
+    def _check_window(self, nomination, now):
+        created = getattr(nomination, "created_at", None)
+        if type(created) is not int or created <= 0 or now - created > self.limits.window_seconds \
+                or created - now > self.limits.skew_margin_seconds:
+            self._refuse("stale")
+
+    def _write_new(self, directory, entries, nomination, disposition, *, resume=False):
+        limit = self.limits.tombstone_ceiling if resume else (
+            self.limits.tombstone_ceiling - self.limits.resume_headroom)
+        if len(entries) >= limit:
+            self._refuse("tombstone ceiling")
+        now = self._now()
+        record = {"version": 1, "key": nomination.key, "repository_id": nomination.repository_id,
+                  "issue": nomination.issue, "comment_id": nomination.comment_id,
+                  "created_at": nomination.created_at, "disposition": disposition, "job_id": None,
+                  "digest": nomination.digest, "seq": max((e["seq"] for e in entries.values()), default=0) + 1,
+                  "terminal_at": now if disposition == IGNORED_DUPLICATE else None, "tombstone": False,
+                  "nomination": nomination.bound(), "recorded_at": now}
+        self._write(directory, record)
+        return record
+
+    def audit(self, category):
+        """Record a rejection: a fixed category, a sequence and a time. Nothing else."""
+        if category not in AUDIT_CATEGORIES:
+            raise ValueError("audit category is not in the fixed set")
+        now = self._now()
+        with open_directory(self.directory) as directory:
+            lock = os.open(AUDIT_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                data = self._audit_read(directory)
+                data["records"].append({"seq": data["next_seq"], "at": now, "category": category})
+                data["next_seq"] += 1
+                data["records"] = data["records"][-self.limits.audit_retention:]
+                write_private(directory, AUDIT_NAME, _encode(data), replace=True)
+            finally:
+                os.close(lock)
+
+    @staticmethod
+    def _audit_read(directory):
+        try:
+            data = json.loads(read_regular(directory, AUDIT_NAME, MAX_BYTES, private=True))
+        except FileNotFoundError:
+            return {"version": 1, "next_seq": 1, "records": []}
+        except (OSError, ValueError, ValidationError) as exc:
+            raise NominationStoreError("nomination audit store is unreadable") from exc
+        if not (isinstance(data, dict) and set(data) == {"version", "next_seq", "records"}
+                and data["version"] == 1 and _int(data["next_seq"]) and isinstance(data["records"], list)
+                and all(isinstance(item, dict) and set(item) == {"seq", "at", "category"}
+                        and _int(item["seq"]) and _int(item["at"]) and item["category"] in AUDIT_CATEGORIES
+                        for item in data["records"])):
+            raise NominationStoreError("nomination audit store is invalid")
+        return data
+
+    def audit_records(self):
+        with open_directory(self.directory) as directory:
+            return list(self._audit_read(directory)["records"])
+
+    # ---- admission -----------------------------------------------------------
+
+    def admit(self, nomination, *, creation_lock, active_jobs, capacity):
+        """Decide one authorized request while the caller holds the creation lock.
+
+        Fixed order: window, duplicate lookup, active-job check, capacity,
+        ceiling, then one atomic write. IGNORED_DUPLICATE for an active job is
+        decided before capacity is consulted, so no holds call occurs on it.
+        Returns ADMITTED, QUEUED or IGNORED_DUPLICATE; refusals raise
+        NominationRefused after one audit record.
+        """
+        self._require_lock(creation_lock)
+        now = self._now()
+        self._check_window(nomination, now)
+        with open_directory(self.directory) as directory:
+            entries = self._entries(directory)
+            if nomination.key in entries:
+                return IGNORED_DUPLICATE
+            same_issue = any(e["repository_id"] == nomination.repository_id and e["issue"] == nomination.issue
+                             and e["disposition"] in NON_FINAL for e in entries.values())
+            if same_issue or active_jobs(nomination.issue):
+                self._write_new(directory, entries, nomination, IGNORED_DUPLICATE)
+                return IGNORED_DUPLICATE
+            full = capacity()
+            if type(full) is not bool:
+                raise NominationStoreError("capacity answer must be a boolean")
+            self._write_new(directory, entries, nomination, QUEUED if full else ADMITTED_UNPUBLISHED)
+            return QUEUED if full else ADMITTED
+
+    def bind_job(self, key, job_id, *, creation_lock):
+        """Record the job id on the admitted-unpublished record before staging."""
+        self._require_lock(creation_lock)
+        if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id)):
+            raise NominationStoreError("job id is invalid")
+        with open_directory(self.directory) as directory:
+            record = self.read_record(key)
+            if record is None or record["disposition"] != ADMITTED_UNPUBLISHED or record["job_id"] is not None:
+                raise NominationStoreError("nomination record cannot be bound to a job")
+            self._write(directory, {**record, "job_id": job_id})
+
+    def mark_published(self, key, *, creation_lock):
+        self._require_lock(creation_lock)
+        with open_directory(self.directory) as directory:
+            record = self.read_record(key)
+            if record is None or record["disposition"] != ADMITTED_UNPUBLISHED or record["job_id"] is None:
+                raise NominationStoreError("nomination record cannot be marked published")
+            self._write(directory, {**record, "disposition": ADMITTED})
+
+
+# ---- gate context: persists in sys.modules across job re-execution ----------
+
+_GATE = None
+
+
+def configure_gate(store):
+    global _GATE
+    if not isinstance(store, NominationStore):
+        raise NominationStoreError("a nomination store is required")
+    _GATE = store
+
+
+def gate_store():
+    if _GATE is None:
+        raise NominationStoreError("nomination gate is not configured")
+    return _GATE
+
+
+def reset_gate():
+    global _GATE
+    _GATE = None
+
+
+# ---- the job.json marker -----------------------------------------------------
+
+
+def nomination_binding(job):
+    """Return None when the job carries no nomination marker (nomination-aware
+    paths stay inactive, with zero store reads). A present marker must match its
+    store record exactly or this fails closed."""
+    if not isinstance(job, dict) or "nomination" not in job:
+        return None
+    marker = job["nomination"]
+    if not (isinstance(marker, dict) and set(marker) == {"key", "digest"}
+            and isinstance(marker["key"], str) and KEY.fullmatch(marker["key"])
+            and isinstance(marker["digest"], str) and SHA256.fullmatch(marker["digest"])):
+        raise NominationBindingError("malformed marker")
+    try:
+        store = gate_store()
+    except NominationStoreError:
+        raise NominationBindingError("store unavailable") from None
+    try:
+        record = store.read_record(marker["key"])
+    except NominationStoreError:
+        raise NominationBindingError("record unreadable") from None
+    if record is None:
+        raise NominationBindingError("record unavailable")
+    if record["job_id"] != job.get("id"):
+        raise NominationBindingError("job mismatch")
+    if record["digest"] != marker["digest"]:
+        raise NominationBindingError("digest mismatch")
+    return {"key": marker["key"], "digest": marker["digest"], "disposition": record["disposition"]}

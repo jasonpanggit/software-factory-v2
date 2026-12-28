@@ -944,8 +944,56 @@ def creation_issue(number, nominated):
     return issue
 
 
+def nomination_gate(nomination, number):
+    """Phase 8 nomination gate. Runs under the creation lock, before the
+    existing-job refusal. The store comes from the persisting _nomination_store
+    module (this script is re-executed on every call, so it keeps no state);
+    job-namespace dependencies are passed as call arguments."""
+    from _nomination_store import NominationRefused, NominationStoreError, gate_store
+    require(getattr(nomination, "issue", None) == int(number),
+            "the nomination does not match the requested issue")
+
+    def active_jobs(issue):
+        return [job["id"] for job in all_jobs() if job.get("issue") == issue and job["stage"] not in TERMINAL]
+
+    def capacity():
+        try:
+            require_slot(None)
+        except Refused as exc:
+            if str(exc).startswith("concurrency "):
+                return True
+            raise
+        return False
+
+    try:
+        return gate_store().admit(nomination, creation_lock=_creation_lock,
+                                  active_jobs=active_jobs, capacity=capacity)
+    except NominationRefused as exc:
+        raise Refused(f"nomination refused: {exc.category}") from None
+    except NominationStoreError as exc:
+        raise Refused(f"nomination store refused: {exc}") from None
+
+
+def nomination_bind(nomination, job_id):
+    """Bind the job id before staging; return the job.json marker."""
+    from _nomination_store import NominationStoreError, gate_store
+    try:
+        gate_store().bind_job(nomination.key, job_id, creation_lock=_creation_lock)
+    except NominationStoreError as exc:
+        raise Refused(f"nomination store refused: {exc}") from None
+    return {"key": nomination.key, "digest": nomination.digest}
+
+
+def nomination_published(nomination):
+    from _nomination_store import gate_store
+    gate_store().mark_published(nomination.key, creation_lock=_creation_lock)
+
+
 def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_login=None,
-               expected_policy=None, expected_issue_digest=None, expected_job_id=None, admission=None):
+               expected_policy=None, expected_issue_digest=None, expected_job_id=None, admission=None,
+               *, nomination=None):
+    if nomination is not None and admission is None:
+        raise Refused("a nomination is admitted only through the intake admission path")
     if admission is not None:
         run, action, grant = active_action(REPO, {"create"})
         require(admission == (identity(run, action), accepted_intake(grant))
@@ -984,6 +1032,10 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
 
     try:
         acquire_creation_lock()
+        if nomination is not None:
+            disposition = nomination_gate(nomination, number)
+            if disposition != "ADMITTED":
+                return disposition
         existing = [j for j in all_jobs() if j["issue"] == int(number)]
         if existing and not (nominated and retry_of and len(existing) == 1
                              and existing[0]["id"] == retry_of):
@@ -1029,6 +1081,8 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
         job["intake"] = {key: acceptance[key] for key in ("decision", "risk", "surfaces")}
         job["intake"].update(source="maintainer", reference=acceptance["reference"])
         job["updated"] = now()
+        if nomination is not None:
+            job["nomination"] = nomination_bind(nomination, job_id)
         intake = (f"DECISION: ACCEPT\nRISK: {acceptance['risk']}\n"
                   f"SURFACES: {', '.join(acceptance['surfaces'])}\n\n"
                   f"Accepted by the maintainer at nomination ({acceptance['reference']}). "
@@ -1038,6 +1092,8 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
         publish(JOBS, expected, {"job.json": (json.dumps(job, indent=2) + "\n").encode(),
                                 "issue.md": issue_markdown(issue, operator_login).encode(),
                                 "intake.md": intake.encode()})
+        if nomination is not None:
+            nomination_published(nomination)
         return job_id
     job_dir(job_id).mkdir()
     write_issue_md(job, issue, operator_login)
