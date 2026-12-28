@@ -1,0 +1,37 @@
+{
+  "concurrency": 1,
+  "max_rounds": 3,
+  "base_branch": "main",
+  "merge_method": "merge",
+  "auto_merge": false,
+  "single_issue_model": "gpt-6-luna",
+  "single_issue_check": { "name": "factory-required-check", "app_id": 15368 },
+  "models": {
+    "intake": "gpt-6.2-sol",
+    "spec-writer": "gpt-6.2-sol",
+    "builder": "gpt-6.2-sol",
+    "approver": "gpt-6.2-sol"
+  },
+  "labels": {
+    "queue": "factory",
+    "needs_info": "factory:needs-info",
+    "needs_human": "factory:needs-human"
+  },
+  "routing": {
+    "low": { "code": "claude-haiku-5.5" },
+    "medium": { "code": "claude-sonnet-5.5" },
+    "high": { "code": "claude-sonnet-5.5" }
+  },
+  "surface_reviewers": {
+    "ui": { "ux": "claude-sonnet-5.5", "ui": "claude-haiku-5.5" },
+    "security": { "security": "gpt-6.2-sol" }
+  },
+  "protected_paths": [
+    "factory/checks.sh",
+    "factory/config.json",
+    "factory/bin/*",
+    ".github/agents/factory-*.agent.md",
+    ".github/skills/factory/*"
+  ],
+  "ports": { "base": 5100, "step": 10 }
+}

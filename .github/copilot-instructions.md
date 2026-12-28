@@ -12,9 +12,16 @@ This project is a GitHub Copilot CLI-native software factory for maintainers who
 
 - **Execution surface**: GitHub Copilot CLI — the user selected CLI over the App for this project.
 - **Initial validation**: Local runner and a separate disposable GitHub repository — a real PR, repository checks, review, merge, and dashboard outcome are required to establish feasibility.
-- **Planning boundary**: Do not start implementation, make live model calls, or write to a test repository until the detailed plan is reviewed and the required test target and usage authorization are established.
+- **Planning boundary**: Offline implementation requires explicit Gate A approval after plan review and permits only local code and offline verification. Factory model calls, sandbox writes, and live validation require separate Gate B approval and resolution of all live readiness items in `01-READINESS.md`.
 - **Scope**: Keep the initial proof to one issue, one code review, the target repository's normal checks, automatic merge, and dashboard visibility; add complexity only when the evidence requires it.
 - **Model claims**: Use only models actually available through the user's Copilot subscription, and treat model equivalence as unproven until measured.
+
+### Credential-safe reviews and diagnostics
+
+- Apply this to every review, delegated task, and troubleshooting command. Do not dump the environment, Git configuration, authentication output, or raw session logs, even through a token-name filter. Copilot can store OAuth credentials under account-specific keys without `TOKEN` in the name.
+- Include this restriction in every review or diagnostic handoff, including external reviewers that may not load repository instructions. Give them only the files and sanitized evidence they need. Keep credential and account verification with the operator or designated runner.
+- Inspect only the specific input required for the check. Capture stdout and stderr before either reaches the tool result, then emit only explicitly allowlisted facts (for example, whether a helper is configured or whether an account check matched). Emit only a fixed error category on failure, not the raw error. Never pass raw output to another tool, agent, or transcript. Use fabricated credentials to test diagnostics.
+- If a credential appears in tool output, stop using it and keep live work paused. Do not quote it, reopen the raw result, or delete the active transcript. Report the affected credential type and location without the value, and obtain targeted revocation and fresh account verification before resuming.
 
 <!-- GSD:project-end -->
 
@@ -282,3 +289,53 @@ Do not make direct repo edits outside a GSD workflow unless the user explicitly 
 > Profile not yet configured. Run `/gsd-profile-user` to generate your developer profile.
 > This section is managed by `generate-claude-profile` -- do not edit manually.
 <!-- GSD:profile-end -->
+
+## Evidence and blockers
+
+- Separate verified facts, inferences, and unknowns. State what a check
+  actually observed and its scope. Do not report an action, result, or
+  approval that the evidence does not confirm.
+- Do not implement based on assumptions. Before implementing, confirm the
+  requirements from the approved spec or the maintainer, and verify the facts
+  the change depends on against the code, configuration, or observed results.
+  If either is unresolved, stop the affected change. Approval does not turn
+  an unverified technical claim into a fact.
+- Treat conversation summaries, handoffs, prior assistant statements, and
+  plans as leads to verify, not primary evidence. Before claiming a file,
+  command, or capability is missing, lost, restored, or recoverable, inspect
+  the exact relevant checkout or artifact and establish which workspace it
+  describes. Distinguish an intentionally escrowed or archived item from a
+  missing one. If the relevant state or authorized access cannot be verified,
+  say what was checked and leave the conclusion unknown; do not infer a cause,
+  blocker, or solution.
+- Track a job's historical outcome, queue membership, current activity, and
+  ability to affect future work separately. An archived job can have an
+  `UNKNOWN` outcome. That uncertainty is neither evidence that it is still
+  running nor proof that it is safe to start another run.
+- Before declaring a blocker, name the specific action it blocks, cite the
+  existing requirement or operator decision, and identify the missing
+  evidence. Label a new precaution as a proposal, not a prerequisite.
+- Continue independent authorized work using the simplest verifiable local
+  path. Contact an external party only if it is a credible source for a
+  specific missing fact required for the next action and the operator
+  approves the contact. Do not invent requirements or bypass existing gates.
+
+## Continuation and operator decisions
+
+- Continue the current authorized work through verification and independent
+  review without asking for a routine "continue" prompt. Do not treat a
+  proposal, peer recommendation, or earlier approval as authority for a new
+  scope or live action.
+- If the next action requires an operator decision, prepare the bounded
+  proposal and present the decision in the client's structured question or
+  approval form in the same turn. Lead with the recommended choice, why,
+  exact scope, exclusions, and consequences; provide a way to comment or
+  reject. Do not end with only a statement that approval is needed.
+- After approval, execute only the approved scope and continue until the next
+  real boundary. An unanswered, declined, or unavailable form is not approval.
+  If the client has no structured question capability, state the limitation
+  and ask for the explicit decision without attempting the protected action.
+- Do not multiply checkpoints merely because work has been divided into
+  smaller tasks. Where appropriate, present one bounded proposal covering the
+  related work; retain separate Gate A, Gate B, and action-specific approvals
+  whenever those boundaries apply.

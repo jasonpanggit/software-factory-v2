@@ -2,7 +2,7 @@
 
 ## What This Is
 
-This project is a GitHub Copilot CLI-native software factory for maintainers who want eligible repository work implemented, checked, independently reviewed, and merged without a routine human approval step. The first milestone is to validate one complete job locally against a separate disposable GitHub repository and make its progress and outcome visible in the existing dashboard.
+This project is a GitHub Copilot CLI-native software factory for maintainers who want eligible repository work implemented, checked, independently reviewed, and merged without a routine human approval step. The completed v0.1 proof validated one local job against a separate disposable GitHub repository and made its progress and outcome visible in the dashboard.
 
 ## Core Value
 
@@ -12,39 +12,51 @@ A maintainer can nominate a well-scoped issue and see it carried through impleme
 
 ### Validated
 
-(None yet — the existing prototype has not been validated through a live Copilot CLI and GitHub end-to-end run.)
+- One separately authorized, supervised CLI sandbox retry reached an exact-head
+  passing required check, independent review and confirmed GitHub merge; the
+  first attempt's intentionally failing required check blocked merge. This is
+  evidence of feasibility, not of unattended or automated end-to-end operation.
 
 ### Active
 
-- [ ] One maintainer-nominated issue can pass through intake, spec, build, the target repository's normal checks, one independent code review, and automatic merge when repository policy permits.
-- [ ] Automated validation demonstrates the successful end-to-end path and confirms that a failed required check does not become a successful merge.
-- [ ] The dashboard reflects persisted job progress, current stage, PR and check/review/merge outcomes, blockers, and available artifacts; unavailable per-job usage remains explicitly unavailable.
-- [ ] The first proof runs locally against a separate disposable GitHub repository; later work can carry the verified pipeline contract to GitHub Actions.
-- [ ] The eventual factory supports explicit jobs and eligible issue-queue work for one target repository, with one active controller per target and bounded multi-job coordination.
-- [ ] GitHub Copilot subscription models are used where available. Model selection and any Claude-to-Copilot mapping must be based on observed entitlement and validation, not assumed equivalence from model names.
+- [ ] An explicitly nominated, eligible issue can enter one auditable intake path; labels may route work but do not grant authority.
+- [ ] Local and Actions-hosted execution can share a verified pipeline contract for one GitHub.com repository. **Blocked** until the Actions publication identity and normal required-check trigger path are selected and verified.
+- [ ] Shared job state has one trusted persistence boundary, with nomination, state mutation, and external-effect authority separated and auditable.
+- [ ] Cross-host concurrency, takeover, and recovery are safe against stale workers and already-dispatched effects. **Blocked** until a qualified effect-fencing and recovery mechanism is selected and proven; state-ref compare-and-swap alone is insufficient.
+- [ ] A read-only local dashboard projects sanitized shared job state and distinguishes source freshness from active-job liveness; it does not merge a second local-job source.
+- [ ] The v0.2 proof is controlled and limited to one GitHub.com target repository; it does not claim production readiness, GHES support, or unbounded autonomous recovery.
 
 ### Out of Scope
 
 - Copilot App as an execution runtime — the selected target is Copilot CLI.
 - A mechanical port of every upstream Zazencodes feature — retain only what the validated pipeline needs.
-- Multiple specialist reviewer roles, broad model benchmarks, cross-host failover, and a large fault-injection matrix in the first proof — defer until evidence shows they are needed.
-- GitHub Actions execution in the first end-to-end proof — validate the local path first, without dropping Actions from the eventual direction.
-- Routine human approval for each eligible PR — automatic merge is a project goal when checks, review, and repository policy permit it.
+- GHES, multi-repository service operation, production-readiness claims, and unbounded automatic takeover.
+- Broad model benchmarks, a large fault-injection matrix, and extra specialist reviewer roles beyond what the controlled proof needs.
 
 ## Context
 
-- This is a brownfield planning workspace with a Python standard-library prototype, file-backed job state, Copilot role prompts, and a static dashboard. The codebase map describes these as existing artifacts, not as verified live factory behavior.
-- The current dashboard already presents pipeline stages, PR/issue links, gate and reviewer outcomes, elapsed time, and job artifacts. It polls for updates; per-job usage is not currently available, and dashboard behavior has no automated test coverage.
-- No live Copilot model call, GitHub write, end-to-end job, or merge has been performed. Existing mocked tests are not evidence of live integration.
-- The first test target must be separate from this project repository. Its identity, visibility, test identities, repository protections, and live usage budget remain undecided.
-- The eventual installation targets one repository. Local execution is the first proof; GitHub Actions, explicit jobs plus issue-queue work, one active controller per target, and multi-job coordination are later requirements.
+- This brownfield workspace has a Python standard-library prototype, file-backed job state, Copilot role prompts, and a static dashboard. A supervised live sandbox run supplements, but does not replace, offline tests.
+- The dashboard presents job stages, links, gate and review outcomes, artifacts, and reported usage where available. Partial or unavailable usage is identified explicitly.
+- The authorized disposable target was `jasonpanggit/software-factory-v2-sandbox`. The real-code retry used `gpt-6-luna`; builder test execution was denied, so separately approved runner checks were used. Future model calls and GitHub changes need their own authorization.
+- The v0.1 local proof is complete; v0.2 evaluates a controlled one-repository contract across local and Actions-hosted execution without claiming production readiness.
+- v1.0 is reserved for the future fully working release; neither the v0.1 proof nor the v0.2 planning milestone claims that status.
+- The v0.2 design baseline separates the trusted persistence boundary, wake-up-only dispatcher, controller, publication principal, read-only collector, and model/candidate roles. The dedicated state-writer identity is a proposal, not a selected or installed principal.
+- HOST-01 remains blocked pending an eligible Actions publication identity and required-check trigger path. HOST-02 remains blocked pending proven fencing of already-dispatched effects and recovery; state-ref compare-and-swap alone does not provide this.
+- Phase 04 selected an explicit `/factory run` comment on the target issue as the nomination trigger. Only a newly created command comment by a currently eligible maintainer counts; eligibility requires both current repository write/maintain/admin permission and the configured maintainer allowlist. Unauthorized requests are recorded locally without an issue reply. Active-job duplicates are idempotent; another run after a terminal job requires a fresh authorized comment. Labels remain discovery-only.
+- Phase 04 selected re-checking eligibility before each protected effect. If eligibility is lost, future effects pause and in-flight operations are reconciled; a fresh eligible nomination may resume the same job only after every in-flight outcome is confirmed. Unknown outcomes remain paused, and effects without bound permission remain blocked.
+- Proposed dashboard source is sanitized shared state collected read-only into a credential-free local projection. Phase 04 selected separate five-minute stale thresholds for source refresh and job heartbeat. Keep source age and heartbeat age distinct; show the last-known stage with STALE for an old heartbeat and UNKNOWN when none is observed. Neither stale source nor stale/missing heartbeat implies failure or completion. v0.1 local job files are not a second v0.2 data source.
+- Proposed recovery uses a scheduled one-pass reconciler; confirmed dispatch failures are bounded, ambiguous delivery stays unknown until authoritative reconciliation, and wake-up grants no controller authority. Unique attempt refs, active-attempt identity, and expected head gate readiness; late PRs are quarantined.
 - Use GSD for project context, phase sequencing, and verification. Use Spec Kit for detailed feature specifications and implementation tasks; keep them at different levels rather than maintaining duplicate authoritative backlogs.
+
+## Current Milestone: v0.2 — Controlled Multi-Host Proof
+
+Design and plan a bounded proof that extends the validated v0.1 local pipeline toward GitHub Actions-hosted execution for one GitHub.com repository, adds explicit issue nomination/intake, and reports shared state accurately in the dashboard. Preserve unresolved HOST-01 and HOST-02 as blocked until their identity/check-path and effect-fencing/recovery obligations are evidenced. The next offline implementation slice is fixture-only and requires explicit Gate A approval after plan review; any model call, sandbox write, or live GitHub/Actions validation separately requires Gate B and resolution of every applicable readiness item.
 
 ## Constraints
 
 - **Execution surface**: GitHub Copilot CLI — the user selected CLI over the App for this project.
 - **Initial validation**: Local runner and a separate disposable GitHub repository — a real PR, repository checks, review, merge, and dashboard outcome are required to establish feasibility.
-- **Planning boundary**: Do not start implementation, make live model calls, or write to a test repository until the detailed plan is reviewed and the required test target and usage authorization are established.
+- **Planning boundary**: Offline implementation requires explicit Gate A approval after plan review and permits only local code and offline verification. Factory model calls, sandbox writes, and live validation require separate Gate B approval and resolution of applicable items in the v0.2 Phase 04 readiness proposal. The v0.1 `01-READINESS.md` remains historical and does not authorize this milestone.
 - **Scope**: Keep the initial proof to one issue, one code review, the target repository's normal checks, automatic merge, and dashboard visibility; add complexity only when the evidence requires it.
 - **Model claims**: Use only models actually available through the user's Copilot subscription, and treat model equivalence as unproven until measured.
 
@@ -56,6 +68,9 @@ A maintainer can nominate a well-scoped issue and see it carried through impleme
 | Keep the first pipeline to one independent code review and the target repository's normal checks. | These are the minimum stated conditions for an automatically merged, verified change. | — Pending |
 | Defer GitHub Actions, specialized reviewer sets, model benchmarking, cross-host failover, and broad fault testing. | They are not required to prove the local end-to-end path and can be revisited using evidence. | — Pending |
 | Use GSD and Spec Kit at complementary planning levels. | GSD manages project context and phases; Spec Kit defines feature-level specifications and tasks. | — Pending |
+| Bound v0.2 to a controlled proof for one GitHub.com target, without production-readiness claims. | Keeps the milestone tied to the accepted v0.1 evidence and limits new platform assumptions. | — Accepted |
+| Treat HOST-01 and HOST-02 as blocked requirements until their explicit proof obligations are met. | A state writer or state-ref CAS does not by itself establish a compliant Actions publication path or fence in-flight external effects. | — Accepted baseline |
+| Keep Gate A (offline implementation) separate from Gate B (live validation). | Planning approval is not authorization for code changes, model calls, sandbox writes, or GitHub/Actions effects. | — Accepted |
 
 ## Evolution
 
@@ -73,4 +88,4 @@ This document evolves at phase transitions and milestone boundaries.
 3. Update context with current evidence, user feedback, and known gaps.
 
 ---
-*Last updated: 2026-12-21 after project scope approval*
+*Last updated: 2026-12-23 after Phase 04 discussion*

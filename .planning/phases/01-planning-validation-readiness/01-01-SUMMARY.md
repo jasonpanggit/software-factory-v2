@@ -145,3 +145,9 @@ The artifacts are ready for maintainer review. Phase 2 remains blocked: all eigh
 ---
 *Phase: 01-planning-validation-readiness*
 *Completed: 2026-12-21*
+
+## Follow-up (2026-12-21)
+
+The follow-up corrected the five documentation gaps identified in the Phase 1 verification: it defines the exact-context non-invoking evidence rule while keeping candidate entitlement BLOCKED; specifies the two future gated live-validation invocations and explicit retry; binds checks and review to the PR head SHA, invalidates stale results, and preserves repository-required approvals; clarifies issue-to-specification/build/PR, dashboard fields, and Phase 2/Phase 3 requirement traceability; and makes the fresh same-model reviewer context measurable.
+
+Local document checks were run for these corrections only. They do not establish candidate entitlement, live model behavior, GitHub behavior, checks, review, merge, or user acceptance. All eight readiness items remain separately BLOCKED, both UAT checkpoints remain pending and untouched, and Phase 2 is not authorized.

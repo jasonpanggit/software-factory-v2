@@ -1,20 +1,21 @@
 ---
 gsd_state_version: "1.0"
-milestone: v1.0
-current_phase: 01
-current_phase_name: Planning & Validation Readiness
-status: verifying
-stopped_at: Completed 01-01-PLAN.md
-last_updated: "2026-12-21T05:09:00.547Z"
-last_activity: 2026-12-21
-last_activity_desc: Phase 01 execution started
-state_head: a0d37b1f5db41cadc591594bf9029ba9290db553
+milestone: v0.2
+milestone_name: Controlled Multi-Host Proof
+current_phase: 06
+current_phase_name: Optional Controlled Live Proof
+status: complete
+stopped_at: Phase 06 passed (qualified) on 2026-12-28 after one operator-nominated live run (sandbox issue 31) and independent re-review. HOST-01, HOST-02 and INTAKE-01 remain unaccepted, so the v0.2 milestone stays open.
+last_updated: "2026-12-28T20:58:00+08:00"
+last_activity: 2026-12-28
+last_activity_desc: Phase 06 verification re-run and passed (5/5, truth 3 qualified): issue 31 live run PASS (PR 32 merged, issue closed, required check success, dashboard PASS); open review items resolved by independent inspection
+state_head: 260576e096aab000e00150c24ae2e248a3a3401a
 progress:
   total_phases: 3
-  completed_phases: 0
-  total_plans: 1
-  completed_plans: 1
-  percent: 0
+  completed_phases: 3
+  total_plans: 9
+  completed_plans: 9
+  percent: 100
 ---
 
 # Project State
@@ -24,70 +25,445 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-21)
 
 **Core value:** A maintainer can nominate a well-scoped issue and see it carried through implementation, verification, review, and an accurately reported merge outcome.
-**Current focus:** Phase 01 — Planning & Validation Readiness
+**Current focus:** Phase 06 — Optional Controlled Live Proof (passed, qualified; v0.2 milestone open until HOST-01, HOST-02 and INTAKE-01 are accepted)
 
 ## Current Position
 
-Phase: 01 (Planning & Validation Readiness) — EXECUTING
-Plan: 1 of 1
-Status: Phase complete — ready for verification
-Last activity: 2026-12-21 — Phase 01 execution started
+Phase: 06 (Optional Controlled Live Proof) — PASSED (qualified)
+Plan: 06-01 reporting-only scope complete; 06-02 local Gate A implementation and offline verification complete; one operator-nominated live attempt (issue 31) completed under a separate exact Gate B per run, recorded in [06-03-LIVE-REPORT-R4.md](phases/06-optional-controlled-live-proof/06-03-LIVE-REPORT-R4.md); 06-VERIFICATION is `passed` (5/5, truth 3 qualified) as of 2026-12-28 after independent re-review resolved its open items; T005/T006 did not run and remain NOT_ELIGIBLE
+Status: Phases 04–06 are complete. Phase 06's single-issue live acceptance is evidenced and independently re-reviewed: sandbox PR 32 merged, issue 31 closed, required check success on the same head, role review PASS, approver APPROVE, dashboard PASS, with the operator's existing hooks intact and their effects uncontained. The caveats in the verification record stand. HOST-01/HOST-02 remain BLOCKED, INTAKE-01 remains PENDING_CONTROLLED_ACCEPTANCE (the run was operator-nominated, not automated intake), AC-08 remains INCOMPLETE, and the legacy suite and route probe remain UNKNOWN/unrun. Gate B is per-run: none is currently granted.
+Last activity: 2026-12-28 — Phase 06 re-verified and passed; issue 31 attempt PASS; jobs 003 and 004 archived and retired; one-run accepted-hooks mode implemented offline, independently reviewed and committed
 
-Progress: ░░░░░░░░░░ [░░░░░░░░░░] 0%
+Progress: [██████████] 100% of v0.2 phases verified (3/3); v0.2 requirements HOST-01, HOST-02 and INTAKE-01 remain unaccepted, so the milestone is not closed; v0.1 phases 1–3 complete
+
+Phase 06 passed on 2026-12-28 with the stated caveats; its two planned scopes and the live attempt are complete.
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 0
-- Average duration: N/A
-- Total execution time: 0 hours
+- Total plans completed: 5 (v0.1)
+- Average duration: N/A (not tracked)
+- Total execution time: N/A (not tracked)
 
 **By Phase:**
 
 | Phase | Plans | Total | Avg/Plan |
 |-------|-------|-------|----------|
-| - | - | - | - |
+| 1. Planning & Validation Readiness | 1 | 1 | N/A |
+| 2. Single-Issue Pipeline & Dashboard | 1 | 1 | N/A |
+| 3. Automated End-to-End Validation | 3 | 3 | N/A |
 
 **Recent Trend:**
-- Last 5 plans: None
+- Last 5 plans: durations not tracked
 - Trend: Not established
 
 **Per-Plan Metrics:**
 
 | Plan | Duration | Tasks | Files |
 |------|----------|-------|-------|
-| Phase 01 P01 | not tracked | 2 tasks | 3 files |
+| v0.1 plans | not tracked | — | — |
 
 ## Accumulated Context
 
 ### Decisions
 
 - Phase 1 is limited to detailed planning/specification and validation readiness; it does not authorize implementation or live activity.
-- Phase 2 requires user review plus explicit resolution and authorization of the separate target, identities, permissions, repository policy, and usage limit.
+- Phase 2 requires explicit Gate A approval for offline implementation. Phase 3 requires explicit Gate B approval and resolution of all live readiness items.
 - Phase 2 delivers the single-issue pipeline and minimum dashboard together; Phase 3 automates the real end-to-end validation.
 - Use Copilot CLI and observed subscription entitlement; do not assume Claude/Copilot model equivalence.
+- Use `gpt-6-luna` for separately authorized synthetic development model tests;
+  prefer offline tests, and retain `gpt-6.2-sol` for the gated live proof.
+- The maintainer selected separate role-based review in the normal environment;
+  no separate reviewer account, credential, or OS-enforced isolation is required.
 - Keep GSD for project context, sequencing, and verification; use Spec Kit for detailed feature specifications and implementation tasks.
-- GitHub Actions, issue-queue intake, and multi-controller/multi-job coordination remain v2 scope.
+- v0.2 is a controlled one-GitHub.com-repository proof, not production readiness or GHES support. Phase 04 is design/readiness only; Phase 05 requires explicit Gate A after plan review and remains offline/fixture-only; Phase 06 is optional and requires separate Gate B.
+- HOST-01 stays blocked until a compliant Actions publication identity and normal required-check trigger path are selected and evidenced. HOST-02 stays blocked until external-effect fencing and safe recovery are proven; state revision/CAS alone is not a fence.
+- Phase 04 must decide unresolved authorization, identity, trigger, fencing/recovery, nomination permission-race, dashboard source/liveness, genesis, and wake-up semantics. The suggested post-start permission-loss handling is not approved behavior.
+- No automatic takeover or blind replay. A wake-up grants no controller authority. Preserve PASS/FAIL/SKIP/UNKNOWN distinctions, and do not treat offline fixtures as proof of live HOST-01/HOST-02 guarantees.
+- The maintainer selected a single-operator model settings design: reuse the existing Copilot Requests PAT, do not require a separate launch principal to restrict the maintainer, and keep each worker role's Markdown separate from its exact model mapping. The [Spec Kit supplement](../specs/002-controlled-multi-host-proof/spec.md#single-operator-model-settings-supplement) proposes local worker settings under a distinct Model Settings Gate A; it does not change product code or grant readiness. Duplicate-run protection, fail-closed interruption handling and separate live Gate B still apply.
+- **Superseded Phase 06 direction (historical):** The earlier proposal to use a
+  separate publishing credential and shared-controller design is superseded
+  by the approved local-first rebaseline below.
+- **Current Phase 06 direction:** Reuse the existing same-Mac v1 runner,
+  including its shared credential arrangement, as an accepted local residual
+  risk—not as credential or OS isolation. Keep Phase 06 local-first and
+  limited to offline work after Gate A approval. HOST-01, HOST-02, and
+  INTAKE-01 remain deferred and unmet; this scope does not establish hosted
+  parity, cross-host recovery, or automated intake. Any later live run still
+  requires separate exact Gate B authorization and fresh readiness.
 
-### Pending Todos
+### Verification Notes
 
-None yet.
+- Future live validation needs fresh issue, base and grant bindings. Sandbox
+  issue 27 verified worker-interruption recovery in one controller invocation.
+  Host auto-restart and recovery of other uncertain remote writes remain unverified.
+- Sandbox issue 24 stopped before any merge action: the first required check
+  failed as intended and the first dashboard checkpoint passed, but retry
+  preflight returned an unclassified command failure. Later read-only
+  issue, protection and base probes passed; the original cause could not be
+  identified. Do not replay the spent grant.
+- A separate parity fix in sandbox PR 26 passed its required check and was
+  manually merged, closing issue 24.
+  It is not factory recovery evidence. The offline runner now distinguishes
+  pre-dispatch refusals from uncertain effects and can reconcile an
+  opted-in merge interruption without a second controller invocation.
+- The nominated runner can resume from a matching action-bound
+  acknowledgement or, with an explicit one-use grant opt-in, from a bounded
+  GitHub read-back of the exact reviewed merge.   The read-back never replays the merge and leaves request attribution
+  unknown. See the
+  [recovery evidence contract](../specs/001-single-issue-pipeline/evidence-qualification.md).
 
 ### Blockers/Concerns
 
-- The disposable GitHub target, target identity/visibility, test identities, permissions, repository protections, and live usage limit are not yet resolved or authorized.
-- Copilot CLI model availability and live CLI behavior are unverified. Mocked tests do not establish end-to-end behavior.
+- Phase 04 design/readiness and Phase 05 offline implementation are complete. Phase 06's hosted requirements remain blocked: HOST-01 still lacks a compliant hosted publisher identity (the 2026-12-28 same-Mac issue 31 run in [06-03-LIVE-REPORT-R4.md](phases/06-optional-controlled-live-proof/06-03-LIVE-REPORT-R4.md) did publish a PR whose normal required check succeeded, but with the operator's shared local credentials, which is not a hosted publisher); HOST-02 still lacks proven external-effect fencing and safe recovery. The earlier policy read and failed PR-head check (issue 24) are recorded in [Phase 06 Gate B decisions](phases/06-optional-controlled-live-proof/06-GATEB-DECISIONS.md#current-target-branch-policy-read-2026-12-24); that failed-check cause remains unknown.
+- Phase 04 selected revalidation before protected effects, pausing future effects on eligibility loss, reconciling in-flight operations, and requiring a fresh eligible nomination. These design decisions do not establish live enforcement. HOST-01/HOST-02 remain unaccepted until applicable Phase 06 evidence exists.
+- The new nominated-validation CLI uses the existing `gh` credential to bind
+  the GitHub and Copilot contexts without creating another account. Nominated
+  dispatch excludes credential environment variables from shell and MCP
+  environments; this is not OS isolation. The account/model preflight and the
+  complete two-attempt flow have only mocked offline evidence, not live proof.
+  CLI browser verification is not integrated and reports UNKNOWN. The 159-test
+  offline suite passed; no new token access, model invocation, sandbox change,
+  GitHub write, or merge was performed.
+- Entries below are a chronological record; later entries supersede earlier
+  statements about stages, approvals and observed sandbox outcomes.
+- The public sandbox `jasonpanggit/software-factory-v2-sandbox` received a separately authorized synthetic bootstrap, successful initial check, and branch protection. Test identities, full permissions, merge authority, and live usage authorization remain unresolved; setup does not authorize subsequent writes.
+- The restricted CLI diagnostic succeeded for `jasonpanggit`. Confirm the account and model for the intended factory launch before Gate B; it does not establish end-to-end behavior.
+- Earlier sandboxed reviewer launches failed for unknown reasons. The new
+  reviewer returned PASS in one separately authorized `gpt-6-luna` synthetic
+  invocation with a temporary home and synthetic hook. The first live proof
+  stopped at build on an unexpected tool or skill event; its exact event is
+  unknown and the failing-check scenario did not run.
+- Offline changes now preserve sanitized failure categories and trustworthy
+  failed-role usage. The original event cannot be recovered; the persisted
+  first attempt requires an authorized recovery before another proof.
+- One approved synthetic `gpt-6-luna` build passed. The retained specification
+  incorrectly requested preserving existing content for a new fixture; role
+  instructions were clarified offline, but the original failure cause remains
+  unknown and the revised instructions have not been live-tested.
+- A later approved synthetic spec role requested and executed a tool and was
+  blocked. Offline probing confirmed that the current role configuration
+  advertised `view` while the runner expected no tool events. The maintainer
+  approved read-only tool access; subsequent synthetic `gpt-6-luna` spec and
+  build invocations passed with a temporary home and synthetic hook.
+- Issue 2's first proof produced PR 3 with the expected failed required check;
+  it remains open and unmerged. Its approved retry produced PR 4, passed
+  exact-head check and model review, and merged. The dashboard rendered both
+  outcomes; the normal hook configuration remains unverified.
+- The separately approved issue 6 real-code attempt stopped at intake: the
+  selected profile switched the requested `gpt-6-luna` to `gpt-6.2-sol`, and
+  non-interactive CLI permission denied the intake report write. CLI reported
+  19.8 AI credits, one premium request and seven model API requests. No spec,
+  builder, candidate, GitHub write or merge occurred.
+- The operator approved an offline fix and permission investigation. Nominated
+  profiles now omit model overrides; dispatch rejects unsupported profile
+  frontmatter and personal profile shadows before launching and requires each
+  role to write a fresh output. A separately approved offline change adds an
+  opt-in, exact-path intake report write rule; it remains disabled without
+  attempt authorization. The 92-test offline suite passed. These changes do
+  not prove runtime model selection or permission behavior; another live
+  invocation requires separate approval.
+- A separately approved intake-only retry selected
+  `factory-nominated-intake`, ran `gpt-6-luna`, wrote `intake.md` with the
+  exact-path rule, and returned ACCEPT. CLI usage reported 0.36 AI credits,
+  one premium request and seven API requests. This is not a cost guarantee.
+  The job remains at intake; spec, builder and publication remain unrun.
+- A separately approved spec step routed the job, created its local worktree,
+  and produced `spec.md` using `factory-nominated-spec-writer` and
+  `gpt-6-luna`. CLI usage reported 0.49 AI credits, one premium request and
+  six API requests. Some shell requests were denied, although another
+  read-only shell command ran and the report was written. Both checkouts
+  remain clean; the job is at spec. Builder and publication remain unrun.
+  The scoped spec-write change passed 93 offline tests.
+- A separately approved offline builder-preparation change adds opt-in
+  write rules for that job's build report and worktree. It grants no shell
+  access and passed 94 offline tests. CLI documentation does not establish
+  a shell rule limited to the exact fixture check; shell rules are not
+  constrained by write-path rules. Builder authorization is still required.
+- A separately approved builder invocation used `gpt-6-luna`, wrote the
+  multiplication helper and tests in the local worktree, and reported
+  BLOCKED after its test commands were denied. CLI reported 1.09 AI credits,
+  one premium request and 16 API requests. No tests, candidate commit or
+  GitHub writes followed; the job remains at build with uncommitted changes.
+- The operator separately approved one orchestrator-run fixture check; all six
+  tests passed. The builder report remains BLOCKED and the worktree remains
+  uncommitted. Independent success does not by itself satisfy the existing
+  builder-READY candidate guard or authorize a candidate.
+- The operator approved offline implementation of runner-owned evidence, not
+  another sandbox check or candidate. The alternative preserves the BLOCKED
+  report and requires a separately authorized check plus an explicit operator
+  attestation that inability to execute checks is the only blocker. Evidence
+  is invalidated by changed inputs, including a subsequently injected marker.
+  It does not replace exact-head checks or review. All 104 offline tests passed.
+- After separate approval, the ignored sandbox runner files were refreshed and
+  one runner-owned fixture check passed all six tests. The recorded evidence is
+  bound to the current uncommitted worktree and verified builder report. No
+  model call, marker injection, candidate or GitHub mutation followed.
+- The operator subsequently approved the sandbox-only failure marker and one
+  post-marker check. The marker was recorded, and all six fixture tests passed
+  again with fresh evidence bound to the marked worktree. The changes remain
+  uncommitted; no model call or GitHub write occurred.
+- The operator approved local candidate commit
+  `b755f9ddc5a2f4f15e986f4074e21369191ec4c9`; it contains the helper, tests
+  and failure marker. The worktree is clean and publication has not started.
+  An additional offline fix makes publication and the build-to-gate transition
+  validate the committed runner evidence instead of requiring a fabricated
+  READY report. All 106 offline tests passed; the refreshed sandbox runner
+  verified the actual committed candidate evidence locally.
+- With separate publication and verification approvals, the factory used
+  `gh` to publish sandbox PR 7 at candidate
+  `b755f9ddc5a2f4f15e986f4074e21369191ec4c9`. Its committed-head local gate
+  passed six tests. The exact-head `factory-required-check` failed as intended
+  because of the fixture marker; PR 7 remains draft and open, and the job is
+  parked at needs-human. No retry, reviewer call or merge occurred.
+- The operator separately approved a fresh retry and one intake invocation.
+  Retry job `002-implement-integer-multiplication-in` returned ACCEPT using
+  `gpt-6-luna`; CLI usage reported 0.38 AI credits, one premium request and
+  seven API requests. The first direct dispatch command was not executable
+  and launched nothing; invoking the same dispatcher via Python succeeded.
+  The retry remains at intake; no spec, builder, retry PR or merge occurred.
+- The operator approved routing, retry worktree creation and one specification
+  invocation. The worktree is clean at the sandbox base; the spec was produced
+  with verified `gpt-6-luna`. CLI usage reported 0.43 AI credits, one premium
+  request and six API requests. The job remains at spec; builder and later
+  actions have not been authorized.
+- The operator approved one retry builder invocation. It used verified
+  `gpt-6-luna`, wrote the multiplication helper and tests, and reported
+  BLOCKED solely because its test commands were denied. CLI usage reported
+  0.86 AI credits, one premium request and 12 API requests. Changes remain
+  uncommitted; no independent retry check, candidate or publication occurred.
+- The operator approved one runner-owned retry check and a conditional local
+  candidate. The fixture and all five tests passed; the marker-free candidate
+  is `cea742680ed0e70ebc5c8ee56c7740f8b888f8fd`, its worktree is clean and
+  committed runner evidence verified. Publication has not started.
+- The operator approved retry publication, checks and one independent review.
+  Draft sandbox PR 8 is open at `cea742680ed0e70ebc5c8ee56c7740f8b888f8fd`.
+  Its local fixture gate and exact-head GitHub required check passed; the
+  independent `gpt-6-luna` reviewer returned PASS with verified exact-head
+  input and report evidence. CLI usage reported 0.48 AI credits, one premium
+  request and seven API requests. The separately approved opt-in reviewer
+  report permission and blocked-builder gate-input binding passed 108 offline
+  tests. Approver and merge remain unauthorized.
+- The operator approved one technical approver invocation. Its verified
+  `gpt-6-luna` decision was ESCALATE: it treated the earlier BLOCKED builder
+  report as conflicting with later passing runner checks and applied the base
+  profile's `auto_merge: false` escalation despite the nominated profile's
+  technical-only override. CLI reported 0.63 AI credits, one premium request
+  and seven API requests. The decision is preserved; no merge is authorized
+  or permitted while it remains ESCALATE. The opt-in `decision.md` write rule
+  passed 109 offline tests.
+- After separate approval, the nominated approver instructions were clarified
+  without directing a verdict and the original ESCALATE report was archived.
+  One fresh verified `gpt-6-luna` assessment returned APPROVE for exact head
+  `cea742680ed0e70ebc5c8ee56c7740f8b888f8fd`; CLI reported 0.75 AI credits,
+  one premium request and ten API requests. Checks and review remain valid.
+  PR 8 remains draft and open, and the original failing PR 7 remains open.
+  No merge has been authorized.
+- The operator separately authorized making PR 8 ready and merging its exact
+  reviewed head. GitHub confirmed PR 8 merged at
+  `cea742680ed0e70ebc5c8ee56c7740f8b888f8fd` (merge commit
+  `da9e9d7d52226be8407ad277bfbdbf93da53a4b7`); issue 6 is closed. PR 7 remains
+  draft and open with its intentional exact-head check failure. The retry job
+  records `merged` and confirmed publication and merge.
+- The supervised issue #9 proof completed one intentional failing-check attempt
+  and one `gpt-6-luna` retry. PR 10 remains open and unmerged with its required
+  check failed; retry job `004-implement-integer-subtraction` committed
+  `cf7c5aa6109fb95691865c50e8cdf941a5553c11`, passed all 8 fixture tests and
+  the exact-head required check, received independent review PASS and technical
+  APPROVE, and merged as PR 11. The dashboard rendered PR 10 under Needs Human
+  and PR 11 as merged, but the controller's dashboard evidence remains UNKNOWN
+  because browser evidence is not integrated. The run reports 8 model
+  invocations and 5,327,688,500 CLI-reported nano-credits (not an invoice).
+  This supervised result does not clear the remaining Gate B readiness items,
+  establish the separate `gpt-6.2-sol` model path, or authorize another live
+  attempt.
+
+### Quick Tasks Completed
+
+| # | Description | Date | Commit | Directory |
+|---|-------------|------|--------|-----------|
+| 261221-imb | Apply Frontier review findings to Phase 1 planning artifacts | 2026-12-21 | 3431c3a | [261221-imb-apply-the-frontier-review-findings-to-ph](./quick/261221-imb-apply-the-frontier-review-findings-to-ph/) |
+| 2 | Resolve Phase 1 frontier review findings | 2026-12-21 | d7f1f7d | — |
+| 261221-o18 | Simplify reviewer to role-based shared environment | 2026-12-21 | — | [261221-o18-simplify-reviewer-to-original-factory-ro](./quick/261221-o18-simplify-reviewer-to-original-factory-ro/) |
+| 261222-rnu | Expand exact run grant for guarded operations | 2026-12-22 | — | [261222-rnu-expand-the-exact-run-authority-grant-to-](./quick/261222-rnu-expand-the-exact-run-authority-grant-to-/) |
+| 20261224-sanitized-readonly-inspection | Record one-time sanitized repository inspection | 2026-12-24 | — | [20261224-sanitized-readonly-inspection](./quick/20261224-sanitized-readonly-inspection/) |
+| 261224-d41 | Record sanitized Phase 06 target-policy qualification | 2026-12-24 | — | [261224-d41-record-sanitized-phase-06-target-policy-](./quick/261224-d41-record-sanitized-phase-06-target-policy-/) |
+| 261224-dhq | Record planned v0.2 target and failed PR-head check evidence | 2026-12-24 | — | [261224-dhq-record-planned-target-selection-and-exis](./quick/261224-dhq-record-planned-target-selection-and-exis/) |
+
+### Roadmap Evolution
+
+- Phase 6 edited: Edited Phase 06 goal, requirements, execution gates, and success criteria for local-first proof; HOST-01, HOST-02, and INTAKE-01 are deferred unmet.
 
 ## Deferred Items
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
-| v2 | GitHub Actions host (HOST-01) | Deferred | Roadmap creation | v1.0 |
-| v2 | Single-controller/multi-job coordination (HOST-02) | Deferred | Roadmap creation | v1.0 |
-| v2 | Explicit jobs and issue-queue intake (INTAKE-01) | Deferred | Roadmap creation | v1.0 |
+| v0.2 | GitHub Actions host (HOST-01) | Planned; live acceptance blocked | Roadmap creation | v0.1 |
+| v0.2 | Single-controller/multi-job coordination (HOST-02) | Planned; live acceptance blocked | Roadmap creation | v0.1 |
+| v0.2 | Explicit jobs and issue-queue intake (INTAKE-01) | Planned; live acceptance blocked | Roadmap creation | v0.1 |
 
 ## Session Continuity
 
-Last session: 2026-12-21T05:08:35.639Z
-Stopped at: Completed 01-01-PLAN.md
+Last offline verification: 2026-12-22T11:02:10Z
+Last session: 2026-12-23T05:47:51.770Z
+Stopped at: Phase 3 live bounded proof PASS. Prior stopped runs are preserved and not replayable.
+Evidence: [03-02 live summary](phases/03-automated-end-to-end-validation/03-02-SUMMARY.md)
 Resume file: None
+
+The frontier plan review flagged GSD's default commit behavior and a
+confirmation-before-presentation ordering risk. The maintainer's
+`approve_offline_03_01` receipt authorized only scoped local implementation
+and fixtures. All 178 offline tests passed, including the parked first card,
+final two cards, and wrong-PR contradiction in actual Chrome. The scoped
+read-only view and report do not start or replay actions. No staged changes,
+commits, GitHub calls or factory model calls were made.
+
+Under `approve_offline_bounded_autonomy`, 03-03 added an opt-in driver with
+persisted grant authority and protected approvals. All 193 offline tests
+passed, including separate-process restart/no-replay fixtures and both v3
+Chrome checkpoints. Rubber Duck cleared the offline implementation and the
+follow-up hardening, not live execution. No staging, commits, factory model
+calls, GitHub requests or sandbox activity occurred under this approval.
+
+AV-T08 initially remained blocked. A separate local readiness approval
+refreshed the private issue 12 checkout with the reviewed v3 toolkit. Its
+tracked base remained clean and all eight fixture tests passed. Azure and
+its telemetry hooks are not factory prerequisites.
+
+The separately authorized prompt-free catalog check succeeded from that
+checkout. The first `copilot` on PATH was 1.0.88 with auto-update disabled;
+the check explicitly selected the installed 1.0.129 executable instead.
+The account bound to `jasonpanggit` on `github.com` listed `gpt-6.2-sol`
+after only ACP `initialize` and `session/new`. The CLI's non-session inventory
+reported all 12 configured MCP entries disabled with per-process flags.
+The CLI process received the reviewed telemetry opt-out; no global settings
+changed. No model prompt, factory job, GitHub write or pilot was started.
+
+The restricted probe verified catalog availability, not sponsorship or
+billing permission. For the later issue 12 grants the maintainer confirmed
+seat use and a 100 AI-credit pause threshold between role starts, not a
+hard cap. A private pinned launcher applied the reviewed restrictions to
+the actual model-probe and worker invocations. Confirm the restrictions,
+permissions and limits again for any new grant; the prior approval does not
+transfer.
+
+### Live pilot and recovery boundary
+
+An independent readiness review exposed a Copilot OAuth credential in tool
+output; no PAT was found in that output. After GitHub accepted the targeted
+revocation request, the maintainer confirmed revocation and reconnection.
+An allowlisted account check verified the intended GitHub CLI identity.
+Do not reopen, copy, or forward the raw incident result.
+
+The first separately authorized issue 12 run stopped before creating a job:
+the sanitized launch omitted the bundled Git's HTTPS helper directory. The
+separately approved replacement pinned the transport tools and retained
+only the verified helper path. It passed preflight, created the job,
+completed intake/specification/build, and resumed after exact protected
+receipts. The published [sandbox draft PR 13](https://github.com/jasonpanggit/software-factory-v2-sandbox/pull/13)
+was verified open and unmerged with the required check failing on its exact
+head. The driver stopped before confirming build-to-gate: the live branch
+matched the candidate, but the base-only checkout had no local tracking
+ref for the branch. The driver did not verify the first dashboard
+checkpoint, start the retry, or request a merge in that run.
+
+The nominated gate now reads the exact branch and commit directly from
+origin. The ordinary gate path is unchanged. All 195 offline checks passed,
+including single-branch acceptance, rejection of stale tracking refs,
+transport-error sanitization, and the offline browser suite. Independent
+Rubber Duck review found no blocking issue. Neither prior run, claim,
+checkout nor draft was changed by the fix. Do not replay the blocked step
+or substitute manual PR evidence for the missing driver checkpoint.
+Any new live attempt needs separately authorized readiness work, a fresh
+eligible nomination, independent review and an exact new Gate B receipt.
+
+The maintainer separately authorized preparation only. A fresh [sandbox
+issue 14](https://github.com/jasonpanggit/software-factory-v2-sandbox/issues/14)
+and owner-only base-only checkout were prepared for the same clamp fixture.
+Read-only checks confirmed the expected account, exact issue, pinned base,
+required check and protected-branch settings. The fixture check and seven
+fake-launcher tests passed. A real non-session inventory confirmed all 12
+connectors disabled. Independent review confirmed the revised grant delta;
+the exact reviewer profile is now pinned in the fresh checkout, with no
+dependency on the held run. The production readers verified both the raw
+grant digest and the separate per-file evidence digest. No Gate B receipt,
+run claim, model prompt, job, branch push or PR was created during preparation.
+
+After the exact Gate B decision, the issue 14 driver completed preflight and
+the three first-attempt model roles. Two checks-only receipts covered the
+snapshots before and after the intentional marker. The individually approved
+[first draft PR](https://github.com/jasonpanggit/software-factory-v2-sandbox/pull/15)
+is open and unmerged. The corrected single-branch transition and committed
+local gate passed, the required GitHub check failed as intended on the exact
+head, and the driver parked the job and recorded the first actual browser
+checkpoint as PASS. The maintainer then separately authorized the clean
+retry, its exact local check, publication, and ready/merge. The driver
+confirmed the [retry merge](https://github.com/jasonpanggit/software-factory-v2-sandbox/pull/16)
+on the reviewed head; the first draft remains open and unmerged. Both
+scenarios and both actual browser checkpoints are PASS. The complete
+record contains 36 confirmed operations, seven protected receipts and
+eight `gpt-6.2-sol` role invocations, reporting 66.28974 AI credits. No
+unattended restart or recovery of an uncertain remote write was exercised.
+
+The maintainer approved separate offline recovery slices and a combined
+synthetic publication proof. The combined push, draft, ready and merge proof
+passed offline; the live runner has not adopted it. No approval for a new
+live run, remote mutation or factory model invocation follows from that work.
+
+Continuation correction: when the next authorized action requires an operator
+decision, present the bounded recommendation and structured approval form in
+the same turn rather than ending with an unasked approval request. Continue
+within approved scope without a new prompt; keep Gate A and Gate B distinct.
+
+The maintainer approved offline evidence qualification for push, draft,
+ready and merge. The synthetic evidence-only prototype and factory checks
+passed; independent review findings were addressed and re-reviewed. All
+prototype outcomes remain blocked, and no live behavior or automatic
+recovery is established. The live runner remains unchanged. This approval
+does not authorize GitHub calls, sandbox access, model calls, or a live run.
+
+The maintainer approved offline nominated-runner uncertainty hardening.
+Started push, draft, ready and merge operations are surfaced as unconfirmed;
+started intents are flushed before writes, and unconfirmed state blocks
+advancement and replay. Missing or unreadable numbered jobs block discovery.
+Offline checks, including a competing-publisher lock test, passed; independent
+review findings were addressed. This does not establish remote recovery.
+Successful confirmation saves do not receive the extra intent flush, and
+concurrent creation of distinct jobs is not coordinated by the per-job lock.
+Failed retry attempts still have no supported automatic recovery path.
+
+The maintainer approved offline job-creation race hardening under Gate A.
+Creation now serializes duplicate/capacity checks and allocation with a
+nonblocking factory-level lock. Retry performs the failed-check, issue and
+operator preflight before that lock, releases its job lock, then reloads and
+compares the persisted job record before creating a retry. Creation reuses the
+validated issue and operator snapshots rather than making network reads while
+holding the lock. Process tests force contention inside the locked allocation
+section and cover same-issue, capacity, create/retry, partial-state and
+cross-job lock behavior. The full offline suite passed 261 tests, and an
+independent review found no blocking issues; its follow-up test and
+documentation findings were addressed. These local locks require a qualified
+POSIX filesystem, remote preflight snapshots can become stale, and this work
+does not establish remote recovery. No GitHub, sandbox, model or other live
+activity was performed or authorized.
+
+The maintainer approved a separate offline Gate A for durable confirmation
+persistence. After verifying push/publication or ready/merge outcomes, the
+runner now atomically saves and flushes the job record and containing directory
+before reporting success. Synthetic tests verify both file and directory
+flushes and that a flush failure suppresses the success message. The full
+offline suite passed 263 tests. A flush failure can follow a successful remote
+action, so the result still requires inspection and is never automatically
+replayed; filesystem and hardware durability limits remain. No live GitHub,
+sandbox or model action was performed or authorized.
+
+The maintainer approved a documentation-only Gate A update after requesting
+autonomous handling where safe. A fresh prompt-free Copilot CLI ACP check
+advertised `gpt-6.2-sol` without selecting a model or sending a prompt. Read-only
+GitHub checks matched the planned operator `jasonpanggit`, reported sandbox
+admin access, and confirmed its required PR/check protection, administrator
+enforcement, disabled force pushes/deletions, merge commit availability,
+disabled auto-merge, zero required GitHub approvals, and no matching branch
+rules. The checks do not establish that the Copilot model list used the same
+account or sponsoring organization, verify exact credential scopes for future
+writes, or authorize usage or another live run. Gate B remains closed.

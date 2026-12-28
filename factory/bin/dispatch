@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Launch one factory role in Copilot CLI, or print its argv without running it.
+
+Usage: dispatch <job-id> <role> [--print]
+
+Roles: intake, spec-writer, builder, approver, reviewer-code, reviewer-security,
+reviewer-ux, reviewer-ui. This runs one stage, not the queue orchestrator.
+Nominated jobs use non-interactive mode without widening CLI permissions.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from _config import check_nominated_policy, job_policy, load_config, routed_agents
+from _intake_admission import require_worker
+from _nominated_git_guard import (active as git_guard_active, check as guard_git,
+                                  provider_environment)
+from _proof import Blocked, evidence_digest, write_json
+from _proof_cli import TOKEN_NAMES, acp_has_model
+from _validation_state import ValidationError, require_unprotected_effect, require_unprotected_worktree
+
+REPO = Path(__file__).resolve().parents[2]
+FACTORY = REPO / "factory"
+
+
+def guard_role_git(job):
+    if not git_guard_active():
+        return
+    guard_git(REPO)
+    worktree = Path(job["worktree"])
+    if worktree.exists():
+        guard_git(worktree)
+
+
+def role_launch_boundary(job, role, approval, stage, *, local_writes=None):
+    require_unprotected_effect(REPO, job_id=job["id"], issue=job.get("issue"))
+    if job.get("retry_of") is not None:
+        require_unprotected_effect(REPO, job_id=job["retry_of"])
+    require_unprotected_worktree(REPO, job["id"], job.get("worktree"))
+    if git_guard_active():
+        from _nominated_runner import check_launch_boundary
+        check_launch_boundary(REPO, role, stage, job_id=job["id"], approval=approval,
+                              local_writes=local_writes)
+
+
+def reserve_role_launch(role, launch):
+    if git_guard_active():
+        from _nominated_runner import reserve_launch
+        reserve_launch(role, launch)
+
+
+def command(job, role, config):
+    expected = {"intake": "intake", "spec-writer": "spec", "builder": "build", "approver": "approve"}
+    reviewer = role.removeprefix("reviewer-") if role.startswith("reviewer-") else None
+    if job["stage"] != ("review" if reviewer else expected[role]):
+        raise ValueError(f"{role} cannot run at stage {job['stage']}")
+    policy = job_policy(job)
+    if role != "intake" and job.get("agents") != routed_agents(job):
+        raise ValueError("routed agents do not match the pinned model policy")
+    if reviewer:
+        model = job["agents"]["reviewers"].get(reviewer)
+        if not model:
+            raise ValueError(f"{reviewer} was not routed for this job")
+    elif role == "intake":
+        model = policy.get("roles", policy.get("models"))["intake"]
+    else:
+        model = job["agents"]["stages"][role]
+    folder = FACTORY / "jobs" / job["id"]
+    n = int(job["id"].split("-", 1)[0])
+    offset = {"reviewer-ux": 1, "reviewer-ui": 2}.get(role, 0)
+    port = config["ports"]["base"] + n * config["ports"]["step"] + offset
+    if port > 65535:
+        raise ValueError(f"job's assigned port {port} exceeds 65535; change ports in config")
+    prompt = (
+        f"Job: {job['id']}. Job folder: {folder}/. Main checkout: {REPO}. "
+        f"Worktree: {job['worktree']}. Branch: {job['branch']}. "
+        f"Base: origin/{config['base_branch']}. Issue: #{job['issue']}. "
+        f"Role: {role}. Round: {job['round']}. Port: {port}. PR: {job['pr']}.\n"
+        "Read the role profile and the job's files. On a resumed build read build.md, "
+        "earlier gate/review logs and feedback files; preserve completed work. "
+        "Write only this role's required output. Do not advance job state or merge."
+    )
+    usage = folder / "usage" / f"{time.time_ns()}-{role}-round-{job['round']}.json"
+    profile = f"factory-nominated-{role}" if job.get("pipeline") == "nominated" else f"factory-{role}"
+    if job.get("pipeline") == "nominated" and role == "reviewer-code":
+        input_path = folder / f"round-{job['round']}" / "review-input.json"
+        prompt += f"\nRead the complete review input at {input_path}."
+    argv = ["copilot", "--agent", profile, "--model", model, "--session-id", str(uuid.uuid4()),
+            "--usage-output-file", str(usage), f"--secret-env-vars={','.join(TOKEN_NAMES)}"]
+    if job.get("pipeline") == "nominated":
+        argv += ["--no-auto-update"]
+    return [*argv, "-p" if job.get("pipeline") == "nominated" else "-i", prompt]
+
+
+def check_nominated_profile(profile):
+    home = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+    for suffix in (".agent.md", ".md"):
+        if os.path.lexists(home / "agents" / f"{profile}{suffix}"):
+            raise ValueError(f"personal agent shadows {profile}; stop before model invocation")
+    path = REPO / ".github" / "agents" / f"{profile}.agent.md"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"nominated agent profile {profile} is missing or is a symlink")
+    lines = path.read_text().splitlines()
+    if not lines or lines[0] != "---" or "---" not in lines[1:]:
+        raise ValueError(f"nominated agent profile {profile} has invalid frontmatter")
+    frontmatter = lines[1:lines.index("---", 1)]
+    fields = {}
+    for line in frontmatter:
+        match = re.fullmatch(r"(name|description|tools): (.+)", line)
+        if not match or match[1] in fields:
+            raise ValueError(f"nominated agent profile {profile} has unsupported frontmatter")
+        fields[match[1]] = match[2]
+    if (set(fields) != {"name", "description", "tools"}
+            or fields["name"] != profile
+            or not re.fullmatch(r"\[[a-z, ]+\]", fields["tools"])):
+        raise ValueError(f"nominated agent profile {profile} has invalid frontmatter")
+
+
+def review_input(job, folder):
+    candidate = job.get("candidate") or {}
+    worktree = Path(job["worktree"])
+    guard_git(worktree)
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True, check=False
+    )
+    if result.returncode or result.stdout.strip() != candidate.get("head"):
+        raise ValueError("review worktree is not at the candidate head")
+    guard_git(worktree)
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=worktree, capture_output=True, text=True, check=False
+    )
+    if status.returncode or status.stdout.strip():
+        raise ValueError("review worktree is not clean")
+    guard_git(worktree)
+    diff = subprocess.run(
+        ["git", "diff", "--no-ext-diff", candidate["base"], candidate["head"], "--"],
+        cwd=worktree, capture_output=True, text=True, check=False
+    )
+    if diff.returncode or not diff.stdout:
+        raise ValueError("candidate diff is unavailable or empty")
+    inputs = {"head": candidate["head"], "issue": (folder / "issue.md").read_text(),
+              "spec": (folder / "spec.md").read_text(),
+              "build": (folder / "build.md").read_text(), "diff": diff.stdout}
+    if inputs["build"].splitlines()[:1] == ["STATUS: BLOCKED"]:
+        checks = (folder / f"round-{job['round']}" / "checks.md").read_text()
+        if checks.splitlines()[:2] != ["GATE: PASS", f"COMMIT: {candidate['head']}"]:
+            raise ValueError("review requires passing checks for the candidate head")
+        inputs["checks"] = checks
+    return inputs
+
+
+def model_observed(session, model):
+    home = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+    try:
+        events = [json.loads(line) for line in
+                  (home / "session-state" / session / "events.jsonl").read_text().splitlines()]
+    except (OSError, ValueError):
+        return False
+    if not all(isinstance(event, dict) for event in events):
+        return False
+    messages = [event.get("data") for event in events if event.get("type") == "assistant.message"]
+    return bool(messages) and all(isinstance(message, dict) and message.get("model") == model
+                                  for message in messages)
+
+
+def authorize_model_call(job, model, path, role=None):
+    if path is None:
+        raise ValueError("nominated model calls require explicit attempt authorization")
+    try:
+        approval = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError("model-call authorization is missing or invalid") from exc
+    expected_url = f"https://github.com/{approval.get('repository', '')}/issues/{job['issue']}" \
+        if isinstance(approval, dict) else ""
+    if not (isinstance(approval, dict) and approval.get("model_calls") is True
+            and approval.get("job") == job["id"] and type(approval.get("issue")) is int
+            and approval["issue"] == job["issue"] and approval.get("model") == model
+            and isinstance(approval.get("operator"), str) and approval["operator"].strip()
+            and expected_url.lower() == job["issue_url"].lower()):
+        raise ValueError("model-call authorization does not match the nominated job")
+    policy = job_policy(job)
+    if "model_policy" in approval or "role" in approval:
+        granted_policy = check_nominated_policy(approval.get("model_policy"))
+        if (role not in policy["roles"] or approval.get("role") != role
+                or granted_policy != policy or policy["roles"][role] != model):
+            raise ValueError("model-call authorization does not match the pinned role and policy")
+    elif set(policy["roles"].values()) != {model}:
+        raise ValueError("scalar model-call authorization cannot cover a distinct role policy")
+    for field in ("intake_write", "spec_write", "build_write", "review_write", "approve_write"):
+        if field in approval and type(approval[field]) is not bool:
+            raise ValueError(f"{field} authorization must be a boolean")
+    return approval
+
+
+def role_write_rule(job, role):
+    outputs = {"intake": "intake.md", "spec-writer": "spec.md", "builder": "build.md",
+               "approver": "decision.md"}
+    job_folder = FACTORY / "jobs" / job["id"]
+    if role == "reviewer-code":
+        folder = job_folder / f"round-{job['round']}"
+        output = folder / "review-code.md"
+    elif role in outputs:
+        folder = job_folder
+        output = folder / outputs[role]
+    else:
+        raise ValueError("no scoped write rule is defined for this role")
+    if job_folder.is_symlink() or folder.is_symlink() or output.is_symlink() or not folder.is_dir():
+        raise ValueError("role write target is not a safe job file")
+    path = str(folder.resolve() / output.name)
+    if any(char in path for char in "*?[]()\r\n"):
+        raise ValueError("role write target cannot be expressed as an exact CLI permission")
+    return f"--allow-tool=write({path})"
+
+
+def worktree_write_rule(job):
+    expected = REPO / ".worktrees" / job["id"]
+    worktree = Path(job["worktree"])
+    if (worktree.resolve() != expected.resolve() or worktree.is_symlink()
+            or expected.parent.is_symlink() or not worktree.is_dir()):
+        raise ValueError("builder worktree is not the expected local directory")
+    path = str(worktree.resolve())
+    if any(char in path for char in "*?[]()\r\n"):
+        raise ValueError("builder worktree cannot be expressed as a scoped CLI permission")
+    return f"--allow-tool=write({path}/**)"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("job_id")
+    parser.add_argument("role", choices=[
+        "intake", "spec-writer", "builder", "approver",
+        "reviewer-code", "reviewer-security", "reviewer-ux", "reviewer-ui",
+    ])
+    parser.add_argument("--print", dest="print_only", action="store_true")
+    parser.add_argument("--authorization", type=Path)
+    args = parser.parse_args()
+    try:
+        if Path(args.job_id).name != args.job_id or args.job_id in {".", ".."}:
+            raise ValueError("use a job id, not a path")
+        require_unprotected_effect(REPO, job_id=args.job_id)
+        config = load_config(FACTORY)
+        job = json.loads((FACTORY / "jobs" / args.job_id / "job.json").read_text())
+        if job["id"] != args.job_id:
+            raise ValueError("job id does not match its directory")
+        require_worker(REPO, FACTORY / "jobs", job, {args.role} - {"intake"})
+        require_unprotected_effect(REPO, job_id=args.job_id, issue=job.get("issue"))
+        if job.get("retry_of") is not None:
+            require_unprotected_effect(REPO, job_id=job["retry_of"])
+        require_unprotected_worktree(REPO, args.job_id, job.get("worktree"))
+        argv = command(job, args.role, config)
+        if args.print_only:
+            print(json.dumps(argv))
+            return
+        if not shutil.which("copilot"):
+            raise ValueError("Copilot CLI is not installed")
+        model = argv[argv.index("--model") + 1]
+        if job.get("pipeline") != "nominated":
+            (FACTORY / "jobs" / args.job_id / "usage").mkdir(exist_ok=True)
+            result = subprocess.run(argv, cwd=REPO)
+            if result.returncode == 0 and not model_observed(argv[argv.index("--session-id") + 1], model):
+                raise ValueError("requested model invocation could not be verified")
+            sys.exit(result.returncode)
+        approval = authorize_model_call(job, model, args.authorization, args.role)
+        check_nominated_profile(argv[argv.index("--agent") + 1])
+        write_flags = {"intake": "intake_write", "spec-writer": "spec_write",
+                       "builder": "build_write", "reviewer-code": "review_write",
+                       "approver": "approve_write"}
+        write_flag = write_flags.get(args.role)
+        if write_flag and approval.get(write_flag) is True:
+            argv.insert(argv.index("-p"), role_write_rule(job, args.role))
+            if args.role == "builder":
+                argv.insert(argv.index("-p"), worktree_write_rule(job))
+        guard_role_git(job)
+        role_launch_boundary(job, args.role, approval, "before-acp")
+        reserve_role_launch(args.role, "acp")
+        try:
+            environment = os.environ.copy()
+            if git_guard_active():
+                environment = provider_environment(environment)
+            available = acp_has_model(REPO, environment, model=model)
+        finally:
+            role_launch_boundary(job, args.role, approval, "after-acp")
+        if not available:
+            raise ValueError(f"{model} is unavailable in this Copilot context")
+        guard_role_git(job)
+        (FACTORY / "jobs" / args.job_id / "usage").mkdir(exist_ok=True)
+        usage = Path(argv[argv.index("--usage-output-file") + 1])
+        record = usage.with_suffix(".meta.json")
+        metadata = {"role": args.role, "model": argv[argv.index("--model") + 1],
+                    "id": argv[argv.index("--session-id") + 1], "status": "started"}
+        review_inputs = None
+        output_file = {
+            "intake": FACTORY / "jobs" / args.job_id / "intake.md",
+            "spec-writer": FACTORY / "jobs" / args.job_id / "spec.md",
+            "builder": FACTORY / "jobs" / args.job_id / "build.md",
+        }.get(args.role)
+        if args.role == "reviewer-code":
+            folder = FACTORY / "jobs" / args.job_id
+            inputs = review_input(job, folder)
+            metadata["head"] = inputs["head"]
+            metadata["inputs"] = ["issue", "spec", "build", "head", "diff"]
+            if "checks" in inputs:
+                metadata["inputs"].append("checks")
+            metadata["input_digest"] = evidence_digest(inputs)
+            output_file = folder / f"round-{job['round']}" / "review-code.md"
+            review_inputs = inputs
+        elif args.role == "approver":
+            metadata["head"] = (job.get("candidate") or {}).get("head")
+            if not metadata["head"]:
+                raise ValueError("approver requires a candidate head")
+            output_file = FACTORY / "jobs" / args.job_id / "decision.md"
+        previous_stat = output_file.stat() if output_file and output_file.exists() else None
+        job_folder = FACTORY / "jobs" / job["id"]
+        local_writes = {}
+        if review_inputs is not None:
+            review_path = job_folder / f"round-{job['round']}" / "review-input.json"
+            write_json(review_path, review_inputs)
+            local_writes[str(review_path.relative_to(job_folder))] = hashlib.sha256(
+                (json.dumps(review_inputs, indent=2) + "\n").encode()).hexdigest()
+        write_json(record, metadata)
+        local_writes[str(record.relative_to(job_folder))] = hashlib.sha256(
+            (json.dumps(metadata, indent=2) + "\n").encode()).hexdigest()
+        guard_role_git(job)
+        role_launch_boundary(job, args.role, approval, "before-role", local_writes=local_writes)
+        reserve_role_launch(args.role, "role")
+        try:
+            options = {"env": provider_environment(os.environ)} if git_guard_active() else {}
+            result = subprocess.run(argv, cwd=REPO, **options)
+        finally:
+            role_launch_boundary(job, args.role, approval, "after-role")
+        guard_role_git(job)
+        verified = result.returncode == 0 and model_observed(metadata["id"], metadata["model"])
+        failure = "requested model invocation could not be verified"
+        if verified and output_file is not None:
+            current_stat = output_file.stat() if output_file.exists() else None
+            verified = bool(current_stat and (not previous_stat or
+                            (current_stat.st_mtime_ns, current_stat.st_ino) !=
+                            (previous_stat.st_mtime_ns, previous_stat.st_ino)))
+            if verified:
+                metadata["output_digest"] = evidence_digest(output_file.read_text())
+            else:
+                failure = f"{args.role} invocation did not write a new output"
+        metadata["status"] = ("complete" if verified else
+                              "failed" if result.returncode else "unverified")
+        write_json(record, metadata)
+        if not verified and result.returncode == 0:
+            sys.exit(f"dispatch: {failure}")
+        sys.exit(result.returncode)
+    except (Blocked, OSError, ValueError, KeyError, TypeError, ValidationError) as exc:
+        sys.exit(f"dispatch: {exc}")
+
+
+if __name__ == "__main__":
+    main()

@@ -2,9 +2,16 @@
 
 ## Overview
 
-The v1.0 milestone proves one maintainer-nominated issue through a local Copilot CLI factory run against a separate disposable GitHub repository, with the target repository's checks, one independent code review, policy-permitted automatic merge, and a dashboard that reports persisted progress and actual outcomes. The current prototype and mocked tests are not proof of live behavior. The first phase is planning, specification, and validation-readiness only; implementation and all live model or target-repository activity are gated on explicit user review and authorization. GitHub Actions, issue-queue intake, and multi-controller/multi-job coordination remain v2 scope and are not phases in this roadmap.
+The v0.1 milestone targets one maintainer-nominated issue through a local Copilot CLI factory run against a separate disposable GitHub repository, with checks, one independent review, policy-permitted automatic merge, and dashboard visibility. The [scoped unattended pilots](phases/03-automated-end-to-end-validation/03-VERIFICATION.md) verified the failing-check and successful retry paths, including both rendered dashboard checkpoints, with zero mid-run receipts. New live model or target-repository activity remains separately gated. GitHub Actions, issue-queue intake, and multi-controller/multi-job coordination remain v0.2 scope and are not phases in this historical roadmap.
 
-## Milestone: v1.0
+The current v0.2 milestone adds a controlled, one-GitHub.com-repository design and proof path. Phase 4 is design/readiness only; Phase 5 is an offline, fixture-based implementation slice gated by explicit Gate A; Phase 6 is optional and requires separate Gate B plus evidenced readiness. HOST-01 and HOST-02 remain blocked until their identity/check-trigger and external-effect-fencing/recovery prerequisites are proven. The v0.1 record below remains historical evidence and is not replaced by this roadmap. v1.0 is reserved for the future fully working release; no v1.0 release criteria are defined here.
+
+## Milestones
+
+- ✅ **v0.1 — Local Factory Proof** — Phases 1–3 completed; evidence retained below.
+- 🚧 **v0.2 — Controlled Multi-Host Proof** — Phases 4–6 planned; Phase 6 remains conditional on blockers and separate authorization.
+
+## v0.1 — Local Factory Proof
 
 ## Phases
 
@@ -14,11 +21,17 @@ The v1.0 milestone proves one maintainer-nominated issue through a local Copilot
 
 Decimal phases appear between their surrounding integers in numeric order.
 
-- [ ] **Phase 1: Planning & Validation Readiness** - Produce the detailed Spec Kit plan and an explicit authorization/readiness gate; no implementation or live activity.
-- [ ] **Phase 2: Single-Issue Pipeline & Dashboard** - Deliver one issue end to end with dashboard visibility of the pipeline and its outcomes.
-- [ ] **Phase 3: Automated End-to-End Validation** - Verify the real success and failing-check paths against the disposable repository.
+- [x] **Phase 1: Planning & Validation Readiness** - Produce the detailed Spec Kit plan and an explicit authorization/readiness gate; no implementation or live factory activity.
+- [x] **Phase 2: Single-Issue Pipeline & Dashboard** - Deliver one issue end to end with dashboard visibility of the pipeline and its outcomes.
+- [x] **Phase 3: Automated End-to-End Validation** - Verify the real success and failing-check paths against the disposable repository.
 
-## Phase Details
+## v0.2 — Controlled Multi-Host Proof
+
+- [x] **Phase 4: Design & Readiness** - Resolve or explicitly disposition cross-host design questions and produce reviewable Spec Kit planning plus a readiness proposal; no implementation or live activity.
+- [x] **Phase 5: Offline Fixture Slice** - Offline implementation and verification passed; the legacy regression remains UNKNOWN/unrun and is deferred to Phase 6.
+- [x] **Phase 6: Optional Controlled Live Proof** - Passed (qualified) on 2026-12-28: one operator-nominated issue completed on the same-Mac runner under a separate exact Gate B, with independent re-review; HOST-01, HOST-02 and INTAKE-01 remain unaccepted.
+
+## v0.1 — Local Factory Proof (Phase Details)
 
 ### Phase 1: Planning & Validation Readiness
 **Goal**: As a maintainer, I want to review a detailed run plan and readiness gate, so that execution waits for my authorization.
@@ -29,7 +42,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 **Success Criteria** (what must be TRUE):
   1. The maintainer can review a Spec Kit feature specification and implementation tasks covering the approved one-issue local pipeline, repository checks, one independent review, conditional merge, model selection, dashboard evidence, and failure validation.
   2. The maintainer can inspect a readiness record that identifies the separate disposable repository, target identity and visibility, test identities, permissions and repository protections, subscription-available Copilot CLI model, and authorized usage limit; unresolved items are visibly marked as blockers.
-  3. The plan makes the stop/go boundary explicit: no implementation, live model call, or test-repository write starts until the detailed plan has been reviewed and the target, identities, permissions, repository policy, and usage limit are resolved and explicitly authorized.
+  3. The plan distinguishes explicit offline implementation approval (Gate A) from live proof approval (Gate B). Gate B preserves every target, identity, permission, repository policy, model, and usage prerequisite.
 **Plans**: 1/1 plans executed
 
 Plans:
@@ -39,7 +52,7 @@ Plans:
 **Goal**: As a maintainer, I want one eligible issue processed through the pipeline with dashboard visibility, so that I can observe a verified change before it is merged.
 **Mode**: mvp
 **Depends on**: Phase 1
-**Execution gate**: Do not begin implementation or live execution until Phase 1's detailed plan has been reviewed and the separate target repository, identities, permissions, repository policy, and usage limit have been resolved and explicitly authorized by the user.
+**Execution gate (A)**: Phase 2 is offline only. Obtain explicit maintainer approval for local implementation and offline tests under `.planning/phases/01-planning-validation-readiness/01-READINESS.md`. Gate A permits no live model calls or sandbox writes. Gate B governs all live factory work.
 **Requirements**: PIPE-01, PIPE-02, PIPE-03, PIPE-04, PIPE-05, DASH-01, DASH-02, DASH-03, MODEL-01
 **Success Criteria** (what must be TRUE):
   1. A maintainer can nominate one eligible issue in the authorized target repository and identify the resulting factory job in the dashboard.
@@ -47,7 +60,10 @@ Plans:
   3. The nominated issue can proceed through intake, specification, implementation, and pull request creation, with the target repository's normal checks and one independent code review recorded before delivery.
   4. During the run, the dashboard reflects persisted stage/status and latest activity, and shows issue/PR links, check/review/merge outcomes, blockers, artifacts, and usage availability honestly.
   5. When required checks and review pass and repository policy permits, the factory automatically merges the pull request and records the confirmed GitHub outcome; a failed check or review is surfaced as a blocker, not success.
-**Plans**: TBD
+**Plans**: 1/1 executed offline
+
+Plans:
+- [x] 02-01-PLAN.md — Implement T001–T004 under Gate A and verify offline
 
 ### Phase 3: Automated End-to-End Validation
 **Goal**: As a maintainer, I want automated evidence from the local end-to-end run, so that I can assess whether the factory works against GitHub.
@@ -58,15 +74,96 @@ Plans:
   1. Automated local validation against the authorized separate disposable GitHub repository exercises the actual PR, target checks, independent review, permitted merge, and dashboard outcome.
   2. The validation report distinguishes PASS, FAIL, SKIP, and UNKNOWN and never presents an unexecuted live test as passed.
   3. A failing-required-check case confirms that the change is not merged and that the dashboard exposes the failure.
-**Plans**: TBD
+**Plans**: 3 (separate authorizations)
+
+**Wave 1 — offline only, verified under maintainer Gate A**
+- [x] [03-01-PLAN.md](phases/03-automated-end-to-end-validation/03-01-PLAN.md) — Nominated report and browser evidence verified with local fixtures; see the [offline summary and readiness proposal](phases/03-automated-end-to-end-validation/03-01-SUMMARY.md) (AV-T06/AV-T07).
+
+**Wave 2 — scoped live proof verified under separate Gate B authorization**
+- [x] [03-02-PLAN.md](phases/03-automated-end-to-end-validation/03-02-PLAN.md) — Independently verified both outcomes of a new, explicitly authorized live proof (AV-T08); see [live evidence](phases/03-automated-end-to-end-validation/03-02-SUMMARY.md).
+
+**Scoped offline amendment — verified under a separate maintainer Gate A**
+- [x] [03-03-PLAN.md](phases/03-automated-end-to-end-validation/03-03-PLAN.md) — The opt-in bounded driver passed offline restart, authority and browser fixtures; see the [offline proof](phases/03-automated-end-to-end-validation/03-03-SUMMARY.md) (BA-01–BA-06). No live proof or authorization.
+
+## v0.2 — Controlled Multi-Host Proof (Phase Details)
+
+### Phase 4: Design & Readiness
+**Goal**: The maintainer can review a bounded v0.2 design and know exactly which decisions and evidence are required before implementation or live proof.
+**Depends on**: Phase 3
+**Requirements**: None — this is a planning/readiness prerequisite; v0.2 requirements have a single final acceptance phase in Phase 6.
+**Success Criteria** (what must be TRUE):
+  1. The maintainer can review a Spec Kit specification and sequenced tasks for one GitHub.com target, with offline implementation and optional live proof clearly separated.
+  2. A reviewable decision record explicitly resolves or marks unresolved authorization boundaries, publication and collector identities, the normal required-check trigger, controller fencing and recovery, nomination permission-race handling, dashboard source/freshness/liveness, state genesis/divergence, and wake-up-only dispatch.
+  3. The maintainer can review the post-start permission-loss policy and its alternatives. Phase 04 selects re-checking eligibility before each protected effect, pausing future effects on loss, reconciling in-flight operations, and requiring a fresh eligible nomination; the same job resumes only after in-flight outcomes are confirmed, otherwise it remains paused with UNKNOWN. Effect classes without bound permission remain blocked.
+  4. The readiness proposal names the evidence needed to clear HOST-01 and HOST-02, preserves their blocked status until evidence exists, and states that plan review alone authorizes neither Gate A nor Gate B.
+**Plans**: 4 plans (3 original plans plus 1 verification-gap closure)
+
+Plans:
+**Wave 1**
+- [x] 04-01-PLAN.md — Trace the nomination path across the v0.2 design artifacts
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 04-02-PLAN.md — Record technical alternatives, evidence, and unresolved blockers
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 04-03-PLAN.md — Audit source coverage, credential safety, and readiness boundaries
+
+**Wave 4 — Verification gap closure**
+- [x] 04-04-PLAN.md — Require a fresh eligible nomination to resume the same paused job; Phase 04 verification passed.
+
+**Cross-cutting constraints:** <!-- gsd-generated -->
+- The design requires ASVS Level 1 coverage of future event, controller, and collector surfaces without claiming certification, and treats unresolved high/critical security gaps as readiness blockers.
+
+**UI hint**: yes
+**Artifacts**: Reviewable Spec Kit specification/tasks and a Phase 04 readiness proposal; no product-code changes or live actions.
+
+### Phase 5: Offline Fixture Slice
+**Goal**: The maintainer can verify the bounded v0.2 implementation behavior locally without invoking models or affecting GitHub, Actions, or the v0.1 execution path.
+**Depends on**: Phase 4
+**Requirements**: None — this offline slice supports, but is not final acceptance for, the v0.2 requirements; in particular, fixtures do not satisfy HOST-01 or HOST-02 live guarantees.
+**Execution gate (A)**: Requires explicit maintainer approval after review of the Phase 05 plan. Earlier v0.1 Gate A approvals do not authorize or satisfy this Phase 05 Gate A. Gate A permits local implementation and offline verification only: no model calls, sandbox writes, GitHub/Actions runs, or merges. Keep the v0.2 path isolated from v0.1.
+**Success Criteria** (what must be TRUE):
+  1. An offline fixture run reports PASS, FAIL, SKIP, or UNKNOWN for each scenario enumerated in the reviewed Phase 04 specification; skipped, ambiguous, or unexecuted behavior is never represented as PASS.
+  2. Fixtures exercise durable nomination provenance and deduplication, edited-request invalidation, permission denial/uncertainty, controller contention, stale revisions, state genesis/divergence, bounded retry, unique attempt identities, late-write quarantine, job-failure isolation, stale-head evidence, and wake-up-only reconciliation.
+  3. Fixtures show that CAS/revision changes alone do not authorize an external-effect handoff, ambiguous effects are not blindly replayed, and timeout/heartbeat loss does not trigger automatic takeover.
+  4. Offline dashboard fixtures distinguish successful-empty, stale, and unavailable shared-state reads from active-job liveness. The v0.1 regression-isolation scenario remains UNKNOWN in Phase 05 because the legacy suite and route probe are not run under this offline boundary.
+**Plans**: 2/2 plans executed
+- [x] 05-01-PLAN.md
+- [x] 05-02-PLAN.md
+**Supplemental gap closure**: 05-03-PLAN.md — G-05-2 closed within offline fixture scope; UAT accepted and Phase 05 verification passed.
+**UI hint**: yes
+
+### Phase 6: Optional Controlled Live Proof
+**Goal**: The maintainer can extend and use the existing same-Mac v1 runner for one ordinary, operator-nominated issue, with exact path scope, normal target checks, one independent review, policy-permitted merge, and a truthful dashboard outcome. Shared runner credentials are an accepted local residual risk, not isolation. This local-first proof makes no hosted-parity, multi-host recovery, or automated-intake claim.
+**Depends on**: Phase 5. Reporting-only work is independent of live readiness; a proposed separately gated prerequisite would fill the missing setup path before any protected T005.
+**Requirements**: None — the local-first proof does not satisfy HOST-01, HOST-02, or INTAKE-01; those remain deferred and unmet in `REQUIREMENTS.md`. The v0.2 multi-host milestone remains open.
+**Execution gates (A/B)**: Gate A requires explicit maintainer approval after review of the local implementation plan and permits local code changes and offline verification only. It permits no model calls, sandbox writes, GitHub/Actions access, or live factory run. A new live issue run requires a separate exact Gate B decision and fresh readiness for the selected target, issue, identities, permissions, model/usage, checks, repository policy, and permitted effects. Prior v0.1 authorizations do not transfer. Use the existing same-Mac v1 runner; do not select a replacement host or publisher. Shared credentials are an accepted local residual risk, not an isolation guarantee. If Gate B is absent or a prerequisite remains unmet, record BLOCKED, SKIP, or UNKNOWN; do not imply live acceptance.
+**Success Criteria** (what must be TRUE):
+  1. After Gate A, the local runner supports one grant-bound ordinary operator nomination and exact repository-relative path scope while preserving existing issue-14/21 runner behavior.
+  2. Offline tests verify the new local scope and preserve existing exact-head checks, independent review, merge safeguards, dashboard outcomes, and no-blind-replay behavior; fixture results are not live acceptance.
+  3. If a separate exact Gate B and fresh readiness are later approved, one selected issue runs through the existing local runner and its check, independent review, policy-permitted merge, issue outcome, and dashboard evidence bind to the same candidate head.
+  4. Without that Gate B or with any unmet prerequisite, the live scenario is recorded as BLOCKED, SKIP, or UNKNOWN and is never represented as passed.
+  5. HOST-01, HOST-02, and INTAKE-01 remain deferred and unmet; no hosted parity, cross-host recovery, or automated-intake guarantee is claimed.
+**Plans**: 2/2 plan scopes complete; one operator-nominated live attempt (issue 31) completed under a separate exact Gate B and is recorded in `06-03-LIVE-REPORT-R4.md`
+**Verification**: `passed` (5/5 truths; truth 3 qualified) as of 2026-12-28. History: `gaps_found` (4/5) on 2026-12-27, before the live attempt. Two independent credential-safe reviews corroborated the GitHub-side facts, the code behavior and the readiness inputs; the open review items were resolved by inspection. Caveats stand: hook effects uncontained, reviewer separation not isolation, private receipts rest on operator attestation, one issue on one Mac
+
+Plans:
+- [x] 06-01-PLAN.md — Record readiness and conditionally gate T005/T006 evidence
+- [x] 06-02-PLAN.md — Implement and verify the local-first single-issue scope under Gate A; any later live run remains under a separate Gate B
+**UI hint**: yes
+
+**Deferred v0.2 acceptance:** The local-first plan is supporting evidence only. HOST-01, HOST-02, and INTAKE-01 remain unmet and deferred; this phase does not close the v0.2 multi-host milestone or alter historical reports, T004 evidence, or legacy closure conditions.
 
 ## Progress
 
 **Execution Order:**
-Phases execute in numeric order: 1 → 2 → 3. Phase 2 is held behind the explicit authorization gate above.
+Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 are completed v0.1 history. Phase 4 is design/readiness only. Phase 5 required explicit Gate A after plan review and was offline-only. Phase 6 requires explicit Gate A after local-first plan review and is offline-only; any later live proof requires a separate exact Gate B and fresh readiness. HOST-01/HOST-02 guarantees remain deferred and unmet. Phase 6 may not replay ambiguous effects or infer takeover from timeout, lease age, heartbeat loss, or state-ref CAS alone.
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Planning & Validation Readiness | 1/1 | In Progress | - |
-| 2. Single-Issue Pipeline & Dashboard | 0/TBD | Not started | - |
-| 3. Automated End-to-End Validation | 0/TBD | Not started | - |
+| 1. Planning & Validation Readiness | 1/1 | Planning and authorization gates documented and accepted | 2026-12-21 |
+| 2. Single-Issue Pipeline & Dashboard | 1/1 | Pipeline and dashboard verified for the scoped one-issue CLI flow | 2026-12-22 |
+| 3. Automated End-to-End Validation | 3/3 | Scoped bounded live proof and both rendered checkpoints verified | 2026-12-22 |
+| 4. Design & Readiness | 4/4 | Verified complete (10/10 must-haves); HOST-01/HOST-02 remain blocked pending evidence | 2026-12-23 |
+| 5. Offline Fixture Slice | 2/2 | Offline verification passed (6/6); UAT accepted (6/6). Legacy regression remains UNKNOWN/unrun and deferred to Phase 06; no live acceptance. | 2026-12-23 |
+| 6. Optional Controlled Live Proof | 2/2 | Passed (qualified) 2026-12-28: one operator-nominated live attempt (issue 31, same-Mac runner, hooks intact) completed PASS and was independently re-reviewed; verification `passed` (5/5, truth 3 qualified). HOST-01, HOST-02 and INTAKE-01 remain unaccepted | 2026-12-28 |

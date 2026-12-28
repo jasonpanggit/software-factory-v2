@@ -1,0 +1,6 @@
+/factory/jobs/
+/factory/.creation.lock
+/.worktrees/
+__pycache__/
+*.pyc
+/.factory-credentials.env
