@@ -21,7 +21,7 @@ The tasks implement the acceptance criteria in `specs/003-durable-intake-control
 | AC-311 | T308 | D-07, DR-12; E-14, E-19 |
 | AC-312 | T306 | DR-09; E-12; cross-host part is U-04 |
 | AC-313 | T305 | DR-10; E-11; cross-host part is U-05 |
-| AC-314 | T309 | D-07, DR-01, DR-13; E-15, E-19 |
+| AC-314 | T309 | DR-01, DR-13; E-15, E-19 |
 | AC-315 | T310 | D-07, DR-07; E-16, E-17, E-18 |
 
 ## Requirement Traceability

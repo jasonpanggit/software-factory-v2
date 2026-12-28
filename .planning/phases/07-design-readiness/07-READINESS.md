@@ -90,4 +90,13 @@ Diagnostics: emit only allowlisted sanitized facts and fixed error categories; n
 
 ## Phase 7 Success-Criteria Crosswalk
 
-The crosswalk to the four ROADMAP Phase 7 success criteria is completed by the audit task.
+The four ROADMAP Phase 7 success criteria and the artifact sections that satisfy them:
+
+| Criterion | Requirement | Satisfied by (artifact and section) |
+|---|---|---|
+| SC-1 | A reviewable Spec Kit specification and sequenced tasks for INTAKE-01 and HOST-02 that build on Phase 04 and Phase 06, with offline implementation and optional live proof clearly separated | `specs/003-durable-intake-controller-safety/spec.md` (Scope and Constraints, Acceptance Criteria, Offline Fixture Scenarios, Requirement Traceability, Decision Traceability) and `specs/003-durable-intake-controller-safety/tasks.md` (Acceptance-Criteria Traceability, Sequenced Tasks: Phase 8 offline T301 to T310 under Gate A, Phase 9 conditional T311 and T312 under Gate B) |
+| SC-2 | A decision record that resolves or marks unresolved durable nomination storage, provenance, controller exclusivity, the external-effect fence, ambiguous-effect handling, bounded concurrency and recovery, and state genesis and divergence, with second-host items marked and not claimed | `07-DECISIONS.md` (Decision Summary with the Second host column, sections DR-01 to DR-13 each with Status and Second host, Open Items for Maintainer Review) |
+| SC-3 | The design states which existing code it extends and which behaviors it must not change | `07-DESIGN-INVENTORY.md` (Extension Points, Must Not Change) and `specs/003-durable-intake-controller-safety/spec.md` (Existing Code Extended and Must Not Change) |
+| SC-4 | A readiness proposal listing the evidence needed to accept INTAKE-01 and HOST-02, keeping HOST-01 deferred, and stating plan review authorizes neither Gate A nor Gate B | `07-READINESS.md` (Phase 8 Offline Acceptance Evidence, Remains UNKNOWN or Not Provable Offline, Unresolved Decisions, HOST-01 (Deferred), Stop/Go Boundary) |
+
+Audit outcome: the five Phase 7 documents were checked against each other and against SC-1 to SC-4. Decision statuses for DR-01 to DR-13 match between the decision record, the specification and this proposal; every AC-301 to AC-315 maps to a task and to an evidence or UNKNOWN row; every second-host item (DR-05, DR-06, DR-09, DR-10, DR-11) is marked not provable from offline fixtures; HOST-01 and Phase 04 D-08 to D-10 are untouched; no document claims implementation or a gate grant. Discrepancy corrected: the tasks traceability row for AC-314 listed D-07, which the specification's decision traceability does not map to AC-314, so D-07 was removed from that row. No other discrepancy was found.
