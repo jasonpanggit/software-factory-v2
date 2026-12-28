@@ -221,6 +221,38 @@ class NominationAuthority:
             raise AuthorityError("transition pending")
         return self._read_raw(handle, job_id)
 
+    @staticmethod
+    def _marker_name(job_id):
+        return f"m-{job_id}.json"
+
+    def _read_marker(self, handle, job_id):
+        """The initialisation marker of a job's authority: None when absent, else the parsed record. Invalid
+        or for another job or another genesis is refused (fail closed), never trusted."""
+        try:
+            data = json.loads(read_regular(handle, self._marker_name(job_id), MAX_BYTES, private=True))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, ValidationError):
+            raise AuthorityError("authority unreadable") from None
+        if not (isinstance(data, dict) and set(data) <= {"version", "job_id", "genesis_id"}
+                and {"version", "job_id"} <= set(data) and data["version"] == 1 and data["job_id"] == job_id):
+            raise AuthorityError("authority unreadable")
+        if data.get("genesis_id") != self._store_genesis():
+            raise AuthorityError("authority mismatch")
+        return data
+
+    def _write_marker(self, handle, job_id):
+        marker = {"version": 1, "job_id": job_id}
+        header = self._store_genesis()
+        if header is not None:
+            marker["genesis_id"] = header
+        try:
+            write_private(handle, self._marker_name(job_id), _encode(marker), replace=False)
+        except FileExistsError:
+            pass
+        except (OSError, ValidationError):
+            raise AuthorityError("authority unreadable") from None
+
     def _initialise(self, handle, job_id, binding):
         try:
             record = self.store.read_record(binding["key"])
@@ -248,6 +280,7 @@ class NominationAuthority:
             return self._read(handle, job_id)  # another creator won; use theirs
         except (OSError, ValidationError):
             raise AuthorityError("authority unreadable") from None
+        self._write_marker(handle, job_id)  # authority first, so a crash between never wedges a new job
         return state
 
     @staticmethod
@@ -271,8 +304,15 @@ class NominationAuthority:
         job_id = self._job_id(job)
         with self._open() as handle:
             state = self._read(handle, job_id)
+            marker = self._read_marker(handle, job_id)
             if state is None:
+                if marker is not None:
+                    # Initialised before and the authority file is gone: replay history may be lost. Never
+                    # recreate it empty and unpaused (remediation A, F3); the marker keeps this refusal durable.
+                    raise AuthorityError("authority unreadable")
                 state = self._initialise(handle, job_id, binding)
+            elif marker is None:
+                self._write_marker(handle, job_id)  # an authority written before markers existed
             self._require_bound(state, binding)
             return state
 

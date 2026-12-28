@@ -519,11 +519,19 @@ class GenesisTestCase(unittest.TestCase):
                                        pause=lambda kind, names: calls.append((kind, list(names))))
             self.assertEqual(calls, [(DIVERGENCE, [jobs[0]["id"]])])
             self.assertFalse(a_file(box, jobs[0]).exists())  # the check recreated nothing
-            box.authority.load(jobs[0])  # a plain load re-creates it from the marker (revision 1, unpaused)
-            self.assertEqual(box.authority.load(jobs[0])["revision"], 1)
+            # Superseded assertion (remediation A, F3): a plain load used to re-create the authority from the
+            # job's marker (revision 1, unpaused), erasing replay history. It is now refused and recreates
+            # nothing, so the check keeps detecting the loss instead of being defeated by a load.
+            with self.assertRaises(_nomination_authority.AuthorityError) as refused:
+                box.authority.load(jobs[0])
+            self.assertEqual(refused.exception.category, "authority unreadable")
+            self.assertFalse(a_file(box, jobs[0]).exists())
+            with self.assertRaises(_nomination_authority.AuthorityError):
+                box.authority.load(lone)  # the lone job too: it was initialised, so its marker survives
+            again = []
             late = check_consistency(box.directory, FIXTURE_TARGET, families=families,
-                                     pause=lambda kind, names: self.fail("already re-created"))
-            self.assertTrue(late["ok"])  # so the check must run BEFORE any authority load
+                                     pause=lambda kind, names: again.append((kind, list(names))))
+            self.assertEqual((late["ok"], again), (False, [(DIVERGENCE, [jobs[0]["id"]])]))  # still detected
         with self.subTest("the attempt registry never silently accepts another genesis or a missing header"):
             box, jobs, registry, genesis = self.healthy("registry-strict", jobs=3)
             path = i_file(box, jobs[0])

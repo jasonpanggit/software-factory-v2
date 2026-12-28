@@ -527,5 +527,42 @@ class AuthorityTestCase(unittest.TestCase):
         self.refused("authority unreadable", box.authority.load, job)
 
 
+    def test_remediation_f3_missing_authority_file_is_never_recreated(self):
+        """Remediation A, F3: once a job's authority was initialised (an initialisation marker exists beside it),
+        a MISSING authority file is refused with a fixed category and is never recreated with an empty ledger and
+        an unpaused state, whether or not a transition ever happened. Creation is allowed only for a job that has
+        no marker yet."""
+        box = Sandbox(self)
+        job, _ = box.add_job(0)
+        first = box.authority.load(job)  # initialisation: creation by the nomination gate's new job
+        self.assertEqual((first["revision"], first["ledger"], first["paused"]), (1, {}, False))
+        started = box.authority.begin_effect(job, LAUNCH, revision=first["revision"])  # replay history exists
+        self.assertEqual(started["ledger"], {LAUNCH: "started"})
+        path = box.authority_path(job)
+        self.assertEqual(box.authority.load(job)["ledger"], {LAUNCH: "started"})  # positive control: loads again
+        directory = path.parent
+        names_before = sorted(os.listdir(directory))
+        path.unlink()
+        names_after_loss = sorted(os.listdir(directory))
+        for label, call in (("load", lambda: box.authority.load(job)),
+                            ("a restarted authority", lambda: box.restart().load(job)),
+                            ("begin_effect", lambda: box.authority.begin_effect(job, "push-aaaa", revision=1)),
+                            ("pause", lambda: box.authority.pause(job, "eligibility lost", revision=1))):
+            with self.subTest(label):
+                self.refused("authority unreadable", call)
+                self.assertFalse(path.exists())  # nothing recreated, no ledger reset, no unpaused state
+                self.assertEqual(sorted(os.listdir(directory)), names_after_loss)
+        with self.subTest("the loss removed exactly the authority file"):
+            self.assertEqual(sorted(set(names_before) - set(names_after_loss)), [path.name])
+        with self.subTest("a legacy authority file with no marker is accepted once, and then it is protected too"):
+            other, _ = box.add_job(1)
+            box.authority.load(other)
+            (directory / f"m-{other['id']}.json").unlink(missing_ok=True)  # as if written before markers existed
+            self.assertEqual(box.authority.load(other)["revision"], 1)  # the file existed: a marker is backfilled
+            box.authority_path(other).unlink()
+            self.refused("authority unreadable", box.authority.load, other)
+            self.assertFalse(box.authority_path(other).exists())
+
+
 if __name__ == "__main__":
     unittest.main()
