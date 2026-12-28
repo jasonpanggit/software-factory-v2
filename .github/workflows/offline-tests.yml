@@ -1,0 +1,32 @@
+name: Offline tests
+
+# Runs the offline suite only. The tests use fakes and make no network, model or
+# provider calls, so this workflow needs no secrets and only read access.
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Allow Chrome's own sandbox
+        # Ubuntu 24.04 runners restrict unprivileged user namespaces, which Chrome's
+        # sandbox needs. The product launches Chrome with its sandbox on; this lifts
+        # the runner restriction instead of weakening that.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "setting not present on this runner image"
+      - name: Run the offline suite
+        run: PYTHONPATH=tests python3 -B -m unittest discover -s tests -q
