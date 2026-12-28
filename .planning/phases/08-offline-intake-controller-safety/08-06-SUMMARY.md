@@ -2,103 +2,132 @@
 phase: 08-offline-intake-controller-safety
 plan: "06"
 subsystem: intake
-tags: [v0.3, host-02, state-genesis, genesis-loss, offline, fixture-only, gate-a, partial, blocked]
+tags: [v0.3, host-02, state-genesis, genesis-loss, state-divergence, offline, fixture-only, gate-a]
 requires:
   - phase: 08-offline-intake-controller-safety
-    provides: "08-04: controller claim, shared pause kind 'genesis lost'; 08-05: attempt registry; 08-01..08-05 fixtures and rank table"
+    provides: "08-04: controller claim, shared pause kinds 'genesis lost' and 'state divergence'; 08-05: attempt registry; 08-01..08-05 fixtures and rank table"
 provides:
-  - "factory/bin/_state_genesis.py: explicit sole genesis create (exclusive, never replaces), verify, check_loss with an injected pause callable"
-  - "_validation_state.new_run(genesis_id=None) and require_genesis; legacy run shape unchanged"
-  - "Fixture ensure_genesis in the standard make_store setup (test setup only)"
+  - "factory/bin/_state_genesis.py: explicit sole genesis create (exclusive, never replaces), verify, check_loss, and check_consistency (injected read-only family readers, one injected pause call, writes nothing)"
+  - "Optional genesis id header on every record family: store header.json, authority records, claim record, attempt registry file; each family module also exposes a read-only genesis_reading"
+  - "NominationStore(genesis_check=...) refuses nomination-bound writes (admit, admit_resume, check_resume, record_resume) when the genesis is absent or unreadable or the store header differs; no genesis or header is ever created by an admission path"
+  - "_validation_state.new_run(genesis_id=None) and require_genesis (Task 1); legacy run shape and retired pins unchanged"
+  - "Fixture make_store and ensure_claim initialize and stamp genesis (test setup only)"
 affects: [08-07, 08-08]
 actuals:
-  tokens: 14000
-  tasks: 1
-  commits: 1
+  tokens: 17600
+  tasks: 2
+  commits: 4
 plan_head_before: a1276214497b09e0c3d37956457dda663ecda594
-plan_head_after: 9a3968438203eaf0b9d179ed57d8fa25a50922fa
+plan_head_after: c5e42a2085b075791b744a4f595049e047bc4c30
 tech-stack:
   added: []
-  patterns: ["Genesis is an explicit action: the only writer is create_genesis, an AST test proves no other factory/bin module references it, and a positive control shows the scan can fail", "The pause is an injected callable so the genesis module imports only _validation_state (rank 1)"]
+  patterns:
+    - "Strict-equality header rule: a record's genesis header must equal the expected id, where 'no header' equals 'no expected id'. A headerless record beside a genesis, or a headered record with no expectation, is refused, never silently accepted"
+    - "The consistency check receives family readers as arguments, so the rank-1 genesis module imports none of the store, authority, claim or fence"
+    - "Optional record keys are additive: STATE_KEYS, RECORD_KEYS and REGISTRY_KEYS are unchanged; the new *_OPTIONAL_KEYS sets admit exactly one extra key, genesis_id"
 key-files:
   created: [factory/bin/_state_genesis.py, tests/test_state_genesis.py]
-  modified: [factory/bin/_validation_state.py, tests/nomination_fixtures.py]
+  modified: [factory/bin/_validation_state.py, factory/bin/_nomination_store.py, factory/bin/_nomination_authority.py, factory/bin/_controller_claim.py, factory/bin/_effect_fence.py, tests/nomination_fixtures.py, tests/test_effect_fence.py]
 key-decisions:
-  - "Absent and corrupt genesis are both refused and paused on; an absent record cannot tell 'never created' from 'deleted'. Plan 08-06 task 2's consistency check is where surviving families would tell them apart."
+  - "Absent and corrupt genesis are both refused and paused on; an absent record cannot tell 'never created' from 'deleted'. The consistency check tells them apart only through surviving families that reference the lost one."
+  - "The nomination store has no header today, so it gets one small separate file (header.json) rather than a key in its strict record or audit shapes; entries ignore it."
+  - "Per-job references are deliberately limited to records that normal operation never removes (attempt registry to authority). A nomination tombstone is pruned by design, so the store is not a per-job target; only a missing store family is divergence."
 requirements-completed: []
 duration: "not measured"
 completed: 2026-12-29
-status: partial
+status: complete
 ---
 
-# Phase 8 Plan 06: State Genesis, Loss Detection and Divergence Summary (PARTIAL: Task 1 done, Task 2 BLOCKED)
+# Phase 8 Plan 06: State Genesis, Loss Detection and Divergence Summary
 
-**This plan is NOT complete.** Task 1 (explicit sole genesis, loss detection, no automatic creation path) is committed and green. Task 2 (genesis header on every family, divergence pause) was NOT started because the plan needs a file its `files_modified` list does not name (see Blocker). Nothing in this file claims AC-312 divergence coverage. State updates were not made (STATE.md, ROADMAP.md, REQUIREMENTS.md untouched; `requirements-completed` empty; HOST-02 stays unmet). No Gate B was granted or used; nothing was pushed.
+**Both tasks are complete and committed.** AC-312 and DR-09 are covered offline for the LOCAL single-checkout slice: one explicit sole genesis record, loss detection, and a genesis id header carried by every local record family, with a consistency check that pauses the affected jobs and touches nothing. No Gate B was granted or used; nothing was pushed, no model, sandbox, GitHub, Actions, merge, network or credential access occurred, and no package was installed.
 
-**Scope stated honestly:** genesis here is LOCAL-FILE only. Genesis agreement across hosts, divergence between hosts and a shared canonical state source are not provable offline and stay UNKNOWN (U-04; also U-01 to U-05). The in-checkout `factory/.local-state/` tree is lost by `git clean -fdx`; Task 1 DETECTS that as genesis loss and pauses on it, and does NOT recover from it (P8-D3: no way to recreate or abandon is built).
-
-## Blocker (STOP, per the instruction to report a files-list conflict instead of editing)
-
-Plan 08-06 must_have truth 3 and Task 2 require "a genesis id header ... carried by every local record family (claim, nomination store header, authority records, attempt registry)". The attempt registry is `AttemptRegistry` in `factory/bin/_effect_fence.py` (08-05), whose file shape is closed by `REGISTRY_KEYS = {version, counter, identities}` and validated strictly (`_effect_fence.py:316-327`). Carrying an id there needs an edit to `_effect_fence.py`. Neither the plan's `files_modified` nor Task 2's `<files>` names `_effect_fence.py` (it appears in the plan only inside a test command). I did not edit it. Options for the maintainer (not chosen by me):
-
-1. Amend the plan's files list to add `factory/bin/_effect_fence.py` (and its tests if a test file there must change).
-2. Narrow the plan to three families (store, authority, claim) and report the attempt registry as not covered.
-3. Make the header a separate file stamped by the genesis module into each family directory (no change to any record shape and no edit to `_effect_fence.py`); this reinterprets "carries a header" and needs maintainer approval.
-
-Related, verified while reading (not yet acted on): the three record shapes are strict key sets (`FULL_KEYS`/`TOMBSTONE_KEYS` in the store, `STATE_KEYS` in the authority, `RECORD_KEYS` in the claim), and the nomination store has no header file at all today (only `audit.json`, whose key set is also strict). The 08-02 hazard is real in the code: `NominationAuthority._initialise` re-creates a missing authority file from the marker unless a RESUME entry is attached (`_nomination_authority.py`, `_initialise`), losing a pause and the effect ledger. Detecting that is the Task 2 consistency work and is still open.
+**Scope stated honestly.** Genesis here is LOCAL-FILE only. Genesis agreement across hosts, divergence between hosts and a shared canonical state source are not provable offline and stay UNKNOWN (U-04; also U-01 to U-05). Complete HOST-02 stays unmet in v0.3; `requirements-completed` is empty and REQUIREMENTS.md was not touched. The in-checkout `factory/.local-state/` tree is lost by `git clean -fdx`: this plan DETECTS that (genesis absent, and a family that survives while another is gone) and pauses on it. It does not recover from it (P8-D3: nothing here recreates or abandons).
 
 ## Test counts (actual runner lines)
 
 | Command | Result | Exit |
 |---|---|---|
-| Task 1 verify: `unittest -v test_state_genesis` | `Ran 3 tests in 0.194s` / `OK` | 0 (whole command, count exactly 3) |
+| Task 1 verify: `unittest -v test_state_genesis` | `Ran 3 tests in 0.194s` / `OK` (count exactly 3) | 0 |
 | Full discovery after Task 1 | `Ran 745 tests in 191.161s` / `OK` | 0 |
+| Task 2 verify command 1: `unittest -v test_state_genesis` | `Ran 6 tests in 0.632s` / `OK` (count exactly 6) | 0 |
+| Task 2 verify command 2, part 1: the ten Phase 8 modules | `Ran 87 tests in 13.261s` / `OK` | 0 |
+| Task 2 verify command 2, part 2: full discovery | `Ran 748 tests in 186.078s` / `OK` | 0 |
 
-**Before / after `Ran N`:** before `Ran 742 tests` (08-05 baseline, 08-05-SUMMARY.md); after `Ran 745 tests`; 745 = 742 + 3. Task 2's verify (6 tests, 87 new, full count baseline + 87) was NOT run: Task 2 did not start.
+Command 2 as a whole exited 0 with baseline `B=661` (08-01-SUMMARY), new tests `a=87` and full `f=748 = 661 + 87`.
 
-## Scenario-to-test mapping (3 owned scenarios; 2 covered)
+**Before / after `Ran N` (full suite):** before this plan `Ran 742 tests` (08-05); after Task 1 `Ran 745`; after Task 2 `Ran 748`; the baseline reference given for this resume was 745. 748 = 745 + 3 (the three Task 2 tests); no existing test was added, removed, skipped or loosened.
 
-| Scenario | Test | Status |
+## Scenario-to-test mapping (3 owned scenarios, all covered)
+
+| Scenario | Test | What it proves |
 |---|---|---|
-| State genesis | `test_state_genesis.test_scenario_state_genesis` | covered (exclusive create; identical and competing creates refused; 8 racing creators, one winner; random default id; verify never creates; invalid arguments create nothing) |
-| Genesis loss | `test_scenario_genesis_loss` | covered (9 damage variants incl. deleted record, deleted directory, corrupt, wrong digest, extra key, readable by others, symlink, other target; whole state tree removed as `git clean -fdx` would; nothing recreated or repaired; whole-state-tree digest unchanged; pause through the real shared failure report pauses the active job's authority) |
-| State divergence | (Task 2) | NOT DONE (blocked) |
-| (non-scenario) | `test_genesis_create_has_no_automatic_caller` | covered (AST scan of every factory/bin module incl. `job`; six positive controls) |
+| State genesis | `test_scenario_state_genesis` | exclusive create; identical and competing creates refused; 8 racing creators, one winner; random id; verify never creates; invalid arguments create nothing |
+| Genesis loss | `test_scenario_genesis_loss` | 9 damage variants, whole state tree removed as `git clean -fdx` would, nothing recreated or repaired, tree digest unchanged, real shared-failure pause |
+| State divergence | `test_scenario_state_divergence` | every family carries the id (healthy case); 15 damage cases each pause exactly once with the shared kind `state divergence` and the exact affected jobs, and the tree digest and path listing are identical afterwards (none selected, none overwritten, none deleted, none created), including a lost tombstone store while authority records exist; a mismatching authority record is never used and its job cannot progress; an unreadable reader; a lost genesis; the real shared failure report; the 08-02 hazard (below); attempt-registry strict equality; stamp rules |
+| (non-scenario) | `test_genesis_create_has_no_automatic_caller` | AST scan of every factory/bin module, six positive controls |
+| (non-scenario) | `test_run_level_genesis_optional_keyword` | run key recorded only when supplied, invalid ids refused, run reader round-trips both shapes (leniency proven), `require_genesis` verifies, action dict key set unchanged |
+| (non-scenario) | `test_legacy_run_shape_and_retired_pins_unchanged` | HEAD run key set; retired job and issue pins behave identically with and without a genesis; a nomination-bound request with no genesis (and with a mismatched store header) is refused and nothing is written, audited or created; a legacy store without the check admits as before |
 
-## Guard mutations (final code of Task 1, throwaway copy under /tmp, edited with the edit tool; copy removed; nothing in the tree mutated)
+## The known 08-02 hazard: does Task 2 now detect it?
 
-- **M1, verify recreates a missing record:** `test_scenario_genesis_loss` failed (subtests: record deleted, genesis directory deleted, whole state tree gone, shared-failure pause, pause failure); `test_scenario_state_genesis` failed (verify never creates); the no-caller test also failed (the mutation adds a `create_genesis` call inside the module). `FAILED (failures=7)`.
-- **M2, create accepts identical content a second time:** `test_scenario_state_genesis` failed (subtest "a second create with IDENTICAL content is refused"). `FAILED (failures=1)`.
-- **M3, another module (`_controller_claim`) calls create:** `test_genesis_create_has_no_automatic_caller` failed. `FAILED (failures=1)`.
-- Task 2 mutations (consistency check picking the newest family; dropping the nomination-bound genesis requirement) NOT run: Task 2 not started.
+The hazard: deleting the authority file of a job that never had a transition makes `NominationAuthority._initialise` re-create it from the marker (revision 1, unpaused, empty ledger), losing a pause and the effect ledger.
+
+**Answer: detected in part, not in full, and only before anything loads the authority again.** A test proves each of the three facts:
+
+1. **Detected** when another record still references the job and genesis survives: deleting `a-<job>.json` while the job's attempt registry exists gives the finding `missing job record` for exactly that job, one pause with `state divergence`, and the check re-creates nothing (the file stays absent). The attempt registry reference is the tested one; observation and quarantine files are also read as reference-only records by the registry reader, but no test deletes an authority file while only those exist. Deleting the whole authority directory while attempt registries exist gives `missing family`.
+2. **Not detected** when nothing else references the job: a job with no attempt registry, observation or quarantine file whose authority file is deleted looks consistent (`ok: True`). The store still names the job, but a nomination record can be legitimately pruned, so the store is not used as a per-job reference. This is a real, remaining limit, asserted in the test as current behavior.
+3. **Not detected late:** once any `load` has re-created the authority record from the marker, the registry no longer looks orphaned and the check passes. The check must run before any authority load. Nothing in Phase 8 wires that ordering into production (there is no production nomination path, P8-D1); a maintainer decision before use.
+
+The lost pause and lost ledger of such a job are therefore NOT recovered by this plan; they are only flagged when something else still references the job.
+
+## Guard mutations (FINAL code, throwaway copies under /tmp edited with the edit tool; all removed; nothing in the tree was mutated)
+
+Task 2 mutations:
+
+- **M1, check_consistency adopts the genesis id into the disagreeing claim and store header (overwrites):** `test_scenario_state_divergence` failed (subtests: claim carries another genesis, claim lost its header, claim record corrupt, store header names another genesis, real shared failure report). `FAILED (failures=4, errors=1)`.
+- **M2, store `_require_genesis` returns at once (no genesis requirement for nomination-bound requests):** `test_legacy_run_shape_and_retired_pins_unchanged` failed (subtests: no genesis record refused; header mismatch refused). `FAILED (failures=2)`.
+- **M3, authority accepts any header:** `test_scenario_state_divergence` failed (a mismatching authority record is never used). `FAILED (failures=1)`.
+- **M4, attempt registry accepts any header:** failed (registry strict-equality subtests). `FAILED (failures=3)`.
+- **M5, no per-job references:** failed (the 08-02 hazard case and its dedicated subtest). `FAILED (failures=2)`.
+- **M6, no family references:** failed (claim directory lost, tombstone store lost while authority records exist, authority directory lost). `FAILED (failures=3)`.
+
+Task 1 mutations re-run on the final code:
+
+- **M7, verify recreates a missing record:** loss, divergence-legacy and no-caller tests failed (many subtests). Failed.
+- **M8, create accepts identical content a second time:** `test_scenario_state_genesis` failed (a second create with IDENTICAL content is refused). `FAILED (failures=1)`.
+- **M9, another module (`_controller_claim`) references create_genesis:** `test_genesis_create_has_no_automatic_caller` failed. `FAILED (failures=1)`.
+
+Each mutated copy was produced from the final tree and then edited; the plan's two named Task 2 mutations map to M1 (overwrite on divergence) and M2 (drop the nomination-bound genesis requirement).
 
 ## Deviations from Plan
 
-1. **Task 2 not started (blocker above).** Task 1 is complete as written; the plan's Task 1 files list was respected exactly (`_state_genesis.py`, `_validation_state.py`, `tests/nomination_fixtures.py`, `tests/test_state_genesis.py`).
-2. **[Rule 2] Fixture initialization of genesis happens in Task 1.** The plan lists the fixtures file in Task 1 and says the standard store setup performs genesis initialization. `make_store` now calls `ensure_genesis` (an idempotent test helper that leaves an existing record alone) with an opt-out `genesis=False`. Nothing in production consumes genesis yet, so earlier modules are unaffected: the full suite passed (745). A test that wants genesis lost must not rebuild the store through `make_store` afterwards (it would re-initialize in the fixture only).
-3. **[Rule 2] Extra surface beyond the plan wording:** fixed categories (`already exists`, `absent`, `unreadable`, `target mismatch`, `invalid argument`, `pause failed`), a record digest, an `id_source` argument for tests, and `check_loss` raising `pause failed` rather than swallowing a failing pause.
-4. **SUMMARY layout and state updates.** Frontmatter first. `gsd_run` is not used in this environment as in 08-01 to 08-05; this documentation commit carries only this file.
-5. **Bash use.** Bash wrote no repository file. It created the per-plan commit ledger in the git directory, a throwaway mutation copy under /tmp (removed) and one test log `/tmp/gsd0806-full1.log` (test output only).
+1. **Files-list amendment: `factory/bin/_effect_fence.py` and `tests/test_effect_fence.py` (For maintainer confirmation).** The plan's truth requires the attempt registry to carry the genesis id, but the registry file shape is closed in `_effect_fence.py` (`REGISTRY_KEYS`, validated strictly), and neither file was in `files_modified` or Task 2's `<files>`. The previous executor stopped and reported it; a docs commit (692a421) amended the plan to add both. This execution used exactly that amendment. Please confirm the amendment is what you intend.
+2. **[Rule 1/2] One 08-05 test edited, in `tests/test_effect_fence.py`** (subtest "no key was added to any digest-bound dict, the authority record or the marker"). It asserted the exact authority-record key set. The fixture store is now genesis-stamped, so the record carries exactly one more key. The assertion stays an exact-set equality (the old set plus `genesis_id`) and gains a check that the value equals the store header. No assertion was loosened or removed. This is the only edit to that file.
+3. **One Task 1 test edit, in `tests/test_state_genesis.py`** (`test_scenario_genesis_loss`, public-surface subtest): it pinned the exact public callables to `create_genesis, verify, check_loss, GenesisError`. The plan requires a new public `check_consistency`, so the exact list now includes it. Still an exact equality, subtest title reworded.
+4. **Task 2 made no edit to `_validation_state.py`** (Task 1 did); `test_run_level_genesis_optional_keyword` confirms the run reader is lenient about the extra key.
+5. **Beyond the plan wording:** a store `stamp_genesis`/`genesis_id`/`genesis_reading`, `genesis_check` construction argument, an optional `genesis_id` argument on `_controller_claim.initialize`, a `genesis_id` argument on `AttemptRegistry`, and `genesis_reading` on each family. These are what makes the header carry and the injected readers possible; the module count and the rank table are unchanged (genesis still imports only `_validation_state`).
+6. **SUMMARY file replaced by removing the partial file with `rm` and creating the new one** (the create tool refuses an existing path). Bash wrote no file content. Bash also copied the tree into /tmp for mutations (removed) and printed test output only.
+7. **State updates:** `gsd_run` is not available in this environment, as in 08-01 to 08-05, so STATE.md, ROADMAP.md and REQUIREMENTS.md were NOT updated; this documentation commit carries only this file. `commits: 4` is the measured `git rev-list --count` from the plan ledger: two `feat` commits (9a39684, c5e42a2), the partial-summary docs commit (3fe9dbf) and the plan-amendment docs commit (692a421). This SUMMARY's own commit follows and is not counted. `actuals.tokens` is chars/4 over the added lines of the realized code and test diff (70,564 chars).
 
 ## Interpretations (for maintainer confirmation)
 
-1. **Where the record lives:** `<state root>/genesis/genesis.json`, owner-only, beside `nominations/`, `authority/`, `controller/` and `fence/`.
-2. **What genesis names:** a random 32-hex id, the target repository id and name, the creation time and a sha256 digest of those fields. The digest detects accidental damage only; it is not an authentication of the writer.
-3. **`check_loss` calls the injected `pause` once with the shared kind `genesis lost`** (a test pins the string equal to a member of `_controller_claim.SHARED_KINDS`). A real caller would hand in a function that calls `_controller_claim.report_failure`; the test does exactly that. Nothing in production calls `check_loss`.
-4. **Absent is paused on, not distinguished from never-created.** A fresh checkout with no nomination-bound work therefore also reports absent; pausing zero jobs is harmless, but no code decides "this is a legitimate first start". Creating genesis is the explicit act.
-5. **Run-level id** is added to a run dict only when `new_run(genesis_id=...)` supplies it; a run without it is byte-identical in shape to HEAD. Whether any run reader digest-binds extra top-level keys was not exercised beyond the unchanged full suite (Task 2's `test_run_level_genesis_optional_keyword` is where that is tested).
+1. **Header carriage:** the store gets a separate `header.json` (entries ignore it); authority, claim and registry carry an optional `genesis_id` key. Observation and quarantine files have closed shapes and carry no header; they are counted only as references.
+2. **Strict equality, both directions:** `None` equals `None`; a record with a header beside no expectation, a headerless record beside a genesis and a different id are all refused or reported. The authority checks this on every read (`authority mismatch`, so `may_progress` is false); the registry checks it on every read (`registry unreadable`); the claim and store headers are compared by the consistency check.
+3. **Explicit stamping:** `stamp_genesis` is the only writer of the store header, called only by test setup in Phase 8. No admission path stamps or creates anything, so a store that lost its header stays headerless and is reported.
+4. **Genesis mandatory only where the store is built with `genesis_check`.** The default is the legacy behavior, so every earlier test is unchanged. Nothing in production builds a nomination store (P8-D1), so the requirement is not wired into any production caller; T-08-23 is mitigated in the store but wiring it is a maintainer decision before production use or Gate B.
+5. **`pause(kind, jobs)`:** `check_consistency` hands one call the shared kind and the sorted affected jobs (every known job when the finding names no job, such as a claim or store mismatch). A real caller passes `_controller_claim.report_failure`, which pauses every active job anyway; the real-pause subtest does exactly that.
 
 ## Open items and limitations
 
-- **Task 2 outstanding:** genesis header on store, authority, claim and (blocked) attempt registry; `check_consistency` with injected family readers; the divergence scenario; the nomination-bound-without-genesis refusal; `test_run_level_genesis_optional_keyword`; `test_legacy_run_shape_and_retired_pins_unchanged`; the 87-test and full-suite gate.
-- **The 08-02 hazard is NOT detected yet** (a deleted authority file for a job that never had a transition is still re-created from the marker as revision 1, unpaused, empty ledger). Genesis loss detection here catches deletion of the genesis record, including a whole-tree `git clean`, but it does not catch deletion of a single authority file while genesis survives; that is Task 2's divergence work.
-- **No recovery:** a lost genesis stays lost; Phase 8 builds no recreate or abandon path (P8-D3).
-- **Pinning:** `_state_genesis.py` is imported by nothing in production and is not pinned by any grant; a maintainer decision before production use or Gate B (repeat in 08-OFFLINE-REPORT.md).
-- **Unknown by design:** cross-host genesis agreement, divergence between hosts and a shared canonical state source (U-04, U-01 to U-05).
+- The two undetected shapes of the 08-02 hazard above, and that the consistency check must run before any authority load; neither is wired into production.
+- No recovery: a lost genesis stays lost; Phase 8 builds no recreate or abandon path (P8-D3).
+- **Pinning:** `_state_genesis.py` and the family `genesis_reading` functions are imported by nothing in production and are not pinned by any grant; a maintainer decision before production use or Gate B.
+- Unknown by design: cross-host genesis agreement, divergence between hosts and a shared canonical state source (U-04, U-01 to U-05).
 
 ## Evidence rows (offline, fixture-based; not proof of multi-host behavior)
 
-Part of E-12: explicit genesis, loss detection, no automatic creation path. The divergence part of E-12 is NOT produced.
+E-12 is now produced for the local slice: explicit genesis, loss detection, no automatic creation path, and divergence pause with byte-identical files.
 
 ## Known Stubs
 
@@ -106,8 +135,8 @@ None.
 
 ## Threat Flags
 
-None beyond the plan's threat model. T-08-21 and T-08-22 partially mitigated (sole explicit genesis with AST-checked no-caller guard; loss of the state tree detected and paused on); T-08-23 (genesis mandatory for nomination-bound requests) is NOT yet mitigated (Task 2). New local file surface: `genesis/genesis.json` (owner-only, no-follow reads, exclusive create). No network, model, sandbox, GitHub, Actions, merge or credential access occurred; no package was installed; `.factory-credentials.env` was not read; nothing was pushed.
+T-08-21 (silent recreation or overwrite): mitigated, sole explicit genesis plus AST no-caller guard with controls, pause on loss or mismatch, tree digest and path listing unchanged after divergence. T-08-22 (git clean): detected and paused on; no recovery built, flagged above. T-08-23 (genesis mandatory bypass): mitigated in the store when built with the check; not wired into any production caller (see Interpretations 4). T-08-SC: no package installed. New local file surface: `nominations/header.json` (owner-only, exclusive create) and an optional key in three existing record families; no network, model, sandbox, GitHub, Actions, merge or credential access; `.factory-credentials.env` was not read; nothing was pushed.
 
-## Self-Check: PASSED (for Task 1 only)
+## Self-Check: PASSED
 
-Created files exist (factory/bin/_state_genesis.py, tests/test_state_genesis.py); commit 9a39684 is an ancestor of HEAD; `commits: 1` is measured from the ledger (`git rev-list --count a127621..HEAD` at HEAD 9a39684); the documentation commit that carries this file follows and is not counted.
+Files exist: factory/bin/_state_genesis.py, tests/test_state_genesis.py and every modified file; commits 9a39684 and c5e42a2 are ancestors of HEAD; the test counts above are the actual runner lines; `commits: 4` and the two heads are measured from the ledger (`git rev-list --count a127621..HEAD` at HEAD c5e42a2, before this commit).
