@@ -46,7 +46,7 @@ from pathlib import Path
 from _controller_claim import ClaimError, may_progress, require_held
 from _nomination_authority import STARTED, UNKNOWN, AuthorityError
 from _nomination_store import JOB_ID, NominationBindingError, NominationStoreError, nomination_binding
-from _validation_state import ValidationError, open_directory, read_regular, write_private
+from _validation_state import GENESIS_ID, ValidationError, open_directory, read_regular, write_private
 
 EVIDENCE_KINDS = ("revision", "timeout", "lease", "heartbeat", "fence", "same-host-exclusion")
 # Only these kinds can ever carry exclusion evidence. Revision, timeout, lease and heartbeat
@@ -314,15 +314,23 @@ def _identity_for(key_digest, action, attempt, epoch, nonce):
 
 
 REGISTRY_KEYS = frozenset({"version", "counter", "identities"})
+# Optional genesis header (plan 08-06). REGISTRY_KEYS is unchanged: a registry written without the header
+# has exactly its 08-05 shape. Whether a headerless or headered file is READABLE depends on the genesis id
+# the AttemptRegistry was given: the two must be equal (both absent, or the same id), never silently accepted.
+REGISTRY_OPTIONAL_KEYS = frozenset({"genesis_id"})
 IDENTITY_KEYS = frozenset({"key_digest", "action", "attempt", "epoch", "spent", "result"})
 QUARANTINE_KEYS = frozenset({"version", "records"})
 RECORD_KEYS = frozenset({"seq", "reason", "at", "identity", "identity_digest", "payload_digest", "payload"})
 
 
 def _valid_registry(data):
-    if not (isinstance(data, dict) and set(data) == REGISTRY_KEYS and data["version"] == 1
+    if not (isinstance(data, dict) and set(data) in (REGISTRY_KEYS, REGISTRY_KEYS | REGISTRY_OPTIONAL_KEYS)
+            and data["version"] == 1
             and type(data["counter"]) is int and data["counter"] >= 0 and isinstance(data["identities"], dict)
             and len(data["identities"]) <= MAX_IDENTITIES):
+        return False
+    if "genesis_id" in data and not (isinstance(data["genesis_id"], str)
+                                     and GENESIS_ID.fullmatch(data["genesis_id"])):
         return False
     return all(IDENTITY.fullmatch(name) and isinstance(item, dict) and set(item) == IDENTITY_KEYS
                and isinstance(item["key_digest"], str) and SHA256.fullmatch(item["key_digest"])
@@ -352,9 +360,14 @@ class AttemptRegistry:
     or run dict. An identity is issued under the held claim and carries its controller epoch.
     issue is the only way an identity comes to exist; reconcile never calls it."""
 
-    def __init__(self, state_root, random_source=None):
+    def __init__(self, state_root, random_source=None, genesis_id=None):
+        if genesis_id is not None and not (isinstance(genesis_id, str) and GENESIS_ID.fullmatch(genesis_id)):
+            raise FenceError("invalid argument")
         self.state_root = Path(os.path.abspath(state_root))
         self.random_source = random_source or (lambda: os.urandom(16).hex())
+        # The local state genesis id this registry belongs to (plan 08-06), or None for the legacy
+        # shape. New registry files carry it; an existing file must carry exactly the same value.
+        self.genesis_id = genesis_id
 
     # ---- plumbing --------------------------------------------------------------
 
@@ -405,15 +418,47 @@ class AttemptRegistry:
         except (OSError, ValidationError):
             raise FenceError("registry unreadable") from None
 
+    def _empty(self):
+        data = {"version": 1, "counter": 0, "identities": {}}
+        if self.genesis_id is not None:
+            data["genesis_id"] = self.genesis_id
+        return data
+
     def _registry(self, handle, job_id):
-        return self._load(handle, f"i-{job_id}.json", _valid_registry,
-                          {"version": 1, "counter": 0, "identities": {}})
+        data = self._load(handle, f"i-{job_id}.json", _valid_registry, self._empty())
+        if data.get("genesis_id") != self.genesis_id:
+            raise FenceError("registry unreadable")  # another genesis, or a header this registry lacks
+        return data
+
+    def genesis_reading(self):
+        """Read-only family reading for the consistency check (plan 08-06): one record per attempt
+        registry file with its genesis header (None when headerless or unreadable), and a reference-only
+        record (never compared) per observation or quarantine file, whose closed shapes carry no header.
+        Creates and repairs nothing."""
+        if not (self.state_root / FENCE_DIRECTORY).is_dir():
+            return {"present": False, "records": []}
+        records = []
+        with _directory(self.state_root, create=False, category="registry unreadable") as handle:
+            for name in sorted(os.listdir(handle)):
+                match = re.fullmatch(r"([ioq])-([0-9]{3,}-[a-z0-9-]+)\.json", name)
+                if match is None:
+                    continue
+                if match.group(1) != "i":
+                    records.append({"job": match.group(2), "genesis_id": None, "compare": False})
+                    continue
+                try:
+                    data = json.loads(read_regular(handle, name, MAX_BYTES, private=True))
+                    found = data.get("genesis_id") if _valid_registry(data) else None
+                except (OSError, ValueError, ValidationError):
+                    found = None
+                records.append({"job": match.group(2), "genesis_id": found, "compare": True})
+        return {"present": True, "records": records}
 
     def _peek(self, job):
         """The registry of a job without creating anything (a missing directory is an empty registry)."""
         job_id, _ = self._bound(job)
         if not (self.state_root / FENCE_DIRECTORY).is_dir():
-            return {"version": 1, "counter": 0, "identities": {}}
+            return self._empty()
         with _directory(self.state_root, create=False, category="registry unreadable") as handle:
             return self._registry(handle, job_id)
 

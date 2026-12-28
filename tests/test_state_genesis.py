@@ -19,14 +19,24 @@ import threading
 import unittest
 from pathlib import Path
 
+from unittest.mock import patch
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from nomination_fixtures import (FIXTURE_EPOCH, FIXTURE_TARGET, ROOT, FixtureClock, offline_effect_guard,
-                                 tree_digest)
+from nomination_fixtures import (FIRST_COMMENT, FIRST_ISSUE, FIXTURE_EPOCH, FIXTURE_TARGET, ROOT, FixtureClock,
+                                 FixtureLimits, admit_under_lock, creation_lock, fixture_nomination,
+                                 genesis_id_of, offline_effect_guard, tree_digest)
 from test_nomination_invalidation import Sandbox
 import _controller_claim
+import _nomination_authority
 import _nomination_store
 import _state_genesis
-from _state_genesis import GENESIS_LOST, GenesisError, check_loss, create_genesis, verify
+from _effect_fence import AttemptRegistry, FenceError
+from _state_genesis import (DIVERGENCE, GENESIS_LOST, GenesisError, check_consistency, check_loss,
+                            create_genesis, verify)
+from _validation_state import (ValidationError, new_run, propose, read_run, require_genesis,
+                               require_unretired_record, retired_issue_numbers, retired_job_numbers, save_run)
+
+DROP = object()  # a field to remove from a record in a test
 
 BIN = ROOT / "factory" / "bin"
 OTHER_TARGET = {"repository_id": 9002, "repository": "example/other-target"}
@@ -295,11 +305,352 @@ class GenesisTestCase(unittest.TestCase):
 
             self.assertCategory("pause failed", check_loss, box.directory, FIXTURE_TARGET, pause=broken)
             self.assertCategory("invalid argument", check_loss, box.directory, FIXTURE_TARGET, pause=None)
-        with self.subTest("the public surface is the explicit create, verify and the loss check only"):
+        with self.subTest("the public surface is the explicit create, verify and the loss and consistency checks"):
             public = [name for name in dir(_state_genesis) if not name.startswith("_")
                       and callable(getattr(_state_genesis, name)) and getattr(
                           getattr(_state_genesis, name), "__module__", None) == "_state_genesis"]
-            self.assertEqual(sorted(public), ["GenesisError", "check_loss", "create_genesis", "verify"])
+            self.assertEqual(sorted(public), ["GenesisError", "check_consistency", "check_loss", "create_genesis",
+                                              "verify"])
+    # ---- State divergence (plan 08-06 task 2) -----------------------------------------------------------
+
+    def healthy(self, name, jobs=2):
+        """A sandbox with `jobs` nomination-bound jobs, every family genesis-stamped and populated: the
+        claim, the store header, one authority record per job and one attempt registry per job."""
+        box = Sandbox(self, name)
+        genesis = genesis_id_of(box.directory)
+        made = [box.add_job(index)[0] for index in range(jobs)]
+        registry = AttemptRegistry(box.directory, genesis_id=genesis)
+        for job in made:
+            box.authority.load(job)
+            registry.issue(job, "push")
+        return box, made, registry, genesis
+
+    @staticmethod
+    def readers(box, registry):
+        return {"claim": lambda: _controller_claim.genesis_reading(box.directory, FIXTURE_TARGET),
+                "store": box.store.genesis_reading, "authority": box.authority.genesis_reading,
+                "registry": registry.genesis_reading}
+
+    @staticmethod
+    def rewrite(path, **changes):
+        data = json.loads(path.read_text())
+        for name, value in changes.items():
+            if value is DROP:
+                data.pop(name, None)
+            else:
+                data[name] = value
+        path.write_text(json.dumps(data, sort_keys=True) + "\n")
+
+    def test_scenario_state_divergence(self):
+        self.assertIn(DIVERGENCE, _controller_claim.SHARED_KINDS)
+        other = "cd" * 16
+
+        def claim_file(box):
+            return box.directory / "controller" / "claim.json"
+
+        def header_file(box):
+            return box.store.directory / "header.json"
+
+        def a_file(box, job):
+            return box.directory / "authority" / f"a-{job['id']}.json"
+
+        def i_file(box, job):
+            return box.directory / "fence" / f"i-{job['id']}.json"
+
+        def recreate_store(box, jobs):
+            shutil.rmtree(box.store.directory)
+            box.store.directory.mkdir(mode=0o700)
+
+        def garbage(path):
+            path.write_bytes(b"not json")
+
+        claim_bad = [{"family": "claim", "problem": "genesis mismatch"}]
+        store_bad = [{"family": "store", "problem": "genesis mismatch"}]
+        auth_bad = [{"family": "authority", "problem": "genesis mismatch"}]
+        reg_bad = [{"family": "registry", "problem": "genesis mismatch"}]
+        everyone, first, second = "all", 0, 1
+        # (label, damage, affected jobs, findings)
+        cases = (
+            ("claim carries another genesis", lambda b, j: self.rewrite(claim_file(b), genesis_id=other),
+             everyone, claim_bad),
+            ("claim lost its header", lambda b, j: self.rewrite(claim_file(b), genesis_id=DROP), everyone,
+             claim_bad),
+            ("claim record corrupt", lambda b, j: garbage(claim_file(b)), everyone,
+             [{"family": "claim", "problem": "unreadable"}]),
+            ("claim directory lost", lambda b, j: shutil.rmtree(b.directory / "controller"), everyone,
+             [{"family": "claim", "problem": "missing family"}]),
+            ("store header names another genesis",
+             lambda b, j: self.rewrite(header_file(b), genesis_id=other), everyone, store_bad),
+            ("store header deleted", lambda b, j: header_file(b).unlink(), everyone, store_bad),
+            ("store recreated empty without a header (restart after loss)", recreate_store, everyone, store_bad),
+            ("tombstone store lost while authority records exist",
+             lambda b, j: shutil.rmtree(b.store.directory), everyone,
+             [{"family": "store", "problem": "missing family"}]),
+            ("authority record of one job names another genesis",
+             lambda b, j: self.rewrite(a_file(b, j[0]), genesis_id=other), first, auth_bad),
+            ("authority record of one job lost its header",
+             lambda b, j: self.rewrite(a_file(b, j[0]), genesis_id=DROP), first, auth_bad),
+            ("authority record of one job corrupt", lambda b, j: garbage(a_file(b, j[0])), first, auth_bad),
+            ("authority directory lost while attempt registries exist",
+             lambda b, j: shutil.rmtree(b.directory / "authority"), everyone,
+             [{"family": "authority", "problem": "missing family"}]),
+            ("authority file of one job deleted while its attempt registry survives (the 08-02 hazard)",
+             lambda b, j: a_file(b, j[0]).unlink(), first,
+             [{"family": "authority", "problem": "missing job record"}]),
+            ("attempt registry of one job names another genesis",
+             lambda b, j: self.rewrite(i_file(b, j[1]), genesis_id=other), second, reg_bad),
+            ("attempt registry of one job lost its header",
+             lambda b, j: self.rewrite(i_file(b, j[1]), genesis_id=DROP), second, reg_bad),
+        )
+        with self.subTest("healthy: every family agrees, nothing is paused"):
+            box, jobs, registry, genesis = self.healthy("healthy")
+            result = check_consistency(box.directory, FIXTURE_TARGET, families=self.readers(box, registry),
+                                       pause=lambda kind, names: self.fail("healthy"))
+            self.assertEqual(result, {"ok": True, "genesis_id": genesis})
+            for family in (json.loads(claim_file(box).read_text()), json.loads(header_file(box).read_text()),
+                           json.loads(a_file(box, jobs[0]).read_text()), json.loads(i_file(box, jobs[1]).read_text())):
+                self.assertEqual(family["genesis_id"], genesis)  # every family carries the id
+        for index, (label, damage, scope, findings) in enumerate(cases):
+            with self.subTest(label):
+                box, jobs, registry, _ = self.healthy(f"divergent-{index}")
+                families = self.readers(box, registry)
+                damage(box, jobs)
+                expected = sorted(job["id"] for job in jobs) if scope == everyone else [jobs[scope]["id"]]
+                snapshot = tree_digest(box.directory)
+                listing = sorted(str(path.relative_to(box.directory)) for path in box.directory.rglob("*"))
+                calls = []
+                result = check_consistency(box.directory, FIXTURE_TARGET, families=families,
+                                           pause=lambda kind, names: calls.append((kind, list(names))))
+                self.assertEqual(result, {"ok": False, "paused": True, "jobs": expected, "findings": findings})
+                self.assertEqual(calls, [(DIVERGENCE, expected)])  # one pause, the shared kind, the affected jobs
+                # Nothing selected, overwritten, deleted or created: every byte and every path is as damaged.
+                self.assertEqual(tree_digest(box.directory), snapshot)
+                self.assertEqual(sorted(str(path.relative_to(box.directory)) for path in box.directory.rglob("*")),
+                                 listing)
+                again = []
+                check_consistency(box.directory, FIXTURE_TARGET, families=families,
+                                  pause=lambda kind, names: again.append((kind, list(names))))
+                self.assertEqual((again, tree_digest(box.directory)), (calls, snapshot))
+        with self.subTest("a mismatching authority record is never used: its job cannot progress"):
+            box, jobs, registry, _ = self.healthy("never-selected")
+            self.rewrite(a_file(box, jobs[0]), genesis_id=other)
+            before = a_file(box, jobs[0]).read_bytes()
+            with self.assertRaises(_nomination_authority.AuthorityError) as caught:
+                box.authority.load(jobs[0])
+            self.assertEqual(caught.exception.category, "authority mismatch")
+            self.assertFalse(_controller_claim.may_progress(box.directory, jobs[0], authority=box.authority))
+            self.assertTrue(_controller_claim.may_progress(box.directory, jobs[1], authority=box.authority))
+            self.assertEqual(a_file(box, jobs[0]).read_bytes(), before)
+        with self.subTest("an unreadable reader is a divergence of every known job; bad arguments are refused"):
+            box, jobs, registry, _ = self.healthy("reader-fails")
+            families = self.readers(box, registry)
+
+            def broken():
+                raise RuntimeError("reader down")
+
+            families["registry"] = broken
+            calls = []
+            result = check_consistency(box.directory, FIXTURE_TARGET, families=families,
+                                       pause=lambda kind, names: calls.append((kind, list(names))))
+            self.assertEqual(result["findings"], [{"family": "registry", "problem": "unreadable"}])
+            self.assertEqual(calls, [(DIVERGENCE, sorted(job["id"] for job in jobs))])
+            good = self.readers(box, registry)
+            self.assertCategory("invalid argument", check_consistency, box.directory, FIXTURE_TARGET,
+                                families=good, pause=None)
+            self.assertCategory("invalid argument", check_consistency, box.directory, FIXTURE_TARGET,
+                                families={"claim": good["claim"]}, pause=lambda kind, names: None)
+            self.assertCategory("invalid argument", check_consistency, box.directory, FIXTURE_TARGET,
+                                families={**good, "extra": good["claim"]}, pause=lambda kind, names: None)
+
+            def pause_down(kind, names):
+                raise RuntimeError("pause backend down")
+
+            before = tree_digest(box.directory)
+            self.assertCategory("pause failed", check_consistency, box.directory, FIXTURE_TARGET,
+                                families=families, pause=pause_down)
+            self.assertEqual(tree_digest(box.directory), before)
+        with self.subTest("a lost genesis pauses everything known and is not recreated"):
+            box, jobs, registry, _ = self.healthy("genesis-gone")
+            families = self.readers(box, registry)
+            shutil.rmtree(box.directory / "genesis")
+            snapshot = tree_digest(box.directory)
+            calls = []
+            result = check_consistency(box.directory, FIXTURE_TARGET, families=families,
+                                       pause=lambda kind, names: calls.append((kind, list(names))))
+            expected = sorted(job["id"] for job in jobs)
+            self.assertEqual(result, {"ok": False, "paused": True, "jobs": expected,
+                                      "findings": [{"family": "genesis", "problem": "absent"}]})
+            self.assertEqual(calls, [(GENESIS_LOST, expected)])
+            self.assertEqual(tree_digest(box.directory), snapshot)
+            self.assertFalse((box.directory / "genesis").exists())
+        with self.subTest("the real shared failure report pauses every job and keeps the files"):
+            box, jobs, registry, _ = self.healthy("real-pause")
+            families = self.readers(box, registry)
+            self.rewrite(claim_file(box), genesis_id=other)
+            damaged = claim_file(box).read_bytes()
+
+            def report(kind, names):
+                return _controller_claim.report_failure(box.directory, kind, authority=box.authority,
+                                                        store=box.store, clock=box.clock)
+
+            result = check_consistency(box.directory, FIXTURE_TARGET, families=families, pause=report)
+            self.assertFalse(result["ok"])
+            for job in jobs:
+                self.assertTrue(box.authority.load(job)["paused"])
+                self.assertFalse(_controller_claim.may_progress(box.directory, job, authority=box.authority))
+            self.assertEqual(claim_file(box).read_bytes(), damaged)  # the mismatching claim is left exactly as is
+            pause = json.loads((box.directory / "controller" / "shared-pause.json").read_text())
+            self.assertEqual(pause["kinds"], [DIVERGENCE])
+        with self.subTest("the 08-02 hazard: detected only while another record still references the job"):
+            box, jobs, registry, genesis = self.healthy("hazard", jobs=3)
+            lone = jobs[2]
+            # A job that never had an attempt registry or observation: nothing else references its authority.
+            lone_registry = i_file(box, lone)
+            lone_registry.unlink()
+            families = self.readers(box, registry)
+            a_file(box, lone).unlink()
+            result = check_consistency(box.directory, FIXTURE_TARGET, families=families,
+                                       pause=lambda kind, names: self.fail("nothing references the lone job"))
+            self.assertEqual(result, {"ok": True, "genesis_id": genesis})  # NOT detected: a known limit
+            # The referenced job IS detected, and only until anything loads its authority again.
+            a_file(box, jobs[0]).unlink()
+            calls = []
+            result = check_consistency(box.directory, FIXTURE_TARGET, families=families,
+                                       pause=lambda kind, names: calls.append((kind, list(names))))
+            self.assertEqual(calls, [(DIVERGENCE, [jobs[0]["id"]])])
+            self.assertFalse(a_file(box, jobs[0]).exists())  # the check recreated nothing
+            box.authority.load(jobs[0])  # a plain load re-creates it from the marker (revision 1, unpaused)
+            self.assertEqual(box.authority.load(jobs[0])["revision"], 1)
+            late = check_consistency(box.directory, FIXTURE_TARGET, families=families,
+                                     pause=lambda kind, names: self.fail("already re-created"))
+            self.assertTrue(late["ok"])  # so the check must run BEFORE any authority load
+        with self.subTest("the attempt registry never silently accepts another genesis or a missing header"):
+            box, jobs, registry, genesis = self.healthy("registry-strict", jobs=3)
+            path = i_file(box, jobs[0])
+            before = path.read_bytes()
+            for label, reader in (("no expectation", AttemptRegistry(box.directory)),
+                                  ("another genesis", AttemptRegistry(box.directory, genesis_id=other))):
+                with self.subTest(label):
+                    with self.assertRaises(FenceError) as caught:
+                        reader.status(jobs[0], "0" * 64)
+                    self.assertEqual(caught.exception.category, "registry unreadable")
+                    self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(registry.status(jobs[0], "0" * 64), "unissued")  # the matching registry reads it
+            legacy = AttemptRegistry(box.directory)  # no genesis: the 08-05 shape, headerless
+            i_file(box, jobs[2]).unlink()  # start this job's registry afresh, as a legacy writer would
+            identity = legacy.issue(jobs[2], "push")
+            self.assertNotIn("genesis_id", json.loads(i_file(box, jobs[2]).read_text()))
+            self.assertEqual(legacy.status(jobs[2], identity), "issued")
+            with self.assertRaises(FenceError):
+                registry.status(jobs[2], identity)  # a headerless file beside a genesis is refused
+            for bad in ("nope", 5, "AB" * 16):
+                with self.assertRaises(FenceError):
+                    AttemptRegistry(box.directory, genesis_id=bad)
+        with self.subTest("a claim and a store header with an invalid id are refused, not written"):
+            fresh = self.directory / "invalid-ids"
+            with self.assertRaises(_controller_claim.ClaimError):
+                _controller_claim.initialize(fresh, FIXTURE_TARGET, genesis_id="not-an-id")
+            self.assertFalse(fresh.exists())
+            box, _, _, genesis = self.healthy("stamp-rules", jobs=1)
+            self.assertFalse(box.store.stamp_genesis(genesis))  # the same id again: a no-op, not a rewrite
+            with self.assertRaises(_nomination_store.NominationStoreError):
+                box.store.stamp_genesis(other)  # another id: refused
+            with self.assertRaises(_nomination_store.NominationStoreError):
+                box.store.stamp_genesis("not-an-id")
+            self.assertEqual(box.store.genesis_id(), genesis)
+
+    # ---- run-level optional keyword and legacy shape ----------------------------------------------------
+
+    def test_run_level_genesis_optional_keyword(self):
+        genesis = "ab" * 16
+        base = new_run("o/r", "op", 1, "gpt-5", "main", {"name": "ci", "app_id": 1})
+        bound = new_run("o/r", "op", 1, "gpt-5", "main", {"name": "ci", "app_id": 1}, genesis_id=genesis)
+        with self.subTest("recorded only when supplied"):
+            self.assertNotIn("genesis_id", base)
+            self.assertEqual(set(bound), set(base) | {"genesis_id"})
+            self.assertEqual(bound["genesis_id"], genesis)
+            for bad in ("", "xyz", "AB" * 16, "ab" * 15, 7, b"ab" * 16):
+                with self.assertRaises(ValidationError):
+                    new_run("o/r", "op", 1, "gpt-5", "main", {"name": "ci", "app_id": 1}, genesis_id=bad)
+        with self.subTest("the run reader is lenient about the extra key: both shapes round-trip"):
+            for label, run in (("legacy", base), ("bound", bound)):
+                path = self.directory / f"{label}.json"
+                save_run(path, run)
+                self.assertEqual(read_run(path), run)
+        with self.subTest("require_genesis verifies the id and nothing else"):
+            require_genesis(bound, genesis)
+            for run, wanted in ((bound, "cd" * 16), (base, genesis), ({"genesis_id": "cd" * 16}, genesis)):
+                with self.assertRaises(ValidationError):
+                    require_genesis(run, wanted)
+            for bad in (None, "nope", 5):
+                with self.assertRaises(ValidationError):
+                    require_genesis(bound, bad)
+        with self.subTest("the digest-bound action dict gains no key from the genesis id"):
+            self.assertEqual(frozenset(propose(bound, "read", "failing-check", {"a": 1})),
+                             frozenset(propose(base, "read", "failing-check", {"a": 1})))
+
+    def test_legacy_run_shape_and_retired_pins_unchanged(self):
+        with self.subTest("a run built without the keyword has exactly the HEAD key set"):
+            run = new_run("o/r", "op", 1, "gpt-5", "main", {"name": "ci", "app_id": 1})
+            self.assertEqual(frozenset(run), frozenset({
+                "active", "base", "blocker", "check", "cursor", "dashboard", "history", "id", "issue", "model",
+                "operator", "pending", "presentation", "repository", "scenario", "scenarios", "status", "version"}))
+        with self.subTest("retired job and issue pins behave as before, with or without a genesis"):
+            root = self.directory / "checkout"
+            root.mkdir()
+            retired = (str(root), "007-old", 1, "a" * 32, "retired")
+            admission = {"identity": {"run": "b" * 32}}
+            for with_genesis in (False, True):
+                if with_genesis:
+                    create_genesis(root / "state", FIXTURE_TARGET, clock=FixtureClock())
+                with patch("_validation_state.PROTECTED_JOB_BINDINGS", (retired,)):
+                    self.assertEqual(retired_job_numbers(root), {7})
+                    self.assertEqual(retired_issue_numbers(root), {1})
+                    require_unretired_record(root, {"issue": 2, "retry_of": None, "admission": admission})
+                    for job in ({"issue": 1, "retry_of": None, "admission": admission},
+                                {"issue": 2, "retry_of": "007-old", "admission": admission}):
+                        with self.assertRaises(ValidationError):
+                            require_unretired_record(root, job)
+                self.assertEqual(retired_job_numbers(root), set())  # no pin: nothing retired
+        with self.subTest("a nomination-bound request with no genesis record is refused, never auto-created"):
+            box = Sandbox(self, "no-genesis")
+            nomination = fixture_nomination(FIRST_COMMENT, issue=FIRST_ISSUE, provider=box.provider)
+            shutil.rmtree(box.directory / "genesis")
+            with creation_lock(box.lock_path):
+                pass  # the lock file itself is created by the caller, not by the store: make it first
+            snapshot = tree_digest(box.directory)
+            with self.assertRaises(_nomination_store.NominationStoreError) as caught:
+                admit_under_lock(box.store, box.lock_path, nomination)
+            self.assertIn("state genesis is absent or unreadable", str(caught.exception))
+            with self.assertRaises(_nomination_store.NominationStoreError):
+                with creation_lock(box.lock_path) as handle:
+                    box.store.admit_resume(nomination, creation_lock=handle)
+            self.assertFalse((box.directory / "genesis").exists())  # not auto-created
+            self.assertEqual(tree_digest(box.directory), snapshot)  # nothing written, nothing audited
+            self.assertEqual(box.store.entries(), {})
+        with self.subTest("a store header that differs from the verified genesis is refused too"):
+            box = Sandbox(self, "other-header")
+            nomination = fixture_nomination(FIRST_COMMENT, issue=FIRST_ISSUE, provider=box.provider)
+            (box.store.directory / "header.json").write_text(
+                json.dumps({"version": 1, "genesis_id": "cd" * 16}) + "\n")
+            with creation_lock(box.lock_path):
+                pass  # the lock file is the caller's, not the store's
+            snapshot = tree_digest(box.directory)
+            with self.assertRaises(_nomination_store.NominationStoreError) as caught:
+                admit_under_lock(box.store, box.lock_path, nomination)
+            self.assertIn("store header does not match", str(caught.exception))
+            self.assertEqual(tree_digest(box.directory), snapshot)
+        with self.subTest("legacy: a store built without the genesis check admits as before, no genesis needed"):
+            box = Sandbox(self, "legacy-store")
+            shutil.rmtree(box.directory / "genesis")
+            legacy = _nomination_store.NominationStore(
+                box.directory / "legacy-nominations", FixtureLimits.limits(), box.clock, box.lock_path, box.jobs,
+                claim_check=lambda: None, configured_concurrency=FixtureLimits.concurrency)
+            nomination = fixture_nomination(FIRST_COMMENT, issue=FIRST_ISSUE, provider=box.provider)
+            self.assertEqual(admit_under_lock(legacy, box.lock_path, nomination), _nomination_store.ADMITTED)
+            self.assertIsNone(legacy.genesis_id())
+            self.assertFalse((box.directory / "genesis").exists())
+            self.assertFalse((legacy.directory / "header.json").exists())
 
 
 if __name__ == "__main__":

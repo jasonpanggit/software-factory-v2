@@ -511,8 +511,11 @@ class FenceTestCase(unittest.TestCase):
             self.assertEqual(key_sets[1], frozenset({
                 "base", "check", "checkout", "context", "digest", "id", "issue", "model", "operation", "operator",
                 "repository", "run", "scenario"}))
+            # Plan 08-06 header edit (the only 08-05 test edit): the fixture store is genesis-stamped, so the
+            # authority record now carries exactly ONE added key, the genesis id header, equal to the store's.
             self.assertEqual(set(box.raw(job)), {"version", "job_id", "revision", "active", "history", "paused",
-                                                 "pause_reason", "ledger"})
+                                                 "pause_reason", "ledger", "genesis_id"})
+            self.assertEqual(box.raw(job)["genesis_id"], box.store.genesis_id())
             self.assertEqual(set(job["nomination"]), {"key", "digest"})
             for names in key_sets:
                 self.assertNotIn("attempt_identity", names)

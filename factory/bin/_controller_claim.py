@@ -43,7 +43,7 @@ from pathlib import Path
 
 from _nomination_authority import AuthorityError
 from _nomination_store import JOB_ID, NominationBindingError, NominationStoreError
-from _validation_state import ValidationError, open_directory, read_regular, write_private
+from _validation_state import GENESIS_ID, ValidationError, open_directory, read_regular, write_private
 
 CLAIM_DIRECTORY = "controller"
 RECORD_NAME = "claim.json"
@@ -52,6 +52,8 @@ SHARED_PAUSE_NAME = "shared-pause.json"
 MAX_BYTES = 4096
 CONTROLLER_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RECORD_KEYS = frozenset({"version", "repository_id", "repository", "controller_id", "epoch", "acquired_at"})
+# Optional genesis header (plan 08-06): written only when initialize is given the genesis id.
+RECORD_OPTIONAL_KEYS = frozenset({"genesis_id"})
 SHARED_PAUSE_KEYS = frozenset({"version", "kinds", "at", "jobs"})
 
 # Failure scopes (DR-08, AC-309). The two sets are closed and disjoint; a kind in neither is refused as
@@ -104,9 +106,13 @@ def _controller_id(controller_id):
 
 
 def _valid_record(record):
-    if not (isinstance(record, dict) and set(record) == RECORD_KEYS and record["version"] == 1
+    if not (isinstance(record, dict) and set(record) in (RECORD_KEYS, RECORD_KEYS | RECORD_OPTIONAL_KEYS)
+            and record["version"] == 1
             and _int(record["repository_id"]) and isinstance(record["repository"], str) and record["repository"]
             and type(record["epoch"]) is int and record["epoch"] >= 0):
+        return False
+    if "genesis_id" in record and not (isinstance(record["genesis_id"], str)
+                                       and GENESIS_ID.fullmatch(record["genesis_id"])):
         return False
     if record["epoch"] == 0:
         return record["controller_id"] is None and record["acquired_at"] is None
@@ -160,11 +166,29 @@ class _Directory:
         return self._manager.__exit__(*exc)
 
 
-def initialize(state_root, target):
+def genesis_reading(state_root, target):
+    """Read-only family reading for the consistency check: the claim record's genesis header (None when
+    the record is headerless). A missing claim directory or record is `present: False`; an unreadable or
+    other-target record raises ClaimError. Creates and repairs nothing."""
+    target = _target(target)
+    try:
+        with _Directory(state_root) as directory:
+            record = _read_record(directory, target)
+    except ClaimError as error:
+        if error.category == "not initialized":
+            return {"present": False, "records": []}
+        raise
+    return {"present": True, "records": [{"job": None, "genesis_id": record.get("genesis_id"), "compare": True}]}
+
+
+def initialize(state_root, target, *, genesis_id=None):
     """Create the sole ownership record: epoch 0, no controller. Explicit action only.
 
-    Refuses when a record already exists. Nothing else ever creates the record."""
+    Refuses when a record already exists. Nothing else ever creates the record. A genesis id, when
+    given, is carried as an optional header; without it the record has exactly its legacy shape."""
     target = _target(target)
+    if genesis_id is not None and not (isinstance(genesis_id, str) and GENESIS_ID.fullmatch(genesis_id)):
+        raise ClaimError("invalid argument")
     directory_path = _directory_path(state_root)
     try:
         directory_path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -173,6 +197,8 @@ def initialize(state_root, target):
     with _Directory(state_root) as directory:
         record = {"version": 1, "repository_id": target["repository_id"], "repository": target["repository"],
                   "controller_id": None, "epoch": 0, "acquired_at": None}
+        if genesis_id is not None:
+            record["genesis_id"] = genesis_id
         try:
             write_private(directory, RECORD_NAME, _encode(record), replace=False)
         except FileExistsError:

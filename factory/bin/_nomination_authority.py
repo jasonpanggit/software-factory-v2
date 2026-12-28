@@ -32,7 +32,7 @@ from pathlib import Path
 from _nomination_provenance import Nomination, Rejected, bound_digest, validate_event
 from _nomination_store import (BOUND_KEYS, JOB_ID, KEY, MAX_BYTES, SHA256, NominationConsumed, NominationLockError,
                                NominationRefused, NominationStoreError, nomination_binding)
-from _validation_state import ValidationError, open_directory, read_regular, write_private
+from _validation_state import GENESIS_ID, ValidationError, open_directory, read_regular, write_private
 
 EFFECT = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 NOT_STARTED, STARTED, CONFIRMED, REFUSED, UNKNOWN = "not-started", "started", "confirmed", "refused", "unknown"
@@ -45,6 +45,9 @@ CATEGORIES = ("inactive", "authority unreadable", "authority mismatch", "transit
               "effect already begun", "effect not started", "effect not refusable", "transition conflict",
               "invalid effect") + PAUSE_REASONS
 STATE_KEYS = frozenset({"version", "job_id", "revision", "active", "history", "paused", "pause_reason", "ledger"})
+# Optional genesis header (plan 08-06): present only when the store had a genesis header at the time the
+# record was created. A record without it is the legacy shape; STATE_KEYS itself is unchanged.
+STATE_OPTIONAL_KEYS = frozenset({"genesis_id"})
 ACTIVE_KEYS = frozenset({"key", "digest", "repository_id", "issue", "comment_id", "author_id", "body",
                          "created_at"})
 HISTORY_KEYS = frozenset({"key", "digest", "comment_id", "author_id", "reason", "superseded_by"})
@@ -84,8 +87,12 @@ def _valid_active(active):
 
 
 def _valid_state(data, job_id):
-    if not (isinstance(data, dict) and set(data) == STATE_KEYS and data["version"] == 1
+    if not (isinstance(data, dict) and set(data) in (STATE_KEYS, STATE_KEYS | STATE_OPTIONAL_KEYS)
+            and data["version"] == 1
             and data["job_id"] == job_id and _int(data["revision"]) and _valid_active(data["active"])):
+        return False
+    if "genesis_id" in data and not (isinstance(data["genesis_id"], str)
+                                     and GENESIS_ID.fullmatch(data["genesis_id"])):
         return False
     if not (isinstance(data["history"], list) and all(
             isinstance(item, dict) and set(item) == HISTORY_KEYS and isinstance(item["key"], str)
@@ -176,7 +183,37 @@ class NominationAuthority:
             raise AuthorityError("authority unreadable") from None
         if not _valid_state(data, job_id):
             raise AuthorityError("authority unreadable")
+        # The record's genesis header must equal the store's (both absent is the legacy shape). A record
+        # for another genesis, or a headerless record beside a stamped store, is refused, never selected.
+        if data.get("genesis_id") != self._store_genesis():
+            raise AuthorityError("authority mismatch")
         return data
+
+    def _store_genesis(self):
+        try:
+            return self.store.genesis_id()
+        except NominationStoreError:
+            raise AuthorityError("authority unreadable") from None
+
+    def genesis_reading(self):
+        """Read-only family reading for the consistency check: one record per authority file with its
+        genesis header (None when headerless or unreadable); creates and repairs nothing."""
+        if not self.directory.is_dir():
+            return {"present": False, "records": []}
+        records = []
+        with self._open() as handle:
+            for name in sorted(os.listdir(handle)):
+                match = re.fullmatch(r"a-([0-9]{3,}-[a-z0-9-]+)\.json", name)
+                if match is None:
+                    continue
+                job_id = match.group(1)
+                try:
+                    data = json.loads(read_regular(handle, name, MAX_BYTES, private=True))
+                    found = data.get("genesis_id") if _valid_state(data, job_id) else None
+                except (OSError, ValueError, ValidationError):
+                    found = None
+                records.append({"job": job_id, "genesis_id": found, "compare": True})
+        return {"present": True, "records": records}
 
     def _read(self, handle, job_id):
         """Read the authority; a pending transition intent blocks every ordinary use."""
@@ -200,6 +237,9 @@ class NominationAuthority:
         active.update(key=record["key"], digest=record["digest"])
         state = {"version": 1, "job_id": job_id, "revision": 1, "active": active, "history": [],
                  "paused": False, "pause_reason": None, "ledger": {}}
+        header = self._store_genesis()
+        if header is not None:
+            state["genesis_id"] = header
         if not _valid_state(state, job_id):
             raise AuthorityError("authority unreadable")
         try:

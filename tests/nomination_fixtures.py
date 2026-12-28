@@ -325,6 +325,15 @@ def ensure_genesis(state_root, clock=None):
             raise
 
 
+def genesis_id_of(state_root):
+    """The id of the explicitly initialized genesis for `state_root`, or None when there is none or it is
+    unusable (TEST SETUP ONLY; read-only, never creates)."""
+    try:
+        return _state_genesis.verify(state_root, FIXTURE_TARGET)["genesis_id"]
+    except _state_genesis.GenesisError:
+        return None
+
+
 def make_store(directory, clock, lock_path, jobs_dir, *, claim_check=_KEEP, configured_concurrency=_KEEP,
                genesis=True, **overrides):
     if claim_check is _KEEP:
@@ -333,9 +342,16 @@ def make_store(directory, clock, lock_path, jobs_dir, *, claim_check=_KEEP, conf
         configured_concurrency = overrides.get("concurrency", FixtureLimits.concurrency)
     if genesis:
         ensure_genesis(directory)
-    return NominationStore(Path(directory) / "nominations", FixtureLimits.limits(**overrides), clock,
-                           lock_path, jobs_dir, claim_check=claim_check,
-                           configured_concurrency=configured_concurrency)
+    store = NominationStore(Path(directory) / "nominations", FixtureLimits.limits(**overrides), clock,
+                            lock_path, jobs_dir, claim_check=claim_check,
+                            configured_concurrency=configured_concurrency,
+                            genesis_check=(lambda: _state_genesis.verify(directory, FIXTURE_TARGET)["genesis_id"])
+                            if genesis else None)
+    if genesis:
+        # Test setup only: the explicit initialization step also stamps the store header (idempotent for
+        # the fixture's own restarts). No production code path stamps or creates anything.
+        store.stamp_genesis(genesis_id_of(directory))
+    return store
 
 
 FIXTURE_TARGET = {"repository_id": REPOSITORY_ID, "repository": REPOSITORY}
@@ -379,7 +395,7 @@ def ensure_claim(state_root, clock=None, *, controller_id=FIXTURE_CONTROLLER):
         return
     _controller_claim.reset_claim()
     try:
-        _controller_claim.initialize(root, FIXTURE_TARGET)
+        _controller_claim.initialize(root, FIXTURE_TARGET, genesis_id=genesis_id_of(root))
     except _controller_claim.ClaimError as error:
         if error.category != "already initialized":
             raise

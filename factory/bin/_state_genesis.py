@@ -170,3 +170,117 @@ def check_loss(state_root, target, *, pause):
             raise GenesisError("pause failed") from None
         return {"ok": False, "category": error.category, "paused": True}
     return {"ok": True, "genesis_id": record["genesis_id"]}
+
+
+# ---- consistency of every local record family with the genesis (AC-312, DR-09; plan 08-06 task 2) ----
+
+DIVERGENCE = "state divergence"  # the shared failure kind the claim classifies (a test pins the two equal)
+FAMILIES = ("claim", "store", "authority", "registry")
+# Family-level references: a family that holds records needs these families to exist. A family with records
+# whose referenced family is gone is divergence (a lost tombstone store beside authority records is the case).
+FAMILY_REFERENCES = {"store": ("claim",), "authority": ("claim", "store"),
+                     "registry": ("claim", "store", "authority")}
+# Per-job references: a job with records in the first family needs a record for that job in the second.
+# Only families whose records are never removed by normal operation are named: a nomination tombstone is
+# pruned by design, so the store is deliberately NOT a per-job target.
+JOB_REFERENCES = (("registry", "authority"),)
+FINDING_PROBLEMS = ("unreadable", "genesis mismatch", "missing family", "missing job record")
+
+
+def _read_family(reader):
+    """One family reading, or None when the reader fails (an unreadable family). Readers are read-only."""
+    try:
+        reading = reader()
+    except Exception:
+        return None
+    if not (isinstance(reading, dict) and set(reading) == {"present", "records"}
+            and type(reading["present"]) is bool and isinstance(reading["records"], list)):
+        return None
+    return reading
+
+
+def check_consistency(state_root, target, *, families, pause):
+    """Compare the genesis id of every local record family with the genesis; pause the affected jobs.
+
+    `families` maps each of FAMILIES to a read-only reader that returns {"present": bool, "records":
+    [{"job": job id or None, "genesis_id": id or None, "compare": bool}]} (the readers belong to the family
+    modules and are handed in, so this module imports none of them). A family is DIVERGENT when its reader
+    fails, when a compared record carries any id other than the genesis (a headerless record included), or
+    when it is missing while another family's records reference it (FAMILY_REFERENCES, JOB_REFERENCES).
+    A genesis that cannot be verified is itself loss and pauses everything known.
+
+    Nothing is written, selected, repaired or deleted: the readers read, this function compares, and the only
+    effect is ONE call `pause(kind, jobs)` with the shared kind `genesis lost` or `state divergence` and the
+    sorted affected job ids (every job any readable family knows when the finding names no job).
+    Returns {"ok": True, "genesis_id": id} or {"ok": False, "paused": True, "jobs": [...],
+    "findings": [{"family", "problem"}...]} with fixed vocabulary only. LOCAL FILES ONLY: divergence
+    between hosts is not provable offline and stays UNKNOWN (U-04)."""
+    if not callable(pause) or not isinstance(families, dict) or set(families) != set(FAMILIES) \
+            or not all(callable(reader) for reader in families.values()):
+        raise GenesisError("invalid argument")
+    readings = {name: _read_family(families[name]) for name in FAMILIES}
+    known = sorted({record["job"] for reading in readings.values() if reading
+                    for record in reading["records"]
+                    if isinstance(record, dict) and isinstance(record.get("job"), str)})
+    try:
+        genesis_id = verify(state_root, target)["genesis_id"]
+    except GenesisError as error:
+        if error.category == "invalid argument":
+            raise
+        try:
+            pause(GENESIS_LOST, list(known))
+        except Exception:
+            raise GenesisError("pause failed") from None
+        return {"ok": False, "paused": True, "jobs": known, "findings": [{"family": "genesis",
+                                                                           "problem": error.category}]}
+    findings, affected, everyone = [], set(), False
+
+    def jobs_of(name):
+        reading = readings.get(name)
+        return {record["job"] for record in reading["records"]
+                if isinstance(record, dict) and isinstance(record.get("job"), str)} if reading else set()
+
+    def has_records(name):
+        reading = readings.get(name)
+        return bool(reading and reading["present"] and reading["records"])
+
+    for name in FAMILIES:
+        reading = readings[name]
+        if reading is None:
+            findings.append({"family": name, "problem": "unreadable"})
+            everyone = True
+            continue
+        if not reading["present"]:
+            referrers = [other for other, needs in FAMILY_REFERENCES.items() if name in needs
+                         and has_records(other)]
+            if referrers:
+                findings.append({"family": name, "problem": "missing family"})
+                for other in referrers:
+                    named = jobs_of(other)
+                    affected |= named
+                    everyone = everyone or not named
+            continue
+        for record in reading["records"]:
+            if not (isinstance(record, dict) and record.get("compare") is True):
+                continue
+            if record.get("genesis_id") != genesis_id:
+                if {"family": name, "problem": "genesis mismatch"} not in findings:
+                    findings.append({"family": name, "problem": "genesis mismatch"})
+                if isinstance(record.get("job"), str):
+                    affected.add(record["job"])
+                else:
+                    everyone = True
+    for source, target_family in JOB_REFERENCES:
+        if readings.get(target_family) and readings[target_family]["present"]:
+            orphans = jobs_of(source) - jobs_of(target_family)
+            if orphans:
+                findings.append({"family": target_family, "problem": "missing job record"})
+                affected |= orphans
+    if not findings:
+        return {"ok": True, "genesis_id": genesis_id}
+    jobs = list(known) if everyone else sorted(affected)
+    try:
+        pause(DIVERGENCE, list(jobs))
+    except Exception:
+        raise GenesisError("pause failed") from None
+    return {"ok": False, "paused": True, "jobs": jobs, "findings": findings}

@@ -20,9 +20,13 @@ import stat
 from pathlib import Path
 
 from _nomination_provenance import CATEGORIES, bound_digest
-from _validation_state import ValidationError, open_directory, read_regular, write_private
+from _validation_state import GENESIS_ID, ValidationError, open_directory, read_regular, write_private
 
 MAX_BYTES = 65536
+# The store's genesis header (plan 08-06): one small file beside the entries. It is not an entry
+# (entries come only from RECORD_NAME files) and it is absent in a store that never had a genesis.
+HEADER_NAME = "header.json"
+HEADER_KEYS = frozenset({"version", "genesis_id"})
 SHA256 = re.compile(r"[a-f0-9]{64}")
 KEY = re.compile(r"([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*)")
 RECORD_NAME = re.compile(r"n-([1-9][0-9]*)-([1-9][0-9]*)-([1-9][0-9]*)\.json")
@@ -171,7 +175,7 @@ class NominationStore:
     """The durable nomination, tombstone and audit store for one factory checkout."""
 
     def __init__(self, directory, limits, clock, lock_path, jobs_dir, *, claim_check=None,
-                 configured_concurrency=None):
+                 configured_concurrency=None, genesis_check=None):
         if not isinstance(limits, Limits):
             raise NominationStoreError("finite limits are required")
         if not callable(clock):
@@ -185,6 +189,11 @@ class NominationStore:
         # module (it ranks below it): the check is a callable handed in.
         self._claim_check = claim_check
         self._configured_concurrency = configured_concurrency
+        # Optional (plan 08-06): a callable returning the VERIFIED local state genesis id or raising.
+        # When given, every nomination-bound write path refuses unless it passes AND this store's
+        # header carries the same id. Absent means legacy behaviour, unchanged. The store never
+        # imports the genesis module and never creates a genesis or a header on its own.
+        self._genesis_check = genesis_check
         self._lock_path = Path(lock_path)
         self.jobs_dir = Path(jobs_dir)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -195,6 +204,61 @@ class NominationStore:
                     raise NominationStoreError("nomination state directory must be owner-only")
         except (OSError, ValidationError) as exc:
             raise NominationStoreError("nomination state directory is unavailable") from exc
+
+    # ---- genesis header (plan 08-06) -------------------------------------------
+
+    def stamp_genesis(self, genesis_id):
+        """Explicitly record the local state genesis id in this store's header. Exclusive: an existing
+        header with the SAME id is left as is (returns False); a different id is refused and nothing
+        changes. Never called by any admission path: a store that lost its header stays headerless."""
+        if not (isinstance(genesis_id, str) and GENESIS_ID.fullmatch(genesis_id)):
+            raise NominationStoreError("state genesis id is invalid")
+        try:
+            with open_directory(self.directory) as directory:
+                try:
+                    write_private(directory, HEADER_NAME,
+                                  _encode({"version": 1, "genesis_id": genesis_id}), replace=False)
+                except FileExistsError:
+                    if self.genesis_id() != genesis_id:
+                        raise NominationStoreError("nomination store header carries another state genesis") from None
+                    return False
+        except (OSError, ValidationError) as exc:
+            raise NominationStoreError("nomination store header is unavailable") from exc
+        return True
+
+    def genesis_id(self):
+        """The genesis id in the header, or None when the store has no header. A header that is
+        present but unreadable or invalid is an error (never read as 'no header')."""
+        try:
+            with open_directory(self.directory) as directory:
+                data = json.loads(read_regular(directory, HEADER_NAME, MAX_BYTES, private=True))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, ValidationError) as exc:
+            raise NominationStoreError("nomination store header is unreadable") from exc
+        if not (isinstance(data, dict) and set(data) == HEADER_KEYS and data["version"] == 1
+                and isinstance(data["genesis_id"], str) and GENESIS_ID.fullmatch(data["genesis_id"])):
+            raise NominationStoreError("nomination store header is invalid")
+        return data["genesis_id"]
+
+    def _require_genesis(self):
+        """A nomination-bound write needs a verified genesis whose id this store's header carries."""
+        if self._genesis_check is None:
+            return
+        try:
+            verified = self._genesis_check()
+        except Exception:
+            raise NominationStoreError("nomination refused: state genesis is absent or unreadable") from None
+        if not (isinstance(verified, str) and GENESIS_ID.fullmatch(verified)):
+            raise NominationStoreError("nomination refused: state genesis is absent or unreadable")
+        if self.genesis_id() != verified:
+            raise NominationStoreError("nomination refused: store header does not match the state genesis")
+
+    def genesis_reading(self):
+        """Read-only family reading for the consistency check: the header only; creates nothing."""
+        if not self.directory.is_dir():
+            return {"present": False, "records": []}
+        return {"present": True, "records": [{"job": None, "genesis_id": self.genesis_id(), "compare": True}]}
 
     # ---- time and lock proof -------------------------------------------------
 
@@ -410,6 +474,7 @@ class NominationStore:
         refusals raise NominationRefused after one audit record.
         """
         self._require_claim(claim_check, configured_concurrency)
+        self._require_genesis()
         self._require_lock(creation_lock)
         now = self._now()
         self._check_window(nomination, now)
@@ -460,6 +525,7 @@ class NominationStore:
 
     def admit_resume(self, nomination, *, creation_lock):
         """Record a RESUME entry. Only RESUME kinds may use the reserved headroom."""
+        self._require_genesis()
         self._require_lock(creation_lock)
         now = self._now()
         self._check_window(nomination, now)
@@ -477,6 +543,7 @@ class NominationStore:
         """Refuse BEFORE a transition intent is written: outside the admission window,
         a consumed identity (any entry already holds this key) or no headroom left.
         Writes nothing except the bounded audit of a refusal."""
+        self._require_genesis()
         self._require_lock(creation_lock)
         now = self._now()
         self._check_window(nomination, now)
@@ -492,6 +559,7 @@ class NominationStore:
         of the authority transition). The window was judged by check_resume when the
         transition began, so a roll-forward after a crash does not re-judge it. An
         existing entry that is not exactly this RESUME entry is a conflict."""
+        self._require_genesis()
         self._require_lock(creation_lock)
         if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id)):
             raise NominationStoreError("job id is invalid")
