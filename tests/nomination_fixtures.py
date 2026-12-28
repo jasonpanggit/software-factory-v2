@@ -6,6 +6,7 @@ test injects a temporary directory. The acceptance supplier below is TESTS ONLY
 exists.
 """
 
+import ast
 import fcntl
 import hashlib
 import json
@@ -83,6 +84,90 @@ class FixtureLimits:
 def scenario_slug(name):
     """Lower-case, collapse every run of non-alphanumerics to one underscore, trim."""
     return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+
+# ---- module import direction (lowest first; a module imports only lower ranks) ----
+
+MODULE_RANKS = {
+    "_validation_state": 0, "_intake_admission": 0,  # existing foundation modules
+    "_state_genesis": 1,
+    "_nomination_provenance": 2,
+    "_nomination_store": 3,
+    "_nomination_authority": 4,
+    "_controller_claim": 5,
+    "_effect_fence": 6,
+    "_effect_checkpoint": 7,
+    "_recovery_gate": 8,
+    "_retry_budget": 9,
+    "_nomination_queue": 10,
+}
+PHASE8_NAME = re.compile(r"_nomination_[a-z_]+|_controller_claim|_effect_[a-z_]+|_state_genesis|_recovery_gate"
+                         r"|_retry_budget")
+# job and _nominated_runner are the only existing modules that may import Phase 8 modules.
+PHASE8_IMPORTERS = frozenset({"job", "_nominated_runner"})
+FORBIDDEN_IMPORTS = frozenset({"socket", "urllib", "http", "requests", "subprocess"})
+ACCEPTANCE_KEYS = frozenset({"decision", "reference", "risk", "surfaces"})
+
+
+def phase8_module_names(directory=None):
+    """The Phase 8 modules that exist now (later plans add more; the scans check what exists)."""
+    directory = Path(directory) if directory else ROOT / "factory" / "bin"
+    return sorted(path.stem for path in directory.glob("*.py") if PHASE8_NAME.fullmatch(path.stem))
+
+
+def imported_modules(source):
+    """Top-level module names imported anywhere in the source (function bodies included)."""
+    names = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            names.add(node.module.split(".")[0])
+    return names
+
+
+def import_direction_violations(name, source):
+    """Violations for one module: a Phase 8 module may import only strictly lower ranks, and
+    every other module outside PHASE8_IMPORTERS may import no Phase 8 module of rank above 0."""
+    imported = imported_modules(source)
+    if name in MODULE_RANKS:
+        own = MODULE_RANKS[name]
+        # Rank 0 modules are the existing foundation: they may import each other, never a Phase 8 module.
+        return [f"{name} imports {other}" for other in sorted(imported)
+                if MODULE_RANKS.get(other, 0) > 0 and MODULE_RANKS[other] >= own]
+    if name in PHASE8_IMPORTERS:
+        return []
+    return [f"{name} imports {other}" for other in sorted(imported)
+            if MODULE_RANKS.get(other, 0) > 0]
+
+
+def offline_violations(source):
+    """Network, subprocess and environment reads in a source (AST scan)."""
+    found = [f"imports {name}" for name in sorted(imported_modules(source) & FORBIDDEN_IMPORTS)]
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute) and node.attr in ("environ", "getenv", "environb"):
+            found.append(f"reads {node.attr}")
+        elif isinstance(node, ast.Name) and node.id in ("environ", "getenv"):
+            found.append(f"reads {node.id}")
+        elif isinstance(node, ast.ImportFrom) and any(a.name in ("environ", "getenv") for a in node.names):
+            found.append("imports environment access")
+    return found
+
+
+def acceptance_source_violations(source):
+    """A reference to the fixture supplier, or a dict literal with exactly the accepted_intake keys."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name) and node.id == "FixtureAcceptanceSupplier":
+            found.append("references FixtureAcceptanceSupplier")
+        elif isinstance(node, ast.Attribute) and node.attr == "FixtureAcceptanceSupplier":
+            found.append("references FixtureAcceptanceSupplier")
+        elif isinstance(node, ast.alias) and node.name == "FixtureAcceptanceSupplier":
+            found.append("imports FixtureAcceptanceSupplier")
+        elif isinstance(node, ast.Dict) and all(isinstance(key, ast.Constant) for key in node.keys if key):
+            if {key.value for key in node.keys if key} == ACCEPTANCE_KEYS and None not in node.keys:
+                found.append("builds the acceptance dict")
+    return found
 
 
 class FixtureClock:
