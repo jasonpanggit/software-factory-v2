@@ -21,6 +21,11 @@ a real mechanism would have to satisfy, exercised against fake observations:
   instant, never terminal) and an unavailable read-back -> UNKNOWN. No timeout and no
   restart converts UNKNOWN into success or failure. Reconcile issues no attempt identity.
 
+- Attempt identities (Task 2): each attempt gets a unique stable identity bound to the controller
+  epoch; a spent identity is refused; reconcile issues none. A result carrying a spent or unknown
+  identity, an identity of a previous epoch, or arriving after a pause or without the claim is
+  QUARANTINED: retained in this module's own file, never advancing any authoritative state.
+
 The same-host exclusion evidence is a placeholder SHAPE (kind, epoch, excluded). Plan
 08-07 defines what real same-host exclusion evidence contains; until then it is only as
 good as the injected value. The positive cross-host fence and late writes across a real
@@ -30,6 +35,7 @@ No network, environment, subprocess or wall clock: the clock is injected.
 """
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -37,9 +43,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from _controller_claim import ClaimError, require_held
+from _controller_claim import ClaimError, may_progress, require_held
 from _nomination_authority import STARTED, UNKNOWN, AuthorityError
-from _nomination_store import JOB_ID, NominationBindingError, NominationStoreError
+from _nomination_store import JOB_ID, NominationBindingError, NominationStoreError, nomination_binding
 from _validation_state import ValidationError, open_directory, read_regular, write_private
 
 EVIDENCE_KINDS = ("revision", "timeout", "lease", "heartbeat", "fence", "same-host-exclusion")
@@ -54,7 +60,14 @@ OBSERVED = READ_BACKS + ("unavailable",)
 OUTCOME_FOR = {"completed": "confirmed", "refused": "refused", "absent": "unknown", "unavailable": "unknown"}
 # Fixed categories a FenceError can carry (nothing else, never free text).
 CATEGORIES = ("invalid argument", "claim not held", "authority unreadable", "nothing to reconcile",
-              "observation unreadable")
+              "observation unreadable", "registry unreadable", "registry full", "quarantine full",
+              "unknown identity", "spent identity")
+QUARANTINE_REASONS = ("unknown identity", "spent identity", "claim not held", "previous epoch", "after pause")
+IDENTITY = re.compile(r"[a-f0-9]{64}")
+SHA256 = IDENTITY
+MAX_IDENTITIES = 128
+MAX_QUARANTINE = 256
+MAX_PAYLOAD = 4096
 FENCE_DIRECTORY = "fence"
 MAX_BYTES = 65536
 MAX_OBSERVATIONS = 64
@@ -165,7 +178,7 @@ def transfer_authorizer(evidence):
 
 
 @contextmanager
-def _directory(state_root, create=True):
+def _directory(state_root, create=True, category="observation unreadable"):
     path = Path(os.path.abspath(state_root)) / FENCE_DIRECTORY
     try:
         if create:
@@ -173,10 +186,10 @@ def _directory(state_root, create=True):
         with open_directory(path) as handle:
             metadata = os.fstat(handle)
             if metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
-                raise FenceError("observation unreadable")
+                raise FenceError(category)
             yield handle
     except (OSError, ValidationError) as exc:
-        raise FenceError("observation unreadable") from exc
+        raise FenceError(category) from exc
 
 
 def _valid_observations(data):
@@ -273,3 +286,256 @@ def reconcile(authority, job, effect, read_back, *, clock):
     except (AuthorityError, NominationBindingError, NominationStoreError):
         raise FenceError("authority unreadable") from None
     return {"effect": effect, "observed": observed, "status": settled["ledger"][effect]}
+
+
+# ---- attempt identities, spent-identity refusal and quarantine (AC-313, DR-10) -------------
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), default=repr)
+
+
+def _sha256(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _payload_text(payload):
+    try:
+        return _canonical(payload)
+    except (TypeError, ValueError, RecursionError):
+        return _canonical(f"<unserializable {type(payload).__name__}>")
+
+
+def _identity_for(key_digest, action, attempt, epoch, nonce):
+    """One attempt identity: nomination key digest, action id, persisted attempt number, controller
+    epoch and a random component, hashed together."""
+    return _sha256(_canonical({"key_digest": key_digest, "action": action, "attempt": attempt,
+                               "epoch": epoch, "nonce": nonce}))
+
+
+REGISTRY_KEYS = frozenset({"version", "counter", "identities"})
+IDENTITY_KEYS = frozenset({"key_digest", "action", "attempt", "epoch", "spent", "result"})
+QUARANTINE_KEYS = frozenset({"version", "records"})
+RECORD_KEYS = frozenset({"seq", "reason", "at", "identity", "identity_digest", "payload_digest", "payload"})
+
+
+def _valid_registry(data):
+    if not (isinstance(data, dict) and set(data) == REGISTRY_KEYS and data["version"] == 1
+            and type(data["counter"]) is int and data["counter"] >= 0 and isinstance(data["identities"], dict)
+            and len(data["identities"]) <= MAX_IDENTITIES):
+        return False
+    return all(IDENTITY.fullmatch(name) and isinstance(item, dict) and set(item) == IDENTITY_KEYS
+               and isinstance(item["key_digest"], str) and SHA256.fullmatch(item["key_digest"])
+               and isinstance(item["action"], str) and EFFECT.fullmatch(item["action"])
+               and _int(item["attempt"]) and item["attempt"] <= data["counter"] and _int(item["epoch"])
+               and type(item["spent"]) is bool
+               and (item["result"] is None or (isinstance(item["result"], str) and SHA256.fullmatch(item["result"])))
+               for name, item in data["identities"].items())
+
+
+def _valid_quarantine(data):
+    if not (isinstance(data, dict) and set(data) == QUARANTINE_KEYS and data["version"] == 1
+            and isinstance(data["records"], list) and len(data["records"]) <= MAX_QUARANTINE):
+        return False
+    return all(isinstance(item, dict) and set(item) == RECORD_KEYS and _int(item["seq"])
+               and item["reason"] in QUARANTINE_REASONS and _int(item["at"])
+               and (item["identity"] is None or (isinstance(item["identity"], str)
+                                                 and IDENTITY.fullmatch(item["identity"])))
+               and isinstance(item["identity_digest"], str) and SHA256.fullmatch(item["identity_digest"])
+               and isinstance(item["payload_digest"], str) and SHA256.fullmatch(item["payload_digest"])
+               and (item["payload"] is None or isinstance(item["payload"], str)) for item in data["records"])
+
+
+class AttemptRegistry:
+    """Attempt identities of the effects of nomination-bound jobs, in this module's OWN files
+    (`<state root>/fence/i-<job>.json`, quarantine `q-<job>.json`), never in a digest-bound action
+    or run dict. An identity is issued under the held claim and carries its controller epoch.
+    issue is the only way an identity comes to exist; reconcile never calls it."""
+
+    def __init__(self, state_root, random_source=None):
+        self.state_root = Path(os.path.abspath(state_root))
+        self.random_source = random_source or (lambda: os.urandom(16).hex())
+
+    # ---- plumbing --------------------------------------------------------------
+
+    @staticmethod
+    def _bound(job):
+        try:
+            binding = nomination_binding(job)
+        except NominationBindingError:
+            raise FenceError("invalid argument") from None
+        job_id = job.get("id") if isinstance(job, dict) else None
+        if binding is None or not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id)):
+            raise FenceError("invalid argument")
+        return job_id, _sha256(binding["key"])
+
+    @staticmethod
+    def _epoch():
+        try:
+            return require_held()["epoch"]
+        except ClaimError:
+            raise FenceError("claim not held") from None
+
+    @contextmanager
+    def _locked(self, job_id):
+        with _directory(self.state_root, category="registry unreadable") as handle:
+            lock = os.open(f".i-{job_id}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=handle)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                yield handle
+            finally:
+                os.close(lock)
+
+    @staticmethod
+    def _load(handle, name, valid, empty):
+        try:
+            data = json.loads(read_regular(handle, name, MAX_BYTES, private=True))
+        except FileNotFoundError:
+            return empty
+        except (OSError, ValueError, ValidationError):
+            raise FenceError("registry unreadable") from None
+        if not valid(data):
+            raise FenceError("registry unreadable")
+        return data
+
+    @staticmethod
+    def _store(handle, name, data):
+        try:
+            write_private(handle, name, (json.dumps(data, sort_keys=True) + "\n").encode(), replace=True)
+        except (OSError, ValidationError):
+            raise FenceError("registry unreadable") from None
+
+    def _registry(self, handle, job_id):
+        return self._load(handle, f"i-{job_id}.json", _valid_registry,
+                          {"version": 1, "counter": 0, "identities": {}})
+
+    def _peek(self, job):
+        """The registry of a job without creating anything (a missing directory is an empty registry)."""
+        job_id, _ = self._bound(job)
+        if not (self.state_root / FENCE_DIRECTORY).is_dir():
+            return {"version": 1, "counter": 0, "identities": {}}
+        with _directory(self.state_root, create=False, category="registry unreadable") as handle:
+            return self._registry(handle, job_id)
+
+    # ---- the registry ------------------------------------------------------------
+
+    def issue(self, job, action_id):
+        """A new unique identity for one attempt of `action_id`, bound to the held claim's epoch."""
+        job_id, key_digest = self._bound(job)
+        nonce = self.random_source()
+        if not (isinstance(action_id, str) and EFFECT.fullmatch(action_id) and isinstance(nonce, str) and nonce):
+            raise FenceError("invalid argument")
+        epoch = self._epoch()
+        with self._locked(job_id) as handle:
+            data = self._registry(handle, job_id)
+            if len(data["identities"]) >= MAX_IDENTITIES:
+                raise FenceError("registry full")
+            attempt = data["counter"] + 1
+            identity = _identity_for(key_digest, action_id, attempt, epoch, nonce)
+            if identity in data["identities"]:
+                raise FenceError("registry unreadable")
+            data["counter"] = attempt
+            data["identities"][identity] = {"key_digest": key_digest, "action": action_id, "attempt": attempt,
+                                            "epoch": epoch, "spent": False, "result": None}
+            self._store(handle, f"i-{job_id}.json", data)
+        return identity
+
+    def spend(self, job, identity):
+        """Spend an issued identity. An unknown identity and an already spent one are refused."""
+        job_id, _ = self._bound(job)
+        with self._locked(job_id) as handle:
+            data = self._registry(handle, job_id)
+            item = data["identities"].get(identity) if isinstance(identity, str) else None
+            if item is None:
+                raise FenceError("unknown identity")
+            if item["spent"]:
+                raise FenceError("spent identity")
+            item["spent"] = True
+            self._store(handle, f"i-{job_id}.json", data)
+
+    def spend_epoch(self, job, epoch):
+        """Spend every unspent identity of one epoch (a transfer ends that epoch's attempts).
+        Returns how many were spent."""
+        job_id, _ = self._bound(job)
+        if not _int(epoch):
+            raise FenceError("invalid argument")
+        with self._locked(job_id) as handle:
+            data = self._registry(handle, job_id)
+            count = 0
+            for item in data["identities"].values():
+                if item["epoch"] == epoch and not item["spent"]:
+                    item["spent"], count = True, count + 1
+            if count:
+                self._store(handle, f"i-{job_id}.json", data)
+        return count
+
+    def status(self, job, identity):
+        """'issued', 'spent' or 'unissued' (anything that was never issued, whatever its type)."""
+        item = self._peek(job)["identities"].get(identity) if isinstance(identity, str) else None
+        return "unissued" if item is None else ("spent" if item["spent"] else "issued")
+
+    def is_spent(self, job, identity):
+        return self.status(job, identity) == "spent"
+
+    def attempt_counter(self, job):
+        """The persisted monotonic attempt number (the number of identities ever issued for the job)."""
+        return self._peek(job)["counter"]
+
+    # ---- results and the quarantine ---------------------------------------------------
+
+    def submit_result(self, job, identity, payload, *, authority, clock):
+        """Accept a result for the ACTIVE identity of the CURRENT epoch exactly once; quarantine any
+        other. Quarantined means: retained in this module's quarantine file, and nothing else is
+        written. Reasons: unknown identity, spent identity, claim not held, previous epoch, after pause.
+        An accepted result spends the identity; advancing any authoritative state is the caller's act."""
+        job_id, _ = self._bound(job)
+        if not callable(clock) or not _int(clock()):
+            raise FenceError("invalid argument")
+        now = clock()
+        try:
+            epoch = require_held()["epoch"]
+        except ClaimError:
+            epoch = None
+        with self._locked(job_id) as handle:
+            data = self._registry(handle, job_id)
+            item = data["identities"].get(identity) if isinstance(identity, str) else None
+            if item is None:
+                reason = "unknown identity"
+            elif item["spent"]:
+                reason = "spent identity"
+            elif epoch is None:
+                reason = "claim not held"
+            elif item["epoch"] != epoch:
+                reason = "previous epoch"
+            elif not may_progress(self.state_root, job, authority=authority):
+                reason = "after pause"
+            else:
+                reason = None
+            if reason is None:
+                item["spent"], item["result"] = True, _sha256(_payload_text(payload))
+                self._store(handle, f"i-{job_id}.json", data)
+                return {"status": "accepted", "identity": identity}
+            self._quarantine(handle, job_id, identity, payload, reason, now)
+        return {"status": "quarantined", "reason": reason}
+
+    def _quarantine(self, handle, job_id, identity, payload, reason, now):
+        name = f"q-{job_id}.json"
+        data = self._load(handle, name, _valid_quarantine, {"version": 1, "records": []})
+        if len(data["records"]) >= MAX_QUARANTINE:
+            raise FenceError("quarantine full")  # nothing is dropped and nothing is accepted
+        text = _payload_text(payload)
+        data["records"].append({
+            "seq": max((item["seq"] for item in data["records"]), default=0) + 1, "reason": reason, "at": now,
+            "identity": identity if isinstance(identity, str) and IDENTITY.fullmatch(identity) else None,
+            "identity_digest": _sha256(_canonical(identity)), "payload_digest": _sha256(text),
+            "payload": text if len(text.encode()) <= MAX_PAYLOAD else None})
+        self._store(handle, name, data)
+
+    def quarantined(self, job):
+        """The retained quarantine records of a job, oldest first (empty when none)."""
+        job_id, _ = self._bound(job)
+        if not (self.state_root / FENCE_DIRECTORY).is_dir():
+            return []
+        with _directory(self.state_root, create=False, category="registry unreadable") as handle:
+            return self._load(handle, f"q-{job_id}.json", _valid_quarantine,
+                              {"version": 1, "records": []})["records"]

@@ -35,9 +35,11 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from _controller_claim import ClaimError, require_held
-from _nomination_authority import (CATEGORIES as AUTHORITY_CATEGORIES, PAUSE_REASONS, STARTED, UNKNOWN,
+from _effect_fence import AttemptRegistry, FenceError
+from _nomination_authority import (CATEGORIES as AUTHORITY_CATEGORIES, CONFIRMED, PAUSE_REASONS, STARTED, UNKNOWN,
                                    AuthorityError, NominationAuthority)
 from _nomination_provenance import Rejected, _eligibility
 from _nomination_store import NominationBindingError, NominationStoreError
@@ -48,7 +50,8 @@ PHASES = ("before", "confirm", "after")
 SHA256 = re.compile(r"[a-f0-9]{64}")
 # Fixed categories a CheckpointRefused can carry (nothing else, never free text).
 CATEGORIES = tuple(dict.fromkeys(AUTHORITY_CATEGORIES + (
-    "unconfigured", "unbound effect", "permission uncertain", "unconfirmed effect", "claim not held")))
+    "unconfigured", "unbound effect", "permission uncertain", "unconfirmed effect", "claim not held",
+    "attempt registry", "spent identity")))
 
 # The call-site registry (DR-04, T-08-11): "<module under factory/bin, no extension>:<function>" ->
 #   {"status": "checkpointed", "gates": [{"effect_class", "checkpoint": call name, "marker": a constant
@@ -141,6 +144,7 @@ class EffectEvidence:
     nomination_key: str
     author_id: int
     eligibility: tuple
+    attempt_identity: str = ""  # plan 08-05: the unique identity of this attempt (the registry in _effect_fence)
 
 
 class _Context:
@@ -148,6 +152,7 @@ class _Context:
         self.reader = reader
         self.allowlist_check = allowlist_check
         self.authority = NominationAuthority(store, provider, reader, allowlist_check)
+        self.registry = AttemptRegistry(Path(store.directory).parent)
 
 
 _CONTEXT = None
@@ -227,12 +232,24 @@ def _before(authority, job, effect_class, action_digest, name, state):
         authority.pause(job, "eligibility lost", revision=state["revision"])
         raise CheckpointRefused("permission uncertain" if rejected.category == "permission uncertain"
                                 else "eligibility lost") from None
+    # An attempt identity is issued only for an effect that can still begin (a confirmed one is refused by
+    # begin_effect below and consumes nothing) and only after the eligibility check passed. A begin that is
+    # then refused leaves an unspent identity behind: harmless, because its authority is paused.
+    identity = ""
+    if state["ledger"].get(name) != CONFIRMED:
+        try:
+            identity = _CONTEXT.registry.issue(job, name)
+            spent = _CONTEXT.registry.is_spent(job, identity)
+        except FenceError:
+            raise CheckpointRefused("attempt registry") from None
+        if spent:
+            raise CheckpointRefused("spent identity")
     # begin_effect re-fetches and compares the active nomination (pausing on a loss),
     # then records the effect as started; a replay of the same effect is refused there.
     begun = authority.begin_effect(job, name, revision=state["revision"])
     return EffectEvidence(job_id=begun["job_id"], effect_class=effect_class, action_digest=action_digest,
                           effect=name, revision=begun["revision"], nomination_key=active["key"],
-                          author_id=active["author_id"], eligibility=snapshot)
+                          author_id=active["author_id"], eligibility=snapshot, attempt_identity=identity)
 
 
 def _after(authority, job, name, state):

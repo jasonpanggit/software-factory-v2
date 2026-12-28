@@ -8,26 +8,30 @@ and complete HOST-02 stays unmet in v0.3. A read-back that shows an effect absen
 not terminal.
 """
 
+import hashlib
 import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from nomination_fixtures import (FIXTURE_TARGET, FakeFence, FixtureClock, fixture_allowlist_check,
-                                 offline_effect_guard)
+                                 offline_effect_guard, tree_digest)
 from test_nomination_invalidation import Sandbox
 import _controller_claim
 import _effect_checkpoint
+import _effect_fence
 import _nomination_store
 from _controller_claim import ClaimError, require_held
 from _effect_checkpoint import CheckpointRefused, bind_digest, effect_checkpoint, effect_name
-from _effect_fence import (AGE_KINDS, DENIAL_CATEGORIES, EXCLUSION_KINDS, FenceError, TransferEvidence,
-                           age_evidence, authorize_transfer, observations, reconcile, revision_evidence,
-                           same_host_evidence, transfer_authorizer)
+from _effect_fence import (AGE_KINDS, DENIAL_CATEGORIES, EXCLUSION_KINDS, QUARANTINE_REASONS, AttemptRegistry,
+                           FenceError, TransferEvidence, _identity_for, age_evidence, authorize_transfer,
+                           observations, reconcile, revision_evidence, same_host_evidence, transfer_authorizer)
 from _nomination_authority import CONFIRMED, REFUSED, STARTED, UNKNOWN, AuthorityError
+from _validation_state import new_run, propose
 
 SECOND = "fixture-controller-2"
 THIRD = "fixture-controller-3"
@@ -318,6 +322,200 @@ class FenceTestCase(unittest.TestCase):
                 reconcile(box.authority, job, "r-garbage", read_back, clock=clock)
             self.assertEqual(caught.exception.category, "claim not held")
             self.assertEqual((read_back.asked, box.authority_path(job).read_bytes()), ([], before))
+
+    # ---- the three Task 2 tests -----------------------------------------------
+
+    @staticmethod
+    def registry_path(box, job):
+        return box.directory / "fence" / f"i-{job['id']}.json"
+
+    @staticmethod
+    def authoritative(box):
+        """A digest of every authoritative tree: authority records, nomination store and claim."""
+        return {name: tree_digest(box.directory / name) for name in ("authority", "nominations", "controller")}
+
+    def test_scenario_unique_attempt_identities(self):
+        box, job = self.box_and_job()
+        registry = AttemptRegistry(box.directory)
+        self.assertEqual(registry.attempt_counter(job), 0)
+        first, again, other = (registry.issue(job, "push-a"), registry.issue(job, "push-a"),
+                               registry.issue(job, "pr-b"))
+        with self.subTest("separate attempts are distinct, stable and 64 hex characters"):
+            self.assertEqual(len({first, again, other}), 3)
+            for identity in (first, again, other):
+                self.assertRegex(identity, r"^[a-f0-9]{64}$")
+            self.assertEqual(registry.attempt_counter(job), 3)
+        with self.subTest("the identity combines key digest, action, attempt, epoch and a random component"):
+            fixed = AttemptRegistry(box.directory, random_source=lambda: "fixed-nonce")
+            key_digest = hashlib.sha256(job["nomination"]["key"].encode()).hexdigest()
+            identity = fixed.issue(job, "push-a")
+            self.assertEqual(identity, _identity_for(key_digest, "push-a", 4, 1, "fixed-nonce"))
+            for changed in (_identity_for("0" * 64, "push-a", 4, 1, "fixed-nonce"),
+                            _identity_for(key_digest, "push-b", 4, 1, "fixed-nonce"),
+                            _identity_for(key_digest, "push-a", 5, 1, "fixed-nonce"),
+                            _identity_for(key_digest, "push-a", 4, 2, "fixed-nonce"),
+                            _identity_for(key_digest, "push-a", 4, 1, "other-nonce")):
+                self.assertNotEqual(identity, changed)
+            self.assertEqual(AttemptRegistry(box.directory).attempt_counter(job), 4)
+        with self.subTest("the identities and the counter survive a restart"):
+            restarted = AttemptRegistry(box.directory)
+            self.assertEqual(restarted.attempt_counter(job), 4)
+            self.assertEqual({restarted.status(job, name) for name in (first, again, other)}, {"issued"})
+        with self.subTest("a spent identity is refused and an unknown identity is not spendable"):
+            registry.spend(job, first)
+            self.assertTrue(registry.is_spent(job, first))
+            with self.assertRaises(FenceError) as caught:
+                registry.spend(job, first)
+            self.assertEqual(caught.exception.category, "spent identity")
+            for unknown in ("f" * 64, "x", 7, None):
+                with self.assertRaises(FenceError) as caught:
+                    registry.spend(job, unknown)
+                self.assertEqual(caught.exception.category, "unknown identity")
+                self.assertEqual(registry.status(job, unknown), "unissued")
+            self.assertEqual({registry.status(job, again), registry.status(job, other)}, {"issued"})
+        with self.subTest("reconcile never issues an identity: the counter and the registry file are unchanged"):
+            for answer in ("completed", "absent"):
+                effect = f"e-recon-{answer}"
+                box.authority.begin_effect(job, effect, revision=self.revision(box, job))
+                counter = registry.attempt_counter(job)
+                content = self.registry_path(box, job).read_bytes()
+                reconcile(box.authority, job, effect, ScriptedReadBack(default=answer), clock=box.clock)
+                self.assertEqual(registry.attempt_counter(job), counter)
+                self.assertEqual(self.registry_path(box, job).read_bytes(), content)
+        with self.subTest("an identity is issued only under the held claim"):
+            _controller_claim.reset_claim()
+            with self.assertRaises(FenceError) as caught:
+                registry.issue(job, "push-c")
+            self.assertEqual(caught.exception.category, "claim not held")
+            self.assertEqual(registry.attempt_counter(job), 4)
+
+    def test_scenario_late_write_quarantine(self):
+        box, job = self.box_and_job()
+        registry = AttemptRegistry(box.directory)
+        active = registry.issue(job, "push-active")
+        previous_epoch = registry.issue(job, "push-old")
+        spent = registry.issue(job, "push-spent")
+        registry.spend(job, spent)
+        quarantined = []
+
+        def late(identity, reason, payload=None):
+            """Submit a result that must be quarantined: every authoritative tree and the registry stay
+            byte-identical, and exactly one retained quarantine record is added."""
+            before = (self.authoritative(box), self.registry_path(box, job).read_bytes(), len(quarantined))
+            result = registry.submit_result(job, identity, payload or {"value": "fixture"}, authority=box.authority,
+                                            clock=box.clock)
+            self.assertEqual(result, {"status": "quarantined", "reason": reason})
+            self.assertEqual((self.authoritative(box), self.registry_path(box, job).read_bytes()), before[:2])
+            records = registry.quarantined(job)
+            self.assertEqual(len(records), before[2] + 1)
+            self.assertEqual(records[-1]["reason"], reason)
+            quarantined.append(records[-1])
+            self.assertEqual(registry.quarantined(job), quarantined)  # earlier records retained
+
+        with self.subTest("a result with an unknown identity"):
+            for unknown in ("f" * 64, "short", 7, None):
+                late(unknown, "unknown identity")
+        with self.subTest("a result with a spent identity"):
+            late(spent, "spent identity")
+        with self.subTest("an unserializable or very large payload is still retained (by digest)"):
+            late("e" * 64, "unknown identity", payload={"big": "x" * 10000})
+            self.assertIsNone(quarantined[-1]["payload"])
+            self.assertRegex(quarantined[-1]["payload_digest"], r"^[a-f0-9]{64}$")
+            late("d" * 64, "unknown identity", payload={1, 2})
+        with self.subTest("a result from a previous epoch (after a transfer)"):
+            _controller_claim.reset_claim()
+            self.assertEqual(self.acquire(box, SECOND, FakeFence(True).authorizer())["epoch"], 2)
+            late(previous_epoch, "previous epoch")
+            late(active, "previous epoch")
+            self.assertEqual(registry.status(job, active), "issued")  # quarantine never spends
+        current = registry.issue(job, "push-new")
+        with self.subTest("a result for the active identity of the current epoch is accepted exactly once"):
+            authority_before = self.authoritative(box)
+            result = registry.submit_result(job, current, {"value": "fixture"}, authority=box.authority,
+                                            clock=box.clock)
+            self.assertEqual(result, {"status": "accepted", "identity": current})
+            self.assertTrue(registry.is_spent(job, current))
+            self.assertEqual(self.authoritative(box), authority_before)  # advancing state is the caller's act
+            late(current, "spent identity")  # the second submission is a late write
+        with self.subTest("a result arriving without the claim is quarantined"):
+            unclaimed = registry.issue(job, "push-unclaimed")
+            _controller_claim.reset_claim()
+            late(unclaimed, "claim not held")
+            self.assertEqual(registry.status(job, unclaimed), "issued")
+        with self.subTest("a full quarantine drops nothing and accepts nothing"):
+            count = len(registry.quarantined(job))
+            with patch.object(_effect_fence, "MAX_QUARANTINE", count):
+                with self.assertRaises(FenceError) as caught:
+                    registry.submit_result(job, "c" * 64, {}, authority=box.authority, clock=box.clock)
+            self.assertEqual(caught.exception.category, "quarantine full")
+            self.assertEqual(registry.quarantined(job), quarantined)
+        with self.subTest("the reasons are the closed set"):
+            self.assertEqual({item["reason"] for item in quarantined}, set(QUARANTINE_REASONS) - {"after pause"})
+        # A fresh job (and claim) for the pause case: a result that arrives after a pause is quarantined.
+        other, other_job = self.box_and_job("paused-box", 1)
+        other_registry = AttemptRegistry(other.directory)
+        identity = other_registry.issue(other_job, "push-active")
+        other.authority.pause(other_job, "nomination edited", revision=self.revision(other, other_job))
+        with self.subTest("a result arriving after a pause"):
+            before = (self.authoritative(other), self.registry_path(other, other_job).read_bytes())
+            result = other_registry.submit_result(other_job, identity, {"value": "fixture"},
+                                                  authority=other.authority, clock=other.clock)
+            self.assertEqual(result, {"status": "quarantined", "reason": "after pause"})
+            self.assertEqual((self.authoritative(other), self.registry_path(other, other_job).read_bytes()), before)
+            self.assertEqual([item["reason"] for item in other_registry.quarantined(other_job)], ["after pause"])
+            self.assertEqual(other_registry.status(other_job, identity), "issued")
+
+    def test_begin_effect_registers_identity(self):
+        box, job = self.box_and_job()
+        registry = AttemptRegistry(box.directory)
+        key_sets = (frozenset(new_run("o/r", "op", 1, "gpt-5", "main", {"name": "ci", "app_id": 1})),
+                    frozenset(propose(new_run("o/r", "op", 1, "gpt-5", "main", {"name": "ci", "app_id": 1}),
+                                      "read", "failing-check", {"a": 1})))
+        with self.subTest("a confirmed effect cannot begin again and consumes no identity"):
+            digest_a = bind_digest("push", job["id"], {"label": "a"})
+            evidence = effect_checkpoint(job, "push", digest_a, "before")
+            self.assertRegex(evidence.attempt_identity, r"^[a-f0-9]{64}$")
+            self.assertEqual(registry.status(job, evidence.attempt_identity), "issued")
+            self.assertEqual(registry.attempt_counter(job), 1)
+            self.assertEqual(box.raw(job)["ledger"], {effect_name("push", digest_a): STARTED})
+            effect_checkpoint(job, "push", digest_a, "confirm")
+            with self.assertRaises(CheckpointRefused) as caught:
+                effect_checkpoint(job, "push", digest_a, "before")
+            self.assertEqual(caught.exception.category, "effect already begun")
+            self.assertEqual(registry.attempt_counter(job), 1)
+        with self.subTest("a second begin on a started effect is refused and issues no further identity"):
+            digest_b = bind_digest("pr_create", job["id"], {"label": "b"})
+            second = effect_checkpoint(job, "pr_create", digest_b, "before")
+            self.assertNotEqual(second.attempt_identity, evidence.attempt_identity)
+            self.assertEqual(registry.attempt_counter(job), 2)
+            with self.assertRaises(CheckpointRefused):
+                effect_checkpoint(job, "pr_create", digest_b, "before")
+            self.assertEqual(registry.attempt_counter(job), 2)
+            self.assertEqual(box.raw(job)["ledger"][effect_name("pr_create", digest_b)], UNKNOWN)
+        with self.subTest("a spent identity is refused by the checkpoint before anything starts"):
+            other, other_job = self.box_and_job("spent-box", 1)
+            digest = bind_digest("push", other_job["id"], {"label": "c"})
+            with patch.object(AttemptRegistry, "is_spent", return_value=True):
+                with self.assertRaises(CheckpointRefused) as caught:
+                    effect_checkpoint(other_job, "push", digest, "before")
+            self.assertEqual(caught.exception.category, "spent identity")
+            self.assertEqual(other.raw(other_job)["ledger"], {})  # nothing began
+            self.assertRegex(effect_checkpoint(other_job, "push", digest, "before").attempt_identity,
+                             r"^[a-f0-9]{64}$")
+        with self.subTest("no key was added to any digest-bound dict, the authority record or the marker"):
+            run = new_run("o/r", "op", 1, "gpt-5", "main", {"name": "ci", "app_id": 1})
+            self.assertEqual((frozenset(run), frozenset(propose(run, "read", "failing-check", {"a": 1}))), key_sets)
+            self.assertEqual(key_sets[0], frozenset({
+                "active", "base", "blocker", "check", "cursor", "dashboard", "history", "id", "issue", "model",
+                "operator", "pending", "presentation", "repository", "scenario", "scenarios", "status", "version"}))
+            self.assertEqual(key_sets[1], frozenset({
+                "base", "check", "checkout", "context", "digest", "id", "issue", "model", "operation", "operator",
+                "repository", "run", "scenario"}))
+            self.assertEqual(set(box.raw(job)), {"version", "job_id", "revision", "active", "history", "paused",
+                                                 "pause_reason", "ledger"})
+            self.assertEqual(set(job["nomination"]), {"key", "digest"})
+            for names in key_sets:
+                self.assertNotIn("attempt_identity", names)
 
 
 if __name__ == "__main__":
