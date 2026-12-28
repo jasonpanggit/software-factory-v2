@@ -9,7 +9,8 @@ The current v0.2 milestone adds a controlled, one-GitHub.com-repository design a
 ## Milestones
 
 - ✅ **v0.1 — Local Factory Proof** — Phases 1–3 completed; evidence retained below.
-- 🚧 **v0.2 — Controlled Multi-Host Proof** — Phases 4–6 planned; Phase 6 remains conditional on blockers and separate authorization.
+- ✅ **v0.2 — Controlled Multi-Host Proof** — Phases 4–6 completed (Phase 6 passed, qualified). Closed with HOST-01, HOST-02 and INTAKE-01 carried forward as unmet.
+- 🚧 **v0.3 — Durable Intake and Controller Safety** — Phases 7–9 planned; scoped to INTAKE-01 and HOST-02. HOST-01 is deferred. Phase 7 is design only; Phase 8 needs explicit Gate A; Phase 9 is conditional on a separate Gate B.
 
 ## v0.1 — Local Factory Proof
 
@@ -30,6 +31,12 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 4: Design & Readiness** - Resolve or explicitly disposition cross-host design questions and produce reviewable Spec Kit planning plus a readiness proposal; no implementation or live activity.
 - [x] **Phase 5: Offline Fixture Slice** - Offline implementation and verification passed; the legacy regression remains UNKNOWN/unrun and is deferred to Phase 6.
 - [x] **Phase 6: Optional Controlled Live Proof** - Passed (qualified) on 2026-12-28: one operator-nominated issue completed on the same-Mac runner under a separate exact Gate B, with independent re-review; HOST-01, HOST-02 and INTAKE-01 remain unaccepted.
+
+## v0.3 — Durable Intake and Controller Safety
+
+- [ ] **Phase 7: Design & Readiness** - Turn the Phase 04 intake and controller decisions into a reviewable v0.3 design, Spec Kit specification and tasks, and a readiness proposal; no implementation or live activity.
+- [ ] **Phase 8: Offline Intake and Controller-Safety Slice** - Offline, fixture-based implementation and verification of durable nomination and single-controller safety; requires explicit Gate A after plan review.
+- [ ] **Phase 9: Optional Controlled Live Proof** - Conditional. One separately authorized live scenario under an exact Gate B; otherwise recorded BLOCKED, SKIP, or UNKNOWN.
 
 ## v0.1 — Local Factory Proof (Phase Details)
 
@@ -154,6 +161,44 @@ Plans:
 
 **Deferred v0.2 acceptance:** The local-first plan is supporting evidence only. HOST-01, HOST-02, and INTAKE-01 remain unmet and deferred; this phase does not close the v0.2 multi-host milestone or alter historical reports, T004 evidence, or legacy closure conditions.
 
+## v0.3 — Durable Intake and Controller Safety (Phase Details)
+
+### Phase 7: Design & Readiness
+**Goal**: The maintainer can review a bounded v0.3 design for durable nomination and single-controller safety, and know exactly which decisions and evidence are required before implementation or any live proof.
+**Depends on**: Phase 6
+**Requirements**: None — this is a planning/readiness prerequisite; INTAKE-01 and HOST-02 have a single final acceptance phase in Phase 8 (offline) with optional live evidence in Phase 9.
+**Success Criteria** (what must be TRUE):
+  1. The maintainer can review a Spec Kit specification and sequenced tasks for INTAKE-01 and HOST-02 that build on the Phase 04 decisions (the `/factory run` comment trigger, eligibility re-check before each protected effect) and the Phase 06 local proof, with offline implementation and optional live proof clearly separated.
+  2. A reviewable decision record resolves or explicitly marks unresolved: durable nomination storage and deduplication, request/actor provenance, controller exclusivity, the external-effect fence, ambiguous-effect handling, bounded concurrency and recovery, and state genesis/divergence. Anything that depends on a second host is marked as such and not claimed.
+  3. The design states which existing code it extends (for example the maintainer-intake admission and the nominated runner) and which behaviors it must not change.
+  4. The readiness proposal lists the evidence needed to accept INTAKE-01 and HOST-02, keeps HOST-01 deferred, and states that plan review alone authorizes neither Gate A nor Gate B.
+**Plans**: 0/0 — not yet planned
+**Artifacts**: Reviewable Spec Kit specification/tasks and a Phase 7 readiness proposal; no product-code changes or live actions.
+
+### Phase 8: Offline Intake and Controller-Safety Slice
+**Goal**: A maintainer nomination and the controller's claim and recovery behavior are proven offline against fixtures, so INTAKE-01 and HOST-02 can be accepted on offline evidence for the local controller, within stated limits.
+**Depends on**: Phase 7
+**Execution gate (A)**: Offline only. Requires explicit maintainer approval for local implementation and offline tests after plan review. Gate A permits no model call, sandbox write, GitHub change, Actions run, or merge.
+**Requirements**: INTAKE-01, HOST-02
+**Success Criteria** (what must be TRUE) *(provisional; Phase 7 may refine)*:
+  1. Duplicate or concurrent nominations do not create duplicate jobs; an edited nomination is invalidated; labels never grant authority; uncertain permission fails closed.
+  2. A competing controller defers without dispatching model work or changing job, PR, check, or merge state; an ambiguous effect is never blindly replayed.
+  3. Stale revisions, late writes, and divergence are quarantined or refused, and a failed job does not stop unrelated jobs.
+  4. The existing offline suite (661 tests) and v0.1/v0.2 behavior still pass; local fakes are reported as offline evidence and not as proof of GitHub or Actions guarantees.
+**Plans**: 0/0 — not yet planned
+**UI hint**: yes
+
+### Phase 9: Optional Controlled Live Proof
+**Goal**: If separately authorized, one live scenario demonstrates the nomination and controller behavior on the real target; otherwise the result is recorded accurately as not run.
+**Depends on**: Phase 8
+**Execution gate (B)**: Separate exact approval defining the target, identities, models, permissions, usage bound, triggers, and permitted effects. Phase 8 or earlier grants do not carry over.
+**Requirements**: None — live evidence supplements the Phase 8 acceptance and does not replace it.
+**Success Criteria** (what must be TRUE):
+  1. Every live scenario reports PASS, FAIL, SKIP, or UNKNOWN; skipped or ambiguous outcomes are never reported as passes.
+  2. Without a Gate B, or with any unmet prerequisite, the scenario is recorded BLOCKED, SKIP, or UNKNOWN.
+  3. No hosted parity (HOST-01) or cross-host guarantee is claimed.
+**Plans**: 0/0 — not yet planned
+
 ## Progress
 
 **Execution Order:**
@@ -167,3 +212,6 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 4. Design & Readiness | 4/4 | Verified complete (10/10 must-haves); HOST-01/HOST-02 remain blocked pending evidence | 2026-12-23 |
 | 5. Offline Fixture Slice | 2/2 | Offline verification passed (6/6); UAT accepted (6/6). Legacy regression remains UNKNOWN/unrun and deferred to Phase 06; no live acceptance. | 2026-12-23 |
 | 6. Optional Controlled Live Proof | 2/2 | Passed (qualified) 2026-12-28: one operator-nominated live attempt (issue 31, same-Mac runner, hooks intact) completed PASS and was independently re-reviewed; verification `passed` (5/5, truth 3 qualified). HOST-01, HOST-02 and INTAKE-01 remain unaccepted | 2026-12-28 |
+| 7. Design & Readiness (v0.3) | 0/0 | Not started | - |
+| 8. Offline Intake and Controller-Safety Slice (v0.3) | 0/0 | Not started; requires explicit Gate A | - |
+| 9. Optional Controlled Live Proof (v0.3) | 0/0 | Not started; conditional on a separate Gate B | - |

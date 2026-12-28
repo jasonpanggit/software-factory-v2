@@ -48,9 +48,17 @@ A maintainer can nominate a well-scoped issue and see it carried through impleme
 - Proposed recovery uses a scheduled one-pass reconciler; confirmed dispatch failures are bounded, ambiguous delivery stays unknown until authoritative reconciliation, and wake-up grants no controller authority. Unique attempt refs, active-attempt identity, and expected head gate readiness; late PRs are quarantined.
 - Use GSD for project context, phase sequencing, and verification. Use Spec Kit for detailed feature specifications and implementation tasks; keep them at different levels rather than maintaining duplicate authoritative backlogs.
 
-## Current Milestone: v0.2 — Controlled Multi-Host Proof
+## Current Milestone: v0.3 — Durable Intake and Controller Safety
 
-Design and plan a bounded proof that extends the validated v0.1 local pipeline toward GitHub Actions-hosted execution for one GitHub.com repository, adds explicit issue nomination/intake, and reports shared state accurately in the dashboard. Preserve unresolved HOST-01 and HOST-02 as blocked until their identity/check-path and effect-fencing/recovery obligations are evidenced. The next offline implementation slice is fixture-only and requires explicit Gate A approval after plan review; any model call, sandbox write, or live GitHub/Actions validation separately requires Gate B and resolution of every applicable readiness item.
+**Goal:** Design and plan a bounded proof of durable maintainer nomination (INTAKE-01) and single-controller safety with external-effect fencing and safe recovery (HOST-02), building on the v0.2 Phase 04 design decisions and the Phase 06 local proof.
+
+**Target features:**
+- INTAKE-01: authorized, deduplicated, provenance-bound nomination with permission re-checks before each protected effect.
+- HOST-02: at most one active controller per target, with external-effect fencing, bounded concurrency, and recovery that never blindly replays ambiguous effects.
+
+**Deferred (not in this milestone):** HOST-01 (hosted pipeline parity through GitHub Actions) stays unmet and blocked until an eligible Actions publication identity and the normal required-check trigger path exist; its blocked/Deferred status is unchanged.
+
+**Boundary:** design and planning first. No product code until explicit Gate A approval after plan review; any model call, sandbox write, or live GitHub validation separately requires Gate B and its readiness items. v0.2 closed as complete with HOST-01, HOST-02 and INTAKE-01 carried forward as unmet; v0.3 does not claim them until accepted.
 
 ## Constraints
 
@@ -70,6 +78,7 @@ Design and plan a bounded proof that extends the validated v0.1 local pipeline t
 | Use GSD and Spec Kit at complementary planning levels. | GSD manages project context and phases; Spec Kit defines feature-level specifications and tasks. | — Pending |
 | Bound v0.2 to a controlled proof for one GitHub.com target, without production-readiness claims. | Keeps the milestone tied to the accepted v0.1 evidence and limits new platform assumptions. | — Accepted |
 | Treat HOST-01 and HOST-02 as blocked requirements until their explicit proof obligations are met. | A state writer or state-ref CAS does not by itself establish a compliant Actions publication path or fence in-flight external effects. | — Accepted baseline |
+| Close v0.2 with HOST-01, HOST-02 and INTAKE-01 carried forward; start v0.3 scoped to INTAKE-01 and HOST-02 and defer HOST-01. | INTAKE-01 and HOST-02 can be designed and proven offline; HOST-01 depends on external prerequisites (Actions publication identity, required-check trigger path) that do not yet exist. | — Accepted (maintainer, 2026-12-28) |
 | Keep Gate A (offline implementation) separate from Gate B (live validation). | Planning approval is not authorization for code changes, model calls, sandbox writes, or GitHub/Actions effects. | — Accepted |
 
 ## Evolution

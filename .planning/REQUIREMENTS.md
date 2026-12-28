@@ -150,7 +150,21 @@ multi-host milestone remains open.
 | INTAKE-01 | Deferred (future scope unplanned) | **Deferred (unmet)**; manual operator nomination does not demonstrate durable request provenance, deduplication, or permission revalidation |
 
 **v0.2 coverage:** 3 requirements total; 0 accepted by the local-first Phase 6
-scope; 3 deferred/unmet and awaiting future scope planning.
+scope; 3 carried forward as unmet when v0.2 closed.
+
+### v0.3 Traceability
+
+v0.2 closed with HOST-01, HOST-02 and INTAKE-01 carried forward. v0.3 takes
+INTAKE-01 and HOST-02 and defers HOST-01. Statuses below stay unmet until a
+phase's verification accepts them; Phase 7 is design only and accepts nothing.
+
+| Requirement | Phase | Status |
+|-------------|-------|--------|
+| INTAKE-01 | Phase 8 (offline); Phase 9 optional live evidence | Pending (unmet) |
+| HOST-02 | Phase 8 (offline); Phase 9 optional live evidence | Pending (unmet); the cross-host part needs a second host and is not claimable from offline fixtures |
+| HOST-01 | Deferred beyond v0.3 | **Deferred (unmet)**; blocked pending an eligible Actions publication identity and the normal required-check trigger path |
+
+**v0.3 coverage:** 3 requirements carried; 2 mapped to v0.3 phases; 1 deferred; 0 unmapped.
 
 Phase numbering continues after the completed v0.1 phases. Existing dirty Phase
 01–03 records are preserved in place and are not archived or moved.
