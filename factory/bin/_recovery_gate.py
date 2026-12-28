@@ -15,7 +15,9 @@ absent. The blocker categories are a closed set (BLOCKERS), evaluated and report
 
 - claim not held: this process does not hold the controller claim for the state root;
 - shared pause active: a shared pause record exists (it is cleared only by a successful resume, and
-  only when it names this one job and no state-loss kind);
+  only when it names this one job and no state-loss kind). It is a barrier at admission AND at each effect
+  boundary (the checkpoint refuses while any shared pause exists). If the clear fails after the transition,
+  nothing is dispatched, the authority is paused again and the attempt stays counted (remediation A, F4);
 - exclusion not established: the run lock is held by someone else or cannot be probed, or an attempt
   identity of a previous controller epoch is still unspent;
 - in-flight unconfirmed: an effect is started or unknown and no read-back was available to ask;
@@ -463,13 +465,37 @@ class RecoveryGate:
             return Decision(True, None, False, self._read_counter(job_id)["attempts"], snapshot,
                             resume_point(state["ledger"]), False, self._unknown(state))
         counted, attempts = True, reservation[0]
-        cleared = self._clear_shared_pause() if clear_shared else False
+        cleared = False
+        if clear_shared:
+            cleared = self._clear_shared_pause()
+            if not cleared:
+                # The shared pause could not be cleared: nothing is dispatched (remediation A, F4). The attempt
+                # stays counted (the transition happened); the authority is paused again so the state stays
+                # coherent and a later fresh nomination can retry, and the barrier (may_progress, the
+                # checkpoint) keeps every effect refused meanwhile.
+                self._repause(job)
+                return Decision(False, "shared pause active", True, attempts, snapshot, None, False,
+                                self._unknown(self._load(job) or state))
         after = self._load(job) or state
         point = resume_point(after["ledger"])
         if point is not None:
             dispatch[1](point)
         return Decision(True, None, counted, attempts, snapshot, point, point is not None, self._unknown(after),
                         cleared)
+
+    def _repause(self, job):
+        """Best effort: pause the authority again after a resume that could not complete. A failure here changes
+        nothing else: the unpaused job is still held back by the shared pause barrier."""
+        for _ in range(2):  # one retry when a concurrent writer moved the revision
+            try:
+                current = self._load(job)
+                if current is None or current["paused"]:
+                    return
+                self.authority.pause(job, "transition conflict", revision=current["revision"])
+                return
+            except AuthorityError as error:
+                if error.category != "stale revision":
+                    return
 
     @staticmethod
     def _unknown(state):

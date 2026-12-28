@@ -16,6 +16,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -535,6 +537,112 @@ class RecoveryTestCase(unittest.TestCase):
                         run()
                 self.assertEqual((box.executor.calls, box.raw(job)["paused"]), (calls, True))
                 self.assertFalse((box.directory / "recovery" / f"c-{job['id']}.json").exists())  # not recreated
+
+    # ---- remediation A, F4: the shared pause is a barrier ------------------------------------
+
+    def write_shared_pause(self, box, kinds=("repository-safety signal",), jobs=()):
+        path = box.directory / "controller" / "shared-pause.json"
+        path.write_text(json.dumps({"version": 1, "kinds": sorted(kinds), "at": box.clock.now,
+                                    "jobs": sorted(jobs)}))
+        path.chmod(0o600)
+        return path
+
+    def test_remediation_f4_checkpoint_refuses_at_each_effect_boundary_while_a_shared_pause_is_active(self):
+        """F4(a): the checkpoint consults the shared pause at the effect boundary, so a job whose own authority is
+        not paused (a job the pause record does not name, or one created after it) still cannot start an effect."""
+        box, job = self.setup_job("f4-checkpoint")
+        _effect_checkpoint.configure(box.store, box.provider, box.reader, fixture_allowlist_check)
+        digest = bind_digest("push", job["id"], {"label": "a"})
+        launch = bind_digest("launch", job["id"], {"label": "a"})
+        path = self.write_shared_pause(box, jobs=())  # names no job at all: only "other" jobs
+        with self.subTest("before: refused; nothing is begun"):
+            with self.assertRaises(_effect_checkpoint.CheckpointRefused) as caught:
+                _effect_checkpoint.effect_checkpoint(job, "push", digest, "before")
+            self.assertEqual(caught.exception.category, "paused")
+            self.assertEqual((box.raw(job)["ledger"], box.raw(job)["paused"]), ({}, False))
+        with self.subTest("an unreadable shared pause record fails closed"):
+            path.write_text("{not json")
+            with self.assertRaises(_effect_checkpoint.CheckpointRefused) as caught:
+                _effect_checkpoint.effect_checkpoint(job, "push", digest, "before")
+            self.assertEqual(caught.exception.category, "paused")
+            self.assertEqual(box.raw(job)["ledger"], {})
+        path.unlink()
+        with self.subTest("positive control: with no shared pause the same effect begins"):
+            self.assertEqual(_effect_checkpoint.effect_checkpoint(job, "launch", launch, "before").effect_class,
+                             "launch")
+        self.write_shared_pause(box)
+        with self.subTest("a launch boundary re-check under a shared pause leaves the launch UNKNOWN"):
+            with self.assertRaises(_effect_checkpoint.CheckpointRefused) as caught:
+                _effect_checkpoint.effect_checkpoint(job, "launch", launch, "after")
+            self.assertEqual(caught.exception.category, "paused")
+            self.assertEqual(box.raw(job)["ledger"][effect_name("launch", launch)], UNKNOWN)
+
+    def test_remediation_f4_pause_record_is_created_even_if_enumeration_fails(self):
+        """F4(b): a shared failure writes the pause record first; failing to enumerate the active jobs must not
+        prevent it (fail closed), and the failure is still reported."""
+        box, job = self.setup_job("f4-enumerate")
+        with patch.object(box.store, "active_bound_jobs", side_effect=_nomination_store.NominationStoreError("x")):
+            with self.assertRaises(ClaimError) as caught:
+                _controller_claim.report_failure(box.directory, "genesis lost", authority=box.authority,
+                                                 store=box.store, clock=box.clock)
+        self.assertEqual(caught.exception.category, "record unreadable")
+        pause = json.loads((box.directory / "controller" / "shared-pause.json").read_text())
+        self.assertEqual(pause["kinds"], ["genesis lost"])
+        self.assertFalse(_controller_claim.may_progress(box.directory, job, authority=box.authority))
+
+    def test_remediation_f4_concurrent_reports_merge_their_kinds(self):
+        """F4(c): shared pause updates are serialized and merged: a report that read the record before another
+        report wrote must not overwrite the other's kind."""
+        box, job = self.setup_job("f4-concurrent")
+        original, second = _controller_claim._read_shared_pause, {}
+
+        def report(kind):
+            try:
+                _controller_claim.report_failure(box.directory, kind, authority=box.authority, store=box.store,
+                                                 clock=box.clock)
+            except BaseException as error:  # reported to the main thread below
+                second["error"] = error
+
+        started = []
+
+        def slow_read(directory):
+            data = original(directory)
+            if not started:  # the first report has read; a second report now races it
+                started.append(True)
+                thread = threading.Thread(target=report, args=("state divergence",))
+                second["thread"] = thread
+                thread.start()
+                time.sleep(0.4)
+            return data
+
+        with patch.object(_controller_claim, "_read_shared_pause", side_effect=slow_read):
+            _controller_claim.report_failure(box.directory, "genesis lost", authority=box.authority,
+                                             store=box.store, clock=box.clock)
+            second["thread"].join(10)
+        self.assertNotIn("error", second)
+        pause = json.loads((box.directory / "controller" / "shared-pause.json").read_text())
+        self.assertEqual(pause["kinds"], ["genesis lost", "state divergence"])
+
+    def test_remediation_f4_failed_clear_prevents_dispatch(self):
+        """F4(d): when the shared pause cannot be cleared, recovery dispatches nothing; the authority is paused
+        again, the attempt stays counted and the pause record stays, so the barrier holds.
+        contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""
+        box, job = self.setup_job("f4-clear")
+        _controller_claim.report_failure(box.directory, "repository-safety signal", authority=box.authority,
+                                         store=box.store, clock=box.clock)
+        self.assertTrue(box.raw(job)["paused"])
+        before = box.gate.attempts(job)["attempts"]
+        with patch.object(box.gate, "_clear_shared_pause", return_value=False):
+            decision = self.resume(box, job, box.fresh(FIRST_COMMENT + 1))
+        self.assertEqual((decision.allowed, decision.blocker, decision.executed),
+                         (False, "shared pause active", False))
+        self.assertEqual((box.executor.calls, box.raw(job)["paused"], len(box.raw(job)["history"])), ([], True, 1))
+        self.assertTrue((box.directory / "controller" / "shared-pause.json").exists())
+        self.assertEqual(box.gate.attempts(job)["attempts"], before + 1)  # the transition happened: counted
+        with self.subTest("positive control: when the clear succeeds the resume proceeds and clears it"):
+            decision = self.resume(box, job, box.fresh(FIRST_COMMENT + 2))
+            self.assertEqual((decision.allowed, decision.cleared_shared_pause), (True, True))
+            self.assertFalse((box.directory / "controller" / "shared-pause.json").exists())
 
     def test_scenario_recovery_attempt_limit(self):
         """contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""

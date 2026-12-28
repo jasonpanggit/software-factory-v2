@@ -37,7 +37,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from _controller_claim import ClaimError, require_held
+from _controller_claim import ClaimError, held_state_root, require_held, shared_pause_state
 from _effect_fence import AttemptRegistry, FenceError
 from _nomination_authority import (CATEGORIES as AUTHORITY_CATEGORIES, CONFIRMED, PAUSE_REASONS, STARTED, UNKNOWN,
                                    AuthorityError, NominationAuthority)
@@ -201,12 +201,23 @@ def effect_checkpoint(job, effect_class, action_digest, phase="before"):
         raise CheckpointRefused("unconfigured")
     authority = _CONTEXT.authority
     name = effect_name(effect_class, action_digest)
+    # The shared pause (DR-08, AC-309) is a barrier at EACH effect boundary, not only at admission (remediation
+    # A, F4): while any shared pause record exists (or cannot be read) no effect begins, whichever jobs the
+    # record names, consistent with `may_progress`. `confirm` only records an outcome that already happened
+    # (ledger only, no dispatch) and stays allowed so a verified effect is never left unrecorded.
+    paused_shared = phase != "confirm" and shared_pause_state(held_state_root()) is not None
+    if paused_shared and phase == "before":
+        raise CheckpointRefused("paused")
     try:
         state = authority.load(job)
         if phase == "confirm":
             authority.confirm_effect(job, name, revision=state["revision"])
             return None
         if phase == "after":
+            if paused_shared:
+                if state["ledger"].get(name) == STARTED:
+                    authority.mark_unknown(job, name, revision=state["revision"])  # never confirmed under a pause
+                raise CheckpointRefused("paused")
             return _after(authority, job, name, state)
         return _before(authority, job, effect_class, action_digest, name, state)
     except (AuthorityError, NominationBindingError, NominationStoreError) as error:

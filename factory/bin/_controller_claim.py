@@ -49,6 +49,7 @@ CLAIM_DIRECTORY = "controller"
 RECORD_NAME = "claim.json"
 LOCK_NAME = "claim.lock"
 SHARED_PAUSE_NAME = "shared-pause.json"
+SHARED_PAUSE_LOCK = "shared-pause.lock"
 MAX_BYTES = 4096
 CONTROLLER_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RECORD_KEYS = frozenset({"version", "repository_id", "repository", "controller_id", "epoch", "acquired_at"})
@@ -370,6 +371,16 @@ def _pause_authority(authority, job):
     return False
 
 
+def shared_pause_state(state_root):
+    """Read-only: None when no shared pause is recorded, 'active' when one is, 'unreadable' when it cannot be
+    read (an unreadable record is still a pause: fail closed). Used by the effect checkpoint (F4)."""
+    try:
+        with _Directory(state_root) as directory:
+            return None if _read_shared_pause(directory) is None else "active"
+    except ClaimError:
+        return "unreadable"
+
+
 def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
     """Classify a failure and pause by scope.
 
@@ -378,17 +389,24 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
     active nomination-bound job (store.active_bound_jobs). A shared failure needs no claim: the
     claim itself may be what was lost. An authority that cannot be paused (unreadable, a
     transition pending) is listed as unreachable; may_progress is already False for it.
-    An unlisted kind is refused as unclassified before anything is touched."""
+    An unlisted kind is refused as unclassified before anything is touched.
+
+    The shared pause record is updated under a lock and MERGED (concurrent reports never overwrite each
+    other's kinds), and it is written even when the active jobs cannot be enumerated (remediation A, F4): the
+    enumeration failure is reported after the pause exists."""
     scope = classify(kind)
     if not callable(clock) or not _int(clock()):
         raise ClaimError("invalid argument")
     if (scope == "job-local") != (job_id is not None):
         raise ClaimError("invalid argument")
+    enumeration_error = None
     try:
         active = {job["id"]: job for job in store.active_bound_jobs()}
     except NominationStoreError:
-        raise ClaimError("record unreadable") from None
+        active, enumeration_error = {}, ClaimError("record unreadable")
     if scope == "job-local":
+        if enumeration_error is not None:
+            raise enumeration_error
         if not (isinstance(job_id, str) and job_id in active):
             raise ClaimError("unknown job")
         targets = [active[job_id]]
@@ -399,16 +417,25 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
         try:
             with _Directory(state_root) as directory:
                 try:
-                    existing = _read_shared_pause(directory)
-                except ClaimError:
-                    existing = None  # an invalid record is replaced by a valid one: still paused
-                record = {"version": 1, "at": existing["at"] if existing else clock(),
-                          "kinds": sorted({*(existing["kinds"] if existing else ()), kind}),
-                          "jobs": sorted({*(existing["jobs"] if existing else ()), *active})}
-                try:
-                    write_private(directory, SHARED_PAUSE_NAME, _encode(record), replace=True)
-                except (OSError, ValidationError):
+                    lock = os.open(SHARED_PAUSE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600,
+                                   dir_fd=directory)
+                except OSError:
                     raise ClaimError("record unreadable") from None
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    try:
+                        existing = _read_shared_pause(directory)
+                    except ClaimError:
+                        existing = None  # an invalid record is replaced by a valid one: still paused
+                    record = {"version": 1, "at": existing["at"] if existing else clock(),
+                              "kinds": sorted({*(existing["kinds"] if existing else ()), kind}),
+                              "jobs": sorted({*(existing["jobs"] if existing else ()), *active})}
+                    try:
+                        write_private(directory, SHARED_PAUSE_NAME, _encode(record), replace=True)
+                    except (OSError, ValidationError):
+                        raise ClaimError("record unreadable") from None
+                finally:
+                    os.close(lock)
         except ClaimError as error:
             record_error = error  # still pause every job below, then report the failure
     paused, unreachable = [], []
@@ -416,6 +443,8 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
         (paused if _pause_authority(authority, job) else unreachable).append(job["id"])
     if record_error is not None:
         raise record_error
+    if enumeration_error is not None:
+        raise enumeration_error
     return {"scope": scope, "kind": kind, "paused": paused, "unreachable": unreachable}
 
 
