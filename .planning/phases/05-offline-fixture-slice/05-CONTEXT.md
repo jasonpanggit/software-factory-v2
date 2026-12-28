@@ -32,7 +32,7 @@ The deliverable is the offline fixture slice and its outcome reporting. Dashboar
 - **D-09:** Preserve last-known stage; stale or missing heartbeat does not imply failure/completion or permit takeover/replay.
 - **D-10:** Keep source-refresh age distinct from heartbeat age; source older than five minutes is stale even when cached heartbeat is recent.
 - Each fixture scenario in the Phase 04 specification has its own PASS/FAIL/SKIP/UNKNOWN result; unrun, ambiguous, or skipped cases are never PASS.
-- Test the v0.1 regression suite with v0.2 inactive and ensure its issue-comment routing remains unchanged.
+- Phase 05 reports the v0.1 regression-isolation scenario as UNKNOWN; it does not run the suite or route probe because this phase is offline-only. Defer that regression and route verification to separately planned Phase 06 work. Any local sandbox preflight or write requires explicit Gate B approval and applicable readiness evidence; prior v0.1 approvals do not carry over.
 
 ### the agent's Discretion
 
