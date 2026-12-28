@@ -384,6 +384,24 @@ class FakeFence:
         return authorizer
 
 
+class FakeEffectExecutor:
+    """A FAKE effect executor for the resume contract (plan 08-07). contract only (fake executor); real
+    cmd_publish re-entry not changed (P8-D2). Given a resume point it only COUNTS the effect classes it
+    would run from that point on; it dispatches, pushes and calls nothing."""
+
+    ORDER = ("launch", "push", "pr_create", "check_status", "merge")
+
+    def __init__(self):
+        self.calls = []
+        self.counts = {name: 0 for name in self.ORDER}
+
+    def __call__(self, resume_point):
+        self.calls.append(resume_point)
+        for name in self.ORDER[self.ORDER.index(resume_point):]:
+            self.counts[name] += 1
+        return resume_point
+
+
 def ensure_claim(state_root, clock=None, *, controller_id=FIXTURE_CONTROLLER):
     """Make THIS process hold the controller claim for `state_root` (the directory that holds the
     nominations/ and authority/ directories). Idempotent for the root already held. Initializes the

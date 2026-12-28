@@ -1,0 +1,440 @@
+"""Recovery gating, same-host exclusion evidence, the recovery-attempt bound and the resume contract
+(AC-305, AC-310, AC-317; D-05, D-06, D-07; DR-03, DR-11; plan 08-07).
+
+LOCAL SAME-HOST EXCLUSION ONLY. There is no cross-host guarantee, no fence mechanism exists (DR-06
+stays UNRESOLVED) and recovery across hosts is BLOCKED and not claimed. Phase 8 delivers recovery
+against fakes: it is NOT a usable production recovery path, and nothing in production calls it (P8-D1).
+Complete INTAKE-01 and HOST-02 stay unmet in v0.3.
+
+Resume is a contract only (fake executor); real cmd_publish re-entry not changed (P8-D2). `resume`
+computes the last-confirmed resume point from the effect ledger and hands it to an injected executor;
+cmd_publish, which requires publication to be not-started, is untouched, and no real executor is called.
+
+What the gate decides. Recovery of a paused nomination-bound job is allowed only when every blocker is
+absent. The blocker categories are a closed set (BLOCKERS), evaluated and reported in this order:
+
+- claim not held: this process does not hold the controller claim for the state root;
+- shared pause active: a shared pause record exists (it is cleared only by a successful resume, and
+  only when it names this one job and no state-loss kind);
+- exclusion not established: the run lock is held by someone else or cannot be probed, or an attempt
+  identity of a previous controller epoch is still unspent;
+- in-flight unconfirmed: an effect is started or unknown and no read-back was available to ask;
+- escaped effect not terminal: an effect that may have escaped was read back as absent (or the read-back
+  was unavailable). An absent read-back is an observation at one instant and is NEVER terminal;
+- no fresh nomination: no distinct, fresh, eligible nomination was presented (restored permission alone,
+  or the original request again, is refused by the authority transition and lands here);
+- recovery limit reached: the per-job attempt bound is spent. It is reported even when every other
+  condition holds, and Phase 8 has NO reset and NO abandon (P8-D3; P-03(b) stays open).
+
+An effect is terminal only when a read-back says completed, a definitive refusal is recorded, or a
+(fake) fence reports the old path excluded. No timeout, lease, heartbeat or revision is ever an input:
+the gate consults no clock for any decision.
+
+Same-host exclusion (take_over): the replacement takes the run lock without contention (the existing
+locked_run semantics, non-blocking), then takes the claim for a new epoch through the transfer
+authorizer of plan 08-05 (the evidence is same-host exclusion: the run lock was free), then spends the
+previous epochs' attempt identities. Any failure to establish it is evidence of non-exclusion.
+
+Counted attempts. An evaluation counts toward the per-job limit only when (a) it proceeds to dispatch
+(the transition succeeded and the resume is handed to the executor), or (b) every read it made was
+available (ledger readable, every read-back determinate, claim held, run lock determinate) AND its
+evidence snapshot digest differs from the snapshot of the last counted evaluation. Repeated blocked
+polls with the same snapshot, and any evaluation with an unavailable read or without the claim, record
+a last-poll marker and are not counted. The counter persists per job in its own file.
+
+The attempt-counter files carry no genesis header and are not covered by plan 08-06's consistency check
+(limitation). No network, environment, subprocess or wall clock: the clock is injected.
+"""
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+
+from _controller_claim import CLAIM_DIRECTORY, SHARED_PAUSE_NAME, ClaimError, acquire, held_state_root, require_held
+from _effect_checkpoint import bind_digest, effect_name
+from _effect_fence import FenceDescription, FenceError, authorize_transfer, reconcile, same_host_evidence
+from _nomination_authority import CONFIRMED, STARTED, UNKNOWN, AuthorityError, NominationAuthority
+from _nomination_store import JOB_ID, NominationBindingError, NominationStoreError, gate_store
+from _validation_state import ValidationError, locked_run, open_directory, read_regular, write_private
+
+BLOCKERS = ("claim not held", "shared pause active", "exclusion not established", "in-flight unconfirmed",
+            "escaped effect not terminal", "no fresh nomination", "recovery limit reached")
+# The ledger order of a nomination-bound job's remote effects; the resume point follows the last confirmed.
+RESUME_ORDER = ("launch", "push", "pr_create", "check_status", "merge")
+STATE_KINDS = ("genesis lost", "state divergence")
+GATE_CATEGORIES = ("invalid argument", "not paused", "state unreadable", "authority refused")
+RECOVERY_DIRECTORY = "recovery"
+SHA256 = re.compile(r"[a-f0-9]{64}")
+MAX_BYTES = 4096
+COUNTER_KEYS = frozenset({"version", "attempts", "last_counted", "last_poll"})
+CONTRACT_LABEL = "contract only (fake executor); real cmd_publish re-entry not changed"
+
+
+class GateError(Exception):
+    """The gate refused a request that is not a recovery decision; only fixed categories are carried."""
+
+    def __init__(self, category, detail=None):
+        if category not in GATE_CATEGORIES:
+            category = "state unreadable"
+        super().__init__(f"recovery gate refused: {category}")
+        self.category = category
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class Decision:
+    """The outcome of one evaluation or resume. `blocker` is one of BLOCKERS, or None when allowed."""
+
+    allowed: bool
+    blocker: object = None
+    counted: bool = False
+    attempts: int = 0
+    snapshot: str = ""
+    resume_point: object = None
+    executed: bool = False
+    unknown_effects: tuple = ()
+    cleared_shared_pause: bool = False
+
+
+def _int(value):
+    return type(value) is int and value > 0
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), default=repr)
+
+
+def resume_point(ledger):
+    """The effect class a resume continues from: the one AFTER the last confirmed class in RESUME_ORDER
+    (the first class when none is confirmed; None when the last class is confirmed). Ledger names are
+    `<class>-<digest16>`; only CONFIRMED entries count. It is computed from the ledger alone."""
+    confirmed = {name.partition("-")[0] for name, status in ledger.items() if status == CONFIRMED}
+    last = max((index for index, name in enumerate(RESUME_ORDER) if name in confirmed), default=-1)
+    return RESUME_ORDER[last + 1] if last + 1 < len(RESUME_ORDER) else None
+
+
+class RecoveryGate:
+    """Recovery decisions for the nomination-bound jobs of one state root, bounded per job."""
+
+    def __init__(self, state_root, target, authority, registry, clock, *, attempt_limit):
+        if not (_int(attempt_limit) and callable(clock) and isinstance(authority, NominationAuthority)):
+            raise GateError("invalid argument")
+        self.state_root = Path(os.path.abspath(state_root))
+        self.target = target
+        self.authority = authority
+        self.registry = registry
+        self.clock = clock
+        self.attempt_limit = attempt_limit
+
+    # ---- the per-job attempt counter (its own file) ---------------------------------
+
+    @staticmethod
+    def _job_id(job):
+        job_id = job.get("id") if isinstance(job, dict) else None
+        if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id) and "nomination" in job):
+            raise GateError("invalid argument")
+        return job_id
+
+    @staticmethod
+    def _valid_counter(data):
+        return (isinstance(data, dict) and set(data) == COUNTER_KEYS and data["version"] == 1
+                and type(data["attempts"]) is int and data["attempts"] >= 0
+                and all(data[key] is None or (isinstance(data[key], str) and SHA256.fullmatch(data[key]))
+                        for key in ("last_counted", "last_poll")))
+
+    def _read_counter(self, job_id):
+        path = self.state_root / RECOVERY_DIRECTORY
+        if not path.is_dir():
+            return {"version": 1, "attempts": 0, "last_counted": None, "last_poll": None}
+        try:
+            with open_directory(path) as handle:
+                data = json.loads(read_regular(handle, f"c-{job_id}.json", MAX_BYTES, private=True))
+        except FileNotFoundError:
+            return {"version": 1, "attempts": 0, "last_counted": None, "last_poll": None}
+        except (OSError, ValueError, ValidationError):
+            raise GateError("state unreadable") from None
+        if not self._valid_counter(data):
+            raise GateError("state unreadable")
+        return data
+
+    def attempts(self, job):
+        """The persisted counter of one job (read only): attempts, last counted snapshot, last poll."""
+        return dict(self._read_counter(self._job_id(job)))
+
+    def _record(self, job_id, snapshot, *, dispatch, available):
+        """Persist one evaluation. Returns (counted, attempts). A dispatch always counts; a blocked
+        evaluation counts only when every read was available and the snapshot is a new one."""
+        path = self.state_root / RECOVERY_DIRECTORY
+        try:
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with open_directory(path) as handle:
+                metadata = os.fstat(handle)
+                if metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+                    raise GateError("state unreadable")
+                lock = os.open(f".c-{job_id}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=handle)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    data = self._read_counter(job_id)
+                    counted = dispatch or (available and snapshot != data["last_counted"])
+                    data["last_poll"] = snapshot
+                    if counted:
+                        data["attempts"] += 1
+                        data["last_counted"] = snapshot
+                    write_private(handle, f"c-{job_id}.json", (json.dumps(data, sort_keys=True) + "\n").encode(),
+                                  replace=True)
+                finally:
+                    os.close(lock)
+        except (OSError, ValidationError):
+            raise GateError("state unreadable") from None
+        return counted, data["attempts"]
+
+    # ---- same-host exclusion ------------------------------------------------------------
+
+    def take_over(self, controller_id, jobs, run_path):
+        """Same-host replacement: take the run lock without contention, take the claim for a new epoch
+        through the transfer authorizer (the evidence is same-host exclusion: the run lock was free),
+        then spend every previous epoch's attempt identity of the given jobs.
+
+        Returns {established, excluded, epoch, category, spent}. Any failure to establish exclusion (the
+        run lock held by a survivor or not probeable, a claim still held by another process) is
+        evidence of NON-exclusion: the claim is refused and nothing is replayed. When no prior epoch
+        exists (epoch 0) the claim has no previous holder and takes no authorizer, as in plan 08-04."""
+        for job in jobs:
+            self._job_id(job)
+        try:
+            with locked_run(run_path, nonblocking=True):
+                return self._take(controller_id, jobs, True)
+        except (ValidationError, OSError) as error:
+            excluded = False if isinstance(getattr(error, "__cause__", None), BlockingIOError) else None
+        return self._take(controller_id, jobs, excluded)
+
+    def _take(self, controller_id, jobs, excluded):
+        def authorizer(previous, _controller_id):
+            return authorize_transfer(same_host_evidence(previous["epoch"], excluded), previous).granted is True
+
+        try:
+            claim = acquire(self.state_root, self.target, controller_id, clock=self.clock, authorizer=authorizer)
+        except ClaimError as error:
+            return {"established": False, "excluded": excluded, "epoch": None, "category": error.category,
+                    "spent": 0}
+        spent = 0
+        try:
+            for job in jobs:
+                for epoch in range(1, claim["epoch"]):
+                    spent += self.registry.spend_epoch(job, epoch)
+        except FenceError as error:
+            return {"established": False, "excluded": excluded, "epoch": claim["epoch"],
+                    "category": error.category, "spent": spent}
+        return {"established": excluded is True, "excluded": excluded, "epoch": claim["epoch"], "category": None,
+                "spent": spent}
+
+    # ---- the shared pause record ---------------------------------------------------------
+
+    def _shared_pause(self):
+        """None when there is none, the parsed record, or 'unreadable'."""
+        try:
+            with open_directory(self.state_root / CLAIM_DIRECTORY) as handle:
+                data = json.loads(read_regular(handle, SHARED_PAUSE_NAME, MAX_BYTES, private=True))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, ValidationError):
+            return "unreadable"
+        if not (isinstance(data, dict) and isinstance(data.get("kinds"), list)
+                and isinstance(data.get("jobs"), list)):
+            return "unreadable"
+        return data
+
+    def _clear_shared_pause(self):
+        try:
+            with open_directory(self.state_root / CLAIM_DIRECTORY) as handle:
+                os.unlink(SHARED_PAUSE_NAME, dir_fd=handle)
+                os.fsync(handle)
+        except OSError:
+            return False
+        return True
+
+    # ---- evaluation and resume ----------------------------------------------------------------
+
+    def evaluate(self, job, run_path, *, event=None, read_back=None, fence=None):
+        """Decide whether recovery would be allowed now. Never dispatches and never installs anything;
+        read-backs requested through `read_back` are recorded in the ledger by the reconcile."""
+        return self._process(job, run_path, event, read_back, fence, None)
+
+    def resume(self, job, event, run_path, *, creation_lock, executor, read_back=None, fence=None):
+        """Evaluate and, only when allowed, replace the authority through the plan 08-02 transition with
+        the confirmed-in-flight predicate bound to this decision, count the attempt, clear a clearable
+        shared pause, and hand the last-confirmed resume point to the injected executor.
+
+        Contract only (fake executor); real cmd_publish re-entry not changed. No capacity or slot is
+        requested: the paused job keeps its own slot (P-05), and resume never calls the store's admit."""
+        if not callable(executor):
+            raise GateError("invalid argument")
+        return self._process(job, run_path, event, read_back, fence, (creation_lock, executor))
+
+    def _process(self, job, run_path, event, read_back, fence, dispatch):
+        job_id = self._job_id(job)
+        if event is not None and not isinstance(event, dict):
+            raise GateError("invalid argument")
+        if read_back is not None and not callable(read_back):
+            raise GateError("invalid argument")
+        counter = self._read_counter(job_id)
+        if counter["attempts"] >= self.attempt_limit:
+            return Decision(False, "recovery limit reached", False, counter["attempts"])
+        stack = ExitStack()
+        try:
+            stack.enter_context(locked_run(run_path, nonblocking=True))
+            lock = "free"
+        except (ValidationError, OSError) as error:
+            lock = "contended" if isinstance(getattr(error, "__cause__", None), BlockingIOError) else "unavailable"
+        with stack:
+            return self._inner(job, job_id, event, read_back, fence, dispatch, lock)
+
+    def _inner(self, job, job_id, event, read_back, fence, dispatch, lock):
+        blockers, available = set(), True
+        parts = {"job": job_id, "lock": lock, "fresh": event is not None, "readbacks": {}}
+        claim = None
+        if held_state_root() == str(self.state_root):
+            try:
+                claim = require_held()
+            except ClaimError:
+                claim = None
+        if claim is None:
+            blockers.add("claim not held")
+            available = False
+        else:
+            parts["epoch"] = claim["epoch"]
+        shared = self._shared_pause()
+        clear_shared = False
+        if shared is not None:
+            parts["shared"] = True
+            clearable = (shared != "unreadable" and shared["jobs"] == [job_id]
+                         and not any(kind in STATE_KINDS for kind in shared["kinds"]))
+            if clearable:
+                clear_shared = True
+            else:
+                blockers.add("shared pause active")
+                available = available and shared != "unreadable"
+        if lock != "free":
+            blockers.add("exclusion not established")
+            available = available and lock == "contended"
+        if claim is not None:
+            try:
+                identities = self.registry._peek(job)["identities"]
+            except FenceError:
+                blockers.add("exclusion not established")
+                available = False
+            else:
+                unspent = any(not item["spent"] and item["epoch"] < claim["epoch"] for item in identities.values())
+                parts["unspent_previous"] = unspent
+                if unspent:
+                    blockers.add("exclusion not established")
+        state = self._load(job)
+        if state is None:
+            blockers.add("in-flight unconfirmed")
+            available = False
+        else:
+            if not state["paused"]:
+                raise GateError("not paused")
+            fenced = (claim is not None and isinstance(fence, FenceDescription) and fence.excluded is True
+                      and claim["epoch"] > 1 and fence.epoch == claim["epoch"] - 1)
+            for name in sorted(n for n, s in state["ledger"].items() if s in (STARTED, UNKNOWN)):
+                if fenced:
+                    continue  # the old path is reported excluded (a fake fence in Phase 8): terminal
+                if read_back is None or claim is None:
+                    blockers.add("in-flight unconfirmed")
+                    available = False
+                    continue
+                try:
+                    result = reconcile(self.authority, job, name, read_back, clock=self.clock)
+                except FenceError:
+                    blockers.add("in-flight unconfirmed")
+                    available = False
+                    continue
+                parts["readbacks"][name] = result["observed"]
+                if result["status"] not in (CONFIRMED, "refused"):
+                    blockers.add("escaped effect not terminal")
+                    available = available and result["observed"] != "unavailable"
+            state = self._load(job) or state
+            parts["ledger"] = dict(sorted(state["ledger"].items()))
+        if event is None:
+            blockers.add("no fresh nomination")
+        decision_blocker = min(blockers, key=BLOCKERS.index) if blockers else None
+        if decision_blocker is None and dispatch is not None:
+            decision_blocker = self._install(job, state, event, dispatch[0], parts)
+        snapshot = hashlib.sha256(_canonical(parts).encode()).hexdigest()
+        if decision_blocker is not None:
+            counted, attempts = self._record(job_id, snapshot, dispatch=False, available=available)
+            return Decision(False, decision_blocker, counted, attempts, snapshot)
+        if dispatch is None:
+            self._record(job_id, snapshot, dispatch=False, available=False)
+            return Decision(True, None, False, self._read_counter(job_id)["attempts"], snapshot,
+                            resume_point(state["ledger"]), False, self._unknown(state))
+        counted, attempts = self._record(job_id, snapshot, dispatch=True, available=True)
+        cleared = self._clear_shared_pause() if clear_shared else False
+        after = self._load(job) or state
+        point = resume_point(after["ledger"])
+        if point is not None:
+            dispatch[1](point)
+        return Decision(True, None, counted, attempts, snapshot, point, point is not None, self._unknown(after),
+                        cleared)
+
+    @staticmethod
+    def _unknown(state):
+        return tuple(sorted(name for name, status in state["ledger"].items() if status == UNKNOWN))
+
+    def _load(self, job):
+        try:
+            return self.authority.load(job)
+        except (AuthorityError, NominationBindingError, NominationStoreError):
+            return None
+
+    def _install(self, job, state, event, creation_lock, parts):
+        """The authority transition, with the confirmed-in-flight predicate bound to THIS decision (it is
+        true only for this job at the revision the decision was made on). A refusal for the nomination
+        (not distinct, consumed, not eligible) is the blocker 'no fresh nomination'."""
+        revision = state["revision"]
+
+        def confirmed():
+            current = self._load(job)
+            return current is not None and current["revision"] == revision and current["paused"] is True
+
+        try:
+            self.authority.supersede_and_install(job, event, revision=revision, creation_lock=creation_lock,
+                                                 in_flight_confirmed=confirmed)
+        except AuthorityError as error:
+            if error.category in ("invalid resume nomination", "consumed identity"):
+                parts["fresh"] = False
+                return "no fresh nomination"
+            if error.category == "in-flight unconfirmed":
+                return "in-flight unconfirmed"
+            raise GateError("authority refused", error.category) from None
+        except (NominationStoreError, NominationBindingError):
+            raise GateError("authority refused", "authority unreadable") from None
+        return None
+
+
+def record_merge_read_back(job, repository, recorded, observed, *, clock):
+    """Record an interrupted-merge read-back result in the effect ledger through the plan 08-05
+    reconcile, for a nomination-bound job only (the runner calls this and nothing else here).
+
+    `observed` is 'completed' (the merge was verified or acknowledged), 'refused' or anything else (the
+    result is then recorded as unavailable: the runner cannot tell a definitive absence from an
+    unavailable read, and both leave the effect UNKNOWN). Returns the reconcile result, or None when the
+    merge effect is not started or unknown in the ledger (nothing to reconcile). Raises FenceError when
+    the claim is not held or the ledger cannot be updated: the caller must not replay."""
+    name = effect_name("merge", bind_digest("merge", job["id"], {
+        "pr": recorded["merge_pr"], "head": recorded["head"], "repository": repository,
+        "method": recorded["merge_method"]}))
+    answer = observed if observed in ("completed", "refused") else "unavailable"
+    authority = NominationAuthority(gate_store(), None, None, None)  # the ledger hooks never use a provider
+    try:
+        return reconcile(authority, job, name, lambda effect: answer, clock=clock)
+    except FenceError as error:
+        if error.category == "nothing to reconcile":
+            return None
+        raise

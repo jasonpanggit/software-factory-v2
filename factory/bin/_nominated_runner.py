@@ -989,7 +989,26 @@ def _reconcile_interrupted_merge(path, root, run, grant, reader, read_merge, rec
         run["merge_recovery"]["initial_result"] = prior["result"]
     save_run(path, run)
     _publish(path, root, run, report_error)
+    _record_merge_ledger(job, run["repository"], recorded, acknowledged or verified is not None)
     return acknowledged or verified is not None
+
+
+def _record_merge_ledger(job, repository, recorded, confirmed):
+    """Nomination-bound jobs only (plan 08-07): record the interrupted-merge read-back result in the
+    effect ledger through the reconcile of the effect fence. A job without the marker is a no-op and
+    never imports a Phase 8 module. Runs after the run record is saved, so a failure here leaves the
+    run state as it was and refuses with an instruction not to replay."""
+    if not isinstance(job, dict) or "nomination" not in job:
+        return
+    from _effect_fence import FenceError
+    from _recovery_gate import record_merge_read_back
+
+    try:
+        record_merge_read_back(job, repository, recorded, "completed" if confirmed else "unavailable",
+                               clock=lambda: int(time.time()))
+    except FenceError as error:
+        raise ValidationError(f"could not record the merge read-back in the effect ledger ({error.category}); "
+                              "do not replay") from None
 
 
 def drive(path, root, operation_executor, context_reader=context, *, observer=observe_checkpoint,
