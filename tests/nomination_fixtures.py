@@ -29,6 +29,7 @@ import _nominated_executor as executor
 import _nomination_authority
 import _nomination_store
 from _config import load_config, nominated_policy
+from _effect_fence import FenceDescription, fence_evidence, transfer_authorizer
 from _intake_admission import REVISION
 from _nomination_provenance import validate_event
 from _nomination_store import Limits, NominationStore
@@ -329,6 +330,27 @@ FIXTURE_CONTROLLER = "fixture-controller-1"
 def fixture_authorizer(previous, controller_id):
     """The transfer authorizer fixtures use when a state root was claimed before (a restart)."""
     return True
+
+
+class FakeFence:
+    """A FAKE fence observation (plan 08-05). It reports whether the old path is excluded as True,
+    False or unknown (None) and records every epoch it was asked about. It is not a fence: DR-06
+    is UNRESOLVED and no real mechanism exists."""
+
+    def __init__(self, excluded=None):
+        self.excluded = excluded
+        self.asked = []
+
+    def describe(self, previous):
+        self.asked.append(previous["epoch"])
+        return FenceDescription(epoch=previous["epoch"], excluded=self.excluded)
+
+    def authorizer(self):
+        """The authorizer a caller hands to the claim: it consults this fake with the very record
+        the claim is replacing, then applies the plan's authorize_transfer rule."""
+        def authorizer(previous, controller_id):
+            return transfer_authorizer(fence_evidence(self.describe(previous)))(previous, controller_id)
+        return authorizer
 
 
 def ensure_claim(state_root, clock=None, *, controller_id=FIXTURE_CONTROLLER):

@@ -359,6 +359,23 @@ class NominationAuthority:
     def refuse_effect(self, job, effect, *, revision):
         return self._settle(job, effect, revision, (NOT_STARTED, REFUSED), REFUSED, "effect not refusable")
 
+    def reconcile_effect(self, job, effect, outcome, *, revision):
+        """The ledger hook of plan 08-05's read-back reconciliation (see _effect_fence.reconcile).
+
+        Only an effect that is STARTED or UNKNOWN can be reconciled. confirmed and refused settle it;
+        unknown keeps it UNKNOWN (an UNKNOWN effect stays exactly as it is, with no revision change).
+        Nothing is replayed, cancelled or begun here, and no timeout or restart reaches this method."""
+        targets = {"confirmed": CONFIRMED, "refused": REFUSED, "unknown": UNKNOWN}
+        if outcome not in targets:
+            raise AuthorityError("invalid effect")
+        effect = self._effect(effect)
+        state = self._active_state(job)
+        if state["revision"] != revision:
+            raise AuthorityError("stale revision")
+        if outcome == "unknown" and state["ledger"].get(effect, NOT_STARTED) == UNKNOWN:
+            return state
+        return self._settle(job, effect, revision, (STARTED, UNKNOWN), targets[outcome], "effect not started")
+
     # ---- the atomic authority transition ----------------------------------------
 
     def supersede_and_install(self, job, event, *, revision, creation_lock, in_flight_confirmed):
