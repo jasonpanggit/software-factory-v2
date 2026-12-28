@@ -44,6 +44,13 @@ evidence snapshot digest differs from the snapshot of the last counted evaluatio
 polls with the same snapshot, and any evaluation with an unavailable read or without the claim, record
 a last-poll marker and are not counted. The counter persists per job in its own file.
 
+Durable accounting (remediation A, F7): an attempt that proceeds to dispatch is RESERVED in the counter before the new
+authority is installed (record, then act), so a crash between the two leaves it counted; only a clean refusal of
+the transition, which changed nothing, releases that reservation. A `c-<job>.started` history marker is written
+before the first counter, so a counter file that goes missing is refused ('state unreadable'), never read as
+zero. The counter is also cross-checked against the authority's own history (every installed resume was reserved
+first), which covers a deleted recovery directory. A job that never had a record starts at zero.
+
 The attempt-counter files carry no genesis header and are not covered by plan 08-06's consistency check
 (limitation). No network, environment, subprocess or wall clock: the clock is injected.
 """
@@ -150,27 +157,46 @@ class RecoveryGate:
                         for key in ("last_counted", "last_poll")))
 
     def _read_counter(self, job_id):
+        zero = {"version": 1, "attempts": 0, "last_counted": None, "last_poll": None}
         path = self.state_root / RECOVERY_DIRECTORY
         if not path.is_dir():
-            return {"version": 1, "attempts": 0, "last_counted": None, "last_poll": None}
+            return zero
         try:
             with open_directory(path) as handle:
-                data = json.loads(read_regular(handle, f"c-{job_id}.json", MAX_BYTES, private=True))
-        except FileNotFoundError:
-            return {"version": 1, "attempts": 0, "last_counted": None, "last_poll": None}
+                try:
+                    data = json.loads(read_regular(handle, f"c-{job_id}.json", MAX_BYTES, private=True))
+                except FileNotFoundError:
+                    # A counter that was never written is zero; one that WAS written (its history marker
+                    # exists) and is now missing is lost accounting, never a reset (remediation A, F7).
+                    try:
+                        os.stat(f"c-{job_id}.started", dir_fd=handle, follow_symlinks=False)
+                    except FileNotFoundError:
+                        return zero
+                    raise GateError("state unreadable") from None
         except (OSError, ValueError, ValidationError):
             raise GateError("state unreadable") from None
         if not self._valid_counter(data):
             raise GateError("state unreadable")
         return data
 
+    def _checked_counter(self, job_id, job):
+        """The counter, cross-checked against the authority's own history: every installed resume was reserved
+        in the counter first, so fewer counted attempts than recorded resumes means the counter was lost or
+        rolled back (including a deleted recovery directory, which takes its history marker with it)."""
+        counter = self._read_counter(job_id)
+        state = self._load(job)
+        if state is not None and counter["attempts"] < len(state["history"]):
+            raise GateError("state unreadable")
+        return counter
+
     def attempts(self, job):
         """The persisted counter of one job (read only): attempts, last counted snapshot, last poll."""
-        return dict(self._read_counter(self._job_id(job)))
+        return dict(self._checked_counter(self._job_id(job), job))
 
-    def _record(self, job_id, snapshot, *, dispatch, available):
-        """Persist one evaluation. Returns (counted, attempts). A dispatch always counts; a blocked
-        evaluation counts only when every read was available and the snapshot is a new one."""
+    def _update(self, job_id, change):
+        """Apply `change(data)` to the job's counter under its lock and persist it; returns change's result.
+        The history marker is written before the counter, so a counter file that later goes missing is
+        detected rather than read as zero."""
         path = self.state_root / RECOVERY_DIRECTORY
         try:
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -182,18 +208,52 @@ class RecoveryGate:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     data = self._read_counter(job_id)
-                    counted = dispatch or (available and snapshot != data["last_counted"])
-                    data["last_poll"] = snapshot
-                    if counted:
-                        data["attempts"] += 1
-                        data["last_counted"] = snapshot
+                    result = change(data)
+                    try:
+                        write_private(handle, f"c-{job_id}.started", b"1\n", replace=False)
+                    except FileExistsError:
+                        pass
                     write_private(handle, f"c-{job_id}.json", (json.dumps(data, sort_keys=True) + "\n").encode(),
                                   replace=True)
                 finally:
                     os.close(lock)
         except (OSError, ValidationError):
             raise GateError("state unreadable") from None
-        return counted, data["attempts"]
+        return result
+
+    def _record(self, job_id, snapshot, *, dispatch, available):
+        """Persist one evaluation. Returns (counted, attempts). A dispatch always counts; a blocked
+        evaluation counts only when every read was available and the snapshot is a new one."""
+        def change(data):
+            counted = dispatch or (available and snapshot != data["last_counted"])
+            data["last_poll"] = snapshot
+            if counted:
+                data["attempts"] += 1
+                data["last_counted"] = snapshot
+            return counted, data["attempts"]
+
+        return self._update(job_id, change)
+
+    def _reserve(self, job_id, snapshot):
+        """Record the attempt durably BEFORE the new authority is installed (record, then act). Returns the
+        new attempt count and the counter as it was, so a transition that provably changed nothing can
+        release exactly this reservation."""
+        def change(data):
+            prior = dict(data)
+            data["attempts"] += 1
+            data["last_counted"] = data["last_poll"] = snapshot
+            return data["attempts"], prior
+
+        return self._update(job_id, change)
+
+    def _release(self, job_id, snapshot, prior):
+        """Undo one reservation, only when it is still the latest one (a clean refusal of the transition, which
+        changed nothing). Anything else (a crash, an unknown failure) leaves the attempt counted."""
+        def change(data):
+            if data["attempts"] == prior["attempts"] + 1 and data["last_counted"] == snapshot:
+                data.update(prior)
+
+        self._update(job_id, change)
 
     # ---- same-host exclusion ------------------------------------------------------------
 
@@ -294,7 +354,7 @@ class RecoveryGate:
             raise GateError("invalid argument")
         if read_back is not None and not callable(read_back):
             raise GateError("invalid argument")
-        counter = self._read_counter(job_id)
+        counter = self._checked_counter(job_id, job)
         if counter["attempts"] >= self.attempt_limit:
             return Decision(False, "recovery limit reached", False, counter["attempts"])
         stack = ExitStack()
@@ -382,9 +442,18 @@ class RecoveryGate:
         if event is None:
             blockers.add("no fresh nomination")
         decision_blocker = min(blockers, key=BLOCKERS.index) if blockers else None
+        digest = lambda: hashlib.sha256(_canonical(parts).encode()).hexdigest()  # noqa: E731
+        snapshot = digest()
+        reservation = None
         if decision_blocker is None and dispatch is not None:
+            # Record, then act (remediation A, F7): the attempt is durable BEFORE the authority is installed,
+            # so a crash or failure between the two leaves it counted. Only a clean refusal of the transition
+            # (it changed nothing) releases exactly this reservation.
+            reservation = self._reserve(job_id, snapshot)
             decision_blocker = self._install(job, state, event, dispatch[0], parts)
-        snapshot = hashlib.sha256(_canonical(parts).encode()).hexdigest()
+            if decision_blocker is not None:
+                self._release(job_id, snapshot, reservation[1])
+                snapshot = digest()
         if decision_blocker is not None:
             counted, attempts = self._record(job_id, snapshot, dispatch=False, available=available)
             return Decision(False, decision_blocker, counted, attempts, snapshot, None, False,
@@ -393,7 +462,7 @@ class RecoveryGate:
             self._record(job_id, snapshot, dispatch=False, available=False)
             return Decision(True, None, False, self._read_counter(job_id)["attempts"], snapshot,
                             resume_point(state["ledger"]), False, self._unknown(state))
-        counted, attempts = self._record(job_id, snapshot, dispatch=True, available=True)
+        counted, attempts = True, reservation[0]
         cleared = self._clear_shared_pause() if clear_shared else False
         after = self._load(job) or state
         point = resume_point(after["ledger"])

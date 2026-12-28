@@ -477,6 +477,65 @@ class RecoveryTestCase(unittest.TestCase):
             self.assertEqual((decision.allowed, decision.blocker), (False, "exclusion not established"))
             self.assertEqual((failing_box.executor.calls, failing_box.raw(failing_job)["paused"]), ([], True))
 
+    def test_remediation_f7_recovery_accounting_is_durable_and_never_resets(self):
+        """Remediation A, F7: the attempt is reserved durably BEFORE the new authority is installed (record, then
+        act), and a missing counter fails closed when the job has any recovery history; it never resets to zero.
+        contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""
+        with self.subTest("a failure between the reservation and the install leaves the attempt counted"):
+            box, job = self.setup_job("f7-reserve")
+            self.pause(box, job)
+            with patch.object(box.authority, "supersede_and_install", side_effect=RuntimeError("crash")):
+                with self.assertRaises(RuntimeError):
+                    self.resume(box, job, box.fresh(FIRST_COMMENT + 1))
+            self.assertEqual(box.gate.attempts(job)["attempts"], 1)
+            self.assertEqual((box.executor.calls, box.raw(job)["paused"], len(box.raw(job)["history"])),
+                             ([], True, 0))  # nothing installed, nothing dispatched
+        with self.subTest("a clean refusal of the transition (the original request again) counts nothing extra"):
+            box, job = self.setup_job("f7-clean")
+            self.pause(box, job)
+            decision = self.resume(box, job, created_event(FIRST_COMMENT))
+            self.assertEqual((decision.allowed, decision.blocker, box.gate.attempts(job)["attempts"]),
+                             (False, "no fresh nomination", 1 if decision.counted else 0))
+        with self.subTest("a job that never had a recovery record starts at zero (positive control)"):
+            box, job = self.setup_job("f7-new")
+            self.assertEqual(box.gate.attempts(job)["attempts"], 0)
+        with self.subTest("counted blocked evaluations only (no resume was ever installed): a deleted counter is "
+                          "still never a reset to zero"):
+            box, job = self.setup_job("f7-blocked-only")
+            self.begin(box, job, "push")
+            self.pause(box, job)
+            decision = self.resume(box, job, box.fresh(FIRST_COMMENT + 1), read_back=ReadBack("absent"))
+            self.assertEqual((decision.blocker, decision.counted, box.gate.attempts(job)["attempts"]),
+                             ("escaped effect not terminal", True, 1))
+            self.assertEqual(len(box.raw(job)["history"]), 0)
+            (box.directory / "recovery" / f"c-{job['id']}.json").unlink()
+            with self.assertRaises(GateError) as refused:
+                box.gate.attempts(job)
+            self.assertEqual(refused.exception.category, "state unreadable")
+            with self.assertRaises(GateError):
+                box.gate.evaluate(job, box.run_path, event=box.fresh(FIRST_COMMENT + 2), read_back=ReadBack("absent"))
+        for label, damage in (("the counter file deleted", lambda box, job: (
+                box.directory / "recovery" / f"c-{job['id']}.json").unlink()),
+                              ("the whole recovery directory deleted", lambda box, job: __import__("shutil").rmtree(
+                                  box.directory / "recovery"))):
+            with self.subTest(label):
+                box, job = self.setup_job(f"f7-{len(label)}")
+                self.pause(box, job)
+                self.assertTrue(self.resume(box, job, box.fresh(FIRST_COMMENT + 1)).allowed)  # one real attempt
+                self.assertEqual(box.gate.attempts(job)["attempts"], 1)
+                damage(box, job)
+                self.pause(box, job)
+                calls = list(box.executor.calls)
+                with self.assertRaises(GateError) as refused:
+                    box.gate.attempts(job)
+                self.assertEqual(refused.exception.category, "state unreadable")  # never a silent zero
+                for run in (lambda: self.resume(box, job, box.fresh(FIRST_COMMENT + 2)),
+                            lambda: box.gate.evaluate(job, box.run_path, event=box.fresh(FIRST_COMMENT + 3))):
+                    with self.assertRaises(GateError):
+                        run()
+                self.assertEqual((box.executor.calls, box.raw(job)["paused"]), (calls, True))
+                self.assertFalse((box.directory / "recovery" / f"c-{job['id']}.json").exists())  # not recreated
+
     def test_scenario_recovery_attempt_limit(self):
         """contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""
         limit = FixtureLimits.recovery_attempts_per_job
