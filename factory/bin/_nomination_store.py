@@ -35,7 +35,9 @@ ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE = "ADMITTED", "QUEUED", "RESUME", "I
 ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID = "admitted-unpublished", "closed-unpublished", "INVALID"
 DISPOSITIONS = (ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE, ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID)
 NON_FINAL = (QUEUED, ADMITTED_UNPUBLISHED)
-AUDIT_CATEGORIES = CATEGORIES + ("tombstone ceiling",)
+TRANSITION = "authority transition"
+AUDIT_CATEGORIES = CATEGORIES + ("tombstone ceiling", TRANSITION)
+TRANSITION_KEYS = frozenset({"seq", "at", "category", "from_key", "from_author", "to_key", "to_author"})
 BOUND_KEYS = ("repository_id", "issue", "comment_id", "author_id", "body", "event_type", "created_at",
               "eligibility")
 TOMBSTONE_KEYS = frozenset({"version", "key", "repository_id", "issue", "comment_id", "created_at",
@@ -47,6 +49,14 @@ LIMIT_FIELDS = ("window_seconds", "skew_margin_seconds", "retention_seconds", "t
 
 class NominationStoreError(Exception):
     """The store cannot be trusted or used; fail closed with a fixed message."""
+
+
+class NominationLockError(NominationStoreError):
+    """The caller did not prove it holds the creation lock (a caller error, never a data conflict)."""
+
+
+class NominationConsumed(NominationStoreError):
+    """The nomination identity already holds an entry, so it cannot be used again."""
 
 
 class NominationRefused(Exception):
@@ -139,6 +149,17 @@ def _valid_record(record, name):
     return True
 
 
+def _valid_audit_item(item):
+    if not (isinstance(item, dict) and _int(item.get("seq")) and _int(item.get("at"))
+            and item.get("category") in AUDIT_CATEGORIES):
+        return False
+    if item["category"] == TRANSITION:
+        return (set(item) == TRANSITION_KEYS and all(isinstance(item[k], str) and KEY.fullmatch(item[k])
+                                                    for k in ("from_key", "to_key"))
+                and _int(item["from_author"]) and _int(item["to_author"]))
+    return set(item) == {"seq", "at", "category"}
+
+
 class NominationStore:
     """The durable nomination, tombstone and audit store for one factory checkout."""
 
@@ -175,22 +196,22 @@ class NominationStore:
             held = os.fstat(handle.fileno())
             current = os.stat(self._lock_path, follow_symlinks=False)
             if not (stat.S_ISREG(held.st_mode) and (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)):
-                raise NominationStoreError("creation lock is not held")
+                raise NominationLockError("creation lock is not held")
             probe = os.open(self._lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 pass
             else:
-                raise NominationStoreError("creation lock is not held")
+                raise NominationLockError("creation lock is not held")
             finally:
                 os.close(probe)
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise NominationStoreError("creation lock is not held by this caller") from None
+                raise NominationLockError("creation lock is not held by this caller") from None
         except (OSError, ValueError, AttributeError, TypeError) as exc:
-            raise NominationStoreError("creation lock is not held") from exc
+            raise NominationLockError("creation lock is not held") from exc
 
     # ---- record files --------------------------------------------------------
 
@@ -250,7 +271,7 @@ class NominationStore:
                 or created - now > self.limits.skew_margin_seconds:
             self._refuse("stale")
 
-    def _write_new(self, directory, entries, nomination, disposition, *, resume=False):
+    def _write_new(self, directory, entries, nomination, disposition, *, resume=False, job_id=None):
         limit = self.limits.tombstone_ceiling if resume else (
             self.limits.tombstone_ceiling - self.limits.resume_headroom)
         if len(entries) >= limit:
@@ -258,7 +279,7 @@ class NominationStore:
         now = self._now()
         record = {"version": 1, "key": nomination.key, "repository_id": nomination.repository_id,
                   "issue": nomination.issue, "comment_id": nomination.comment_id,
-                  "created_at": nomination.created_at, "disposition": disposition, "job_id": None,
+                  "created_at": nomination.created_at, "disposition": disposition, "job_id": job_id,
                   "digest": nomination.digest, "seq": max((e["seq"] for e in entries.values()), default=0) + 1,
                   "terminal_at": now if disposition == IGNORED_DUPLICATE else None, "tombstone": False,
                   "nomination": nomination.bound(), "recorded_at": now}
@@ -267,7 +288,7 @@ class NominationStore:
 
     def audit(self, category):
         """Record a rejection: a fixed category, a sequence and a time. Nothing else."""
-        if category not in AUDIT_CATEGORIES:
+        if category not in AUDIT_CATEGORIES or category == TRANSITION:
             raise ValueError("audit category is not in the fixed set")
         now = self._now()
         with open_directory(self.directory) as directory:
@@ -292,11 +313,38 @@ class NominationStore:
             raise NominationStoreError("nomination audit store is unreadable") from exc
         if not (isinstance(data, dict) and set(data) == {"version", "next_seq", "records"}
                 and data["version"] == 1 and _int(data["next_seq"]) and isinstance(data["records"], list)
-                and all(isinstance(item, dict) and set(item) == {"seq", "at", "category"}
-                        and _int(item["seq"]) and _int(item["at"]) and item["category"] in AUDIT_CATEGORIES
-                        for item in data["records"])):
+                and all(_valid_audit_item(item) for item in data["records"])):
             raise NominationStoreError("nomination audit store is invalid")
         return data
+
+    def audit_transition(self, old_key, old_author, new_key, new_author):
+        """Record ONE authority transition naming both comments and both authors by
+        stable id (no body, no login). Idempotent on the (old, new) pair, so a
+        roll-forward after a crash never writes a second entry."""
+        for key in (old_key, new_key):
+            if not (isinstance(key, str) and KEY.fullmatch(key)):
+                raise ValueError("transition key is invalid")
+        for author in (old_author, new_author):
+            if not _int(author):
+                raise ValueError("transition author is invalid")
+        now = self._now()
+        with open_directory(self.directory) as directory:
+            lock = os.open(AUDIT_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                data = self._audit_read(directory)
+                if any(item["category"] == TRANSITION and item["from_key"] == old_key and item["to_key"] == new_key
+                       for item in data["records"]):
+                    return False
+                data["records"].append({"seq": data["next_seq"], "at": now, "category": TRANSITION,
+                                        "from_key": old_key, "from_author": old_author,
+                                        "to_key": new_key, "to_author": new_author})
+                data["next_seq"] += 1
+                data["records"] = data["records"][-self.limits.audit_retention:]
+                write_private(directory, AUDIT_NAME, _encode(data), replace=True)
+                return True
+            finally:
+                os.close(lock)
 
     def audit_records(self):
         with open_directory(self.directory) as directory:
@@ -372,6 +420,41 @@ class NominationStore:
                 return IGNORED_DUPLICATE
             self._write_new(directory, entries, nomination, RESUME, resume=True)
             return RESUME
+
+    def now(self):
+        return self._now()
+
+    def check_resume(self, nomination, *, creation_lock):
+        """Refuse BEFORE a transition intent is written: outside the admission window,
+        a consumed identity (any entry already holds this key) or no headroom left.
+        Writes nothing except the bounded audit of a refusal."""
+        self._require_lock(creation_lock)
+        now = self._now()
+        self._check_window(nomination, now)
+        with open_directory(self.directory) as directory:
+            entries = self._maintain(directory, self._entries(directory), now)
+            if nomination.key in entries:
+                raise NominationConsumed("nomination identity is already consumed")
+            if len(entries) >= self.limits.tombstone_ceiling:
+                self._refuse("tombstone ceiling")
+
+    def record_resume(self, nomination, job_id, *, creation_lock):
+        """Idempotently record a RESUME entry attached to a paused job (the apply step
+        of the authority transition). The window was judged by check_resume when the
+        transition began, so a roll-forward after a crash does not re-judge it. An
+        existing entry that is not exactly this RESUME entry is a conflict."""
+        self._require_lock(creation_lock)
+        if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id)):
+            raise NominationStoreError("job id is invalid")
+        with open_directory(self.directory) as directory:
+            entries = self._entries(directory)
+            existing = entries.get(nomination.key)
+            if existing is not None:
+                if (existing["disposition"] == RESUME and existing["job_id"] == job_id
+                        and existing["digest"] == nomination.digest and not existing["tombstone"]):
+                    return existing
+                raise NominationStoreError("nomination record conflicts with the transition")
+            return self._write_new(directory, entries, nomination, RESUME, resume=True, job_id=job_id)
 
     # ---- expiry, pruning and reconcile ---------------------------------------
 

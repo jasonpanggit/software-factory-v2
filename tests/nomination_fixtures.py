@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "factory" / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
 import _intake_admission
 import _nominated_executor as executor
+import _nomination_authority
 import _nomination_store
 from _config import load_config, nominated_policy
 from _intake_admission import REVISION
@@ -195,6 +196,7 @@ class FakeProvider:
         self.unavailable = False
         self.posts = []
         self.reads = 0
+        self.requested = []  # spy: every comment id a re-fetch asked for, in order
 
     def seed(self, comment_id=FIRST_COMMENT, *, issue=FIRST_ISSUE, author=FIRST_ACTOR, body="/factory run",
              created_at=FIXTURE_EPOCH, updated_at=None, repository_id=REPOSITORY_ID, is_pull_request=False):
@@ -205,6 +207,7 @@ class FakeProvider:
 
     def get_comment(self, repository_id, comment_id):
         self.reads += 1
+        self.requested.append(comment_id)
         if self.unavailable:
             raise ProviderUnavailable("fixture provider is unavailable")
         return dict(self.comments[comment_id])
@@ -318,6 +321,53 @@ def fill_store(store, lock_path, count, *, first_comment=5100, first_issue=400, 
         admit_under_lock(store, lock_path, nomination, full=full)
         nominations.append(nomination)
     return nominations
+
+
+def bound_job(store, lock_path, nomination, job_id="001-add-a-number"):
+    """Admit, bind and publish a nomination (the real store calls under the real lock),
+    configure the persisting gate context, and return a job dict carrying the marker."""
+    with creation_lock(lock_path) as handle:
+        outcome = store.admit(nomination, creation_lock=handle, active_jobs=lambda issue: [], capacity=lambda: False)
+        assert outcome == _nomination_store.ADMITTED, outcome
+        store.bind_job(nomination.key, job_id, creation_lock=handle)
+        store.mark_published(nomination.key, creation_lock=handle)
+    _nomination_store.configure_gate(store)
+    return {"id": job_id, "issue": nomination.issue, "stage": "running",
+            "nomination": {"key": nomination.key, "digest": nomination.digest}}
+
+
+class Crash(Exception):
+    """An injected crash: raised from the patched atomic write, never caught by the code under test."""
+
+
+@contextmanager
+def crash_after_writes(completed, *, before_intent_removal=False):
+    """Let `completed` atomic writes succeed, then raise Crash on the next one.
+
+    Patches write_private in the authority and the store modules (the only atomic
+    write both use). With before_intent_removal, the removal of the transition
+    intent file also raises Crash (the last crash point: everything applied, the
+    intent not yet removed). Yields a dict whose 'count' is the writes performed.
+    """
+    seen = {"count": 0}
+    real_write = _nomination_store.write_private
+    real_unlink = os.unlink
+
+    def write(*args, **kwargs):
+        if seen["count"] >= completed:
+            raise Crash(f"injected crash before atomic write {completed + 1}")
+        seen["count"] += 1
+        return real_write(*args, **kwargs)
+
+    def unlink(path, *args, **kwargs):
+        if before_intent_removal and re.fullmatch(r"t-[0-9]{3,}-[a-z0-9-]+\.json", str(path)):
+            raise Crash("injected crash before the transition intent is removed")
+        return real_unlink(path, *args, **kwargs)
+
+    with patch.object(_nomination_store, "write_private", write), \
+            patch.object(_nomination_authority, "write_private", write), \
+            patch.object(os, "unlink", unlink):
+        yield seen
 
 
 def tree_digest(path):
