@@ -26,8 +26,10 @@ absent. The blocker categories are a closed set (BLOCKERS), evaluated and report
 - recovery limit reached: the per-job attempt bound is spent. It is reported even when every other
   condition holds, and Phase 8 has NO reset and NO abandon (P8-D3; P-03(b) stays open).
 
-An effect is terminal only when a read-back says completed, a definitive refusal is recorded, or a
-(fake) fence reports the old path excluded. No timeout, lease, heartbeat or revision is ever an input:
+An effect is terminal only when a read-back says completed or a definitive refusal is recorded. A (fake)
+fence reporting the old path excluded means no LATE write can land; it does NOT show the effect did not
+already happen, so it is never terminal and never authorizes re-dispatching an UNKNOWN or STARTED effect
+(D-07; remediation A, F1). No timeout, lease, heartbeat or revision is ever an input:
 the gate consults no clock for any decision.
 
 Same-host exclusion (take_over): the replacement takes the run lock without contention (the existing
@@ -342,11 +344,15 @@ class RecoveryGate:
                 raise GateError("not paused")
             fenced = (claim is not None and isinstance(fence, FenceDescription) and fence.excluded is True
                       and claim["epoch"] > 1 and fence.epoch == claim["epoch"] - 1)
+            if fenced:
+                parts["fenced"] = True
             for name in sorted(n for n, s in state["ledger"].items() if s in (STARTED, UNKNOWN)):
-                if fenced:
-                    continue  # the old path is reported excluded (a fake fence in Phase 8): terminal
+                # A fence report that the old path is excluded means no LATE write can land. It does NOT
+                # show that the effect did not already happen, so it never makes an in-doubt effect
+                # terminal and never authorizes re-dispatching it (D-07; remediation A, F1): only an
+                # authoritative read-back (completed, or a definitive refusal) does.
                 if read_back is None or claim is None:
-                    blockers.add("in-flight unconfirmed")
+                    blockers.add("escaped effect not terminal" if fenced else "in-flight unconfirmed")
                     available = False
                     continue
                 try:
@@ -361,6 +367,8 @@ class RecoveryGate:
                     available = available and result["observed"] != "unavailable"
             state = self._load(job) or state
             parts["ledger"] = dict(sorted(state["ledger"].items()))
+            if any(status in (STARTED, UNKNOWN) for status in state["ledger"].values()):
+                blockers.add("escaped effect not terminal")  # never allowed with an in-doubt effect left
         if event is None:
             blockers.add("no fresh nomination")
         decision_blocker = min(blockers, key=BLOCKERS.index) if blockers else None
@@ -369,7 +377,8 @@ class RecoveryGate:
         snapshot = hashlib.sha256(_canonical(parts).encode()).hexdigest()
         if decision_blocker is not None:
             counted, attempts = self._record(job_id, snapshot, dispatch=False, available=available)
-            return Decision(False, decision_blocker, counted, attempts, snapshot)
+            return Decision(False, decision_blocker, counted, attempts, snapshot, None, False,
+                            self._unknown(state) if state is not None else ())
         if dispatch is None:
             self._record(job_id, snapshot, dispatch=False, available=False)
             return Decision(True, None, False, self._read_counter(job_id)["attempts"], snapshot,

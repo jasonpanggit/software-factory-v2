@@ -370,10 +370,63 @@ class RecoveryTestCase(unittest.TestCase):
             for excluded in (False, None):
                 decision = self.resume(fence_box, fence_job, event, fence=FenceDescription(1, excluded))
                 self.assertEqual((decision.allowed, decision.blocker), (False, "in-flight unconfirmed"))
-        with self.subTest("a FAKE fence reporting the old epoch excluded: terminal; the effect itself stays UNKNOWN"):
+        with self.subTest("a FAKE fence reporting the old epoch excluded: NOT terminal (remediation A, F1); the "
+                          "effect stays UNKNOWN, is listed, and is not re-dispatched"):
+            # Superseded assertion: this used to assert allowed True with unknown_effects (stuck,), which
+            # permitted re-dispatching an UNKNOWN effect on a fence report alone (D-07 violation).
             decision = self.resume(fence_box, fence_job, event, fence=FenceDescription(1, True))
-            self.assertEqual((decision.allowed, decision.unknown_effects), (True, (stuck,)))
+            self.assertEqual((decision.allowed, decision.unknown_effects), (False, (stuck,)))
+            self.assertEqual(decision.blocker, "escaped effect not terminal")
             self.assertEqual(fence_box.raw(fence_job)["ledger"][stuck], UNKNOWN)  # never silently confirmed
+
+    def fenced_unknown(self, name, effect_class="push", *, started_only=False):
+        """A job with a confirmed launch and one in-doubt effect, taken over by a second epoch, so that a FAKE
+        fence reporting the old epoch (1) excluded can be presented. Returns (box, job, effect, event)."""
+        box, job = self.setup_job(name)
+        self.confirmed_effect(box, job, "launch")
+        stuck = self.begin(box, job, effect_class) if started_only else self.unknown_effect(box, job, effect_class)
+        self.pause(box, job)
+        _controller_claim.reset_claim()
+        self.assertTrue(box.gate.take_over(SECOND, [job], box.run_path)["established"])
+        return box, job, stuck, box.fresh(FIRST_COMMENT + 1)
+
+    def test_remediation_f1_fence_excluded_never_replays_an_in_doubt_effect(self):
+        """Remediation A, F1 (D-07): a report that the OLD PATH IS EXCLUDED means no LATE write can land; it does
+        not show the effect did not happen. An UNKNOWN or STARTED effect is therefore never re-dispatched on a
+        fence report alone. contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""
+        for state in ("unknown", "started"):
+            box, job, stuck, event = self.fenced_unknown(f"f1-{state}", started_only=state == "started")
+            fence = FenceDescription(1, True)
+            with self.subTest(state=state, case="fence excluded, no read-back: blocked, never push"):
+                decision = self.resume(box, job, event, fence=fence)
+                self.assertFalse(decision.allowed)
+                self.assertEqual(decision.blocker, "escaped effect not terminal")
+                self.assertNotEqual(decision.resume_point, "push")
+                self.assertIsNone(decision.resume_point)
+                self.assertFalse(decision.executed)
+                self.assertEqual((box.executor.calls, sum(box.executor.counts.values())), ([], 0))
+                self.assertEqual(box.raw(job)["ledger"][stuck], STARTED if state == "started" else UNKNOWN)
+                self.assertTrue(box.raw(job)["paused"])
+            with self.subTest(state=state, case="the evaluation alone does not allow it either"):
+                decision = box.gate.evaluate(job, box.run_path, event=event, fence=fence)
+                self.assertEqual((decision.allowed, decision.blocker, decision.resume_point),
+                                 (False, "escaped effect not terminal", None))
+            with self.subTest(state=state, case="fence excluded plus an absent read-back is still not terminal"):
+                decision = self.resume(box, job, event, fence=fence, read_back=ReadBack("absent"))
+                self.assertEqual((decision.allowed, decision.blocker, decision.resume_point),
+                                 (False, "escaped effect not terminal", None))
+                self.assertEqual((box.executor.calls, box.raw(job)["ledger"][stuck]), ([], UNKNOWN))
+                self.assertEqual(decision.unknown_effects, (stuck,))  # listed, never silently dropped
+        box, job, stuck, event = self.fenced_unknown("f1-confirmed")
+        with self.subTest("an authoritative read-back of completed continues AFTER the effect"):
+            decision = self.resume(box, job, event, fence=FenceDescription(1, True), read_back=ReadBack("completed"))
+            self.assertEqual((decision.allowed, decision.resume_point), (True, "pr_create"))
+            self.assertEqual((box.executor.calls, box.executor.counts["push"]), (["pr_create"], 0))
+        box, job, stuck, event = self.fenced_unknown("f1-refused")
+        with self.subTest("a definitive refusal lets the effect be begun again (a new identity)"):
+            decision = self.resume(box, job, event, fence=FenceDescription(1, True), read_back=ReadBack("refused"))
+            self.assertEqual((decision.allowed, decision.resume_point), (True, "push"))
+            self.assertEqual(box.raw(job)["ledger"][stuck], REFUSED)
 
     def test_scenario_recovery_attempt_limit(self):
         """contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""
