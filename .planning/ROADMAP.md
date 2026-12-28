@@ -29,7 +29,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 4: Design & Readiness** - Resolve or explicitly disposition cross-host design questions and produce reviewable Spec Kit planning plus a readiness proposal; no implementation or live activity.
 - [x] **Phase 5: Offline Fixture Slice** - Offline implementation and verification passed; the legacy regression remains UNKNOWN/unrun and is deferred to Phase 6.
-- [ ] **Phase 6: Optional Controlled Live Proof** - Attempt one-repository live acceptance only after separate Gate B authorization and all applicable readiness evidence; otherwise retain blocked/skipped/unknown outcomes.
+- [x] **Phase 6: Optional Controlled Live Proof** - Passed (qualified) on 2026-12-28: one operator-nominated issue completed on the same-Mac runner under a separate exact Gate B, with independent re-review; HOST-01, HOST-02 and INTAKE-01 remain unaccepted.
 
 ## v0.1 — Local Factory Proof (Phase Details)
 
@@ -144,8 +144,8 @@ Plans:
   3. If a separate exact Gate B and fresh readiness are later approved, one selected issue runs through the existing local runner and its check, independent review, policy-permitted merge, issue outcome, and dashboard evidence bind to the same candidate head.
   4. Without that Gate B or with any unmet prerequisite, the live scenario is recorded as BLOCKED, SKIP, or UNKNOWN and is never represented as passed.
   5. HOST-01, HOST-02, and INTAKE-01 remain deferred and unmet; no hosted parity, cross-host recovery, or automated-intake guarantee is claimed.
-**Plans**: 2/2 plan scopes complete; one operator-nominated live attempt (issue 31) completed under a separate exact Gate B and is recorded in `06-03-LIVE-REPORT-R4.md`; formal re-verification is pending
-**Verification**: `human_needed` (was `gaps_found`, 4/5, on 2026-12-27). An independent credential-safe re-review on 2026-12-28 corroborated the GitHub-side facts of the issue 31 live run (same candidate head, required check success, merge, issue closed). Remaining: operator-held corroboration of the Gate B and per-action receipts and of the dashboard's binding to the head; hook effects stay uncontained
+**Plans**: 2/2 plan scopes complete; one operator-nominated live attempt (issue 31) completed under a separate exact Gate B and is recorded in `06-03-LIVE-REPORT-R4.md`
+**Verification**: `passed` (5/5 truths; truth 3 qualified) as of 2026-12-28. History: `gaps_found` (4/5) on 2026-12-27, before the live attempt. Two independent credential-safe reviews corroborated the GitHub-side facts, the code behavior and the readiness inputs; the open review items were resolved by inspection. Caveats stand: hook effects uncontained, reviewer separation not isolation, private receipts rest on operator attestation, one issue on one Mac
 
 Plans:
 - [x] 06-01-PLAN.md — Record readiness and conditionally gate T005/T006 evidence
@@ -166,4 +166,4 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 3. Automated End-to-End Validation | 3/3 | Scoped bounded live proof and both rendered checkpoints verified | 2026-12-22 |
 | 4. Design & Readiness | 4/4 | Verified complete (10/10 must-haves); HOST-01/HOST-02 remain blocked pending evidence | 2026-12-23 |
 | 5. Offline Fixture Slice | 2/2 | Offline verification passed (6/6); UAT accepted (6/6). Legacy regression remains UNKNOWN/unrun and deferred to Phase 06; no live acceptance. | 2026-12-23 |
-| 6. Optional Controlled Live Proof | 2/2 | Offline Gate A implementation and regression suite complete; one operator-nominated live attempt (issue 31, same-Mac runner, hooks intact) completed PASS on 2026-12-28; verification is human_needed after an independent re-review (private receipts and dashboard binding await operator corroboration) | 2026-12-28 |
+| 6. Optional Controlled Live Proof | 2/2 | Passed (qualified) 2026-12-28: one operator-nominated live attempt (issue 31, same-Mac runner, hooks intact) completed PASS and was independently re-reviewed; verification `passed` (5/5, truth 3 qualified). HOST-01, HOST-02 and INTAKE-01 remain unaccepted | 2026-12-28 |

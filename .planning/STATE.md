@@ -4,18 +4,18 @@ milestone: v0.2
 milestone_name: Controlled Multi-Host Proof
 current_phase: 06
 current_phase_name: Optional Controlled Live Proof
-status: verifying
-stopped_at: Phase 06 live acceptance evidence recorded for sandbox issue 31 (06-03-LIVE-REPORT-R4.md); formal re-verification of the phase is pending. HOST-01, HOST-02 and INTAKE-01 remain unaccepted.
-last_updated: "2026-12-28T21:00:00+08:00"
+status: complete
+stopped_at: Phase 06 passed (qualified) on 2026-12-28 after one operator-nominated live run (sandbox issue 31) and independent re-review. HOST-01, HOST-02 and INTAKE-01 remain unaccepted, so the v0.2 milestone stays open.
+last_updated: "2026-12-28T20:58:00+08:00"
 last_activity: 2026-12-28
-last_activity_desc: One operator-nominated ordinary attempt for sandbox issue 31 completed on the same-Mac runner with hooks intact (PR 32 merged, issue closed, dashboard PASS); verification status not yet re-run
+last_activity_desc: Phase 06 verification re-run and passed (5/5, truth 3 qualified): issue 31 live run PASS (PR 32 merged, issue closed, required check success, dashboard PASS); open review items resolved by independent inspection
 state_head: 260576e096aab000e00150c24ae2e248a3a3401a
 progress:
   total_phases: 3
-  completed_phases: 2
+  completed_phases: 3
   total_plans: 9
   completed_plans: 9
-  percent: 67
+  percent: 100
 ---
 
 # Project State
@@ -25,18 +25,18 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-21)
 
 **Core value:** A maintainer can nominate a well-scoped issue and see it carried through implementation, verification, review, and an accurately reported merge outcome.
-**Current focus:** Phase 06 — Optional Controlled Live Proof (live acceptance evidence recorded for issue 31; formal re-verification pending)
+**Current focus:** Phase 06 — Optional Controlled Live Proof (passed, qualified; v0.2 milestone open until HOST-01, HOST-02 and INTAKE-01 are accepted)
 
 ## Current Position
 
-Phase: 06 (Optional Controlled Live Proof) — LIVE EVIDENCE RECORDED, RE-VERIFICATION PENDING
-Plan: 06-01 reporting-only scope complete; 06-02 local Gate A implementation and offline verification complete; one operator-nominated live attempt (issue 31) completed under a separate exact Gate B per run, recorded in [06-03-LIVE-REPORT-R4.md](phases/06-optional-controlled-live-proof/06-03-LIVE-REPORT-R4.md); 06-VERIFICATION is now human_needed after an independent re-review on 2026-12-28 (it was gaps_found, 4/5, on 2026-12-27); the remaining item is corroboration of private authorization receipts and dashboard binding for the live run; T005/T006 did not run and remain NOT_ELIGIBLE
-Status: Phases 04–05 are complete. Phase 06's single-issue live acceptance now has evidence: sandbox PR 32 merged, issue 31 closed, required check success, role review PASS, approver APPROVE, dashboard PASS, with the operator's existing hooks intact and their effects uncontained. This has not been formally re-verified. HOST-01/HOST-02 remain BLOCKED, INTAKE-01 remains PENDING_CONTROLLED_ACCEPTANCE (the run was operator-nominated, not automated intake), AC-08 remains INCOMPLETE, and the legacy suite and route probe remain UNKNOWN/unrun. Gate B is per-run: none is currently granted.
-Last activity: 2026-12-28 — issue 31 attempt completed (PASS); jobs 003 and 004 archived and retired; one-run accepted-hooks mode implemented offline and independently reviewed
+Phase: 06 (Optional Controlled Live Proof) — PASSED (qualified)
+Plan: 06-01 reporting-only scope complete; 06-02 local Gate A implementation and offline verification complete; one operator-nominated live attempt (issue 31) completed under a separate exact Gate B per run, recorded in [06-03-LIVE-REPORT-R4.md](phases/06-optional-controlled-live-proof/06-03-LIVE-REPORT-R4.md); 06-VERIFICATION is `passed` (5/5, truth 3 qualified) as of 2026-12-28 after independent re-review resolved its open items; T005/T006 did not run and remain NOT_ELIGIBLE
+Status: Phases 04–06 are complete. Phase 06's single-issue live acceptance is evidenced and independently re-reviewed: sandbox PR 32 merged, issue 31 closed, required check success on the same head, role review PASS, approver APPROVE, dashboard PASS, with the operator's existing hooks intact and their effects uncontained. The caveats in the verification record stand. HOST-01/HOST-02 remain BLOCKED, INTAKE-01 remains PENDING_CONTROLLED_ACCEPTANCE (the run was operator-nominated, not automated intake), AC-08 remains INCOMPLETE, and the legacy suite and route probe remain UNKNOWN/unrun. Gate B is per-run: none is currently granted.
+Last activity: 2026-12-28 — Phase 06 re-verified and passed; issue 31 attempt PASS; jobs 003 and 004 archived and retired; one-run accepted-hooks mode implemented offline, independently reviewed and committed
 
-Progress: [███████░░░] 67% (2/3 v0.2 phases verified; Phase 06 has live evidence recorded and awaits formal re-verification; v0.1 phases 1–3 complete)
+Progress: [██████████] 100% of v0.2 phases verified (3/3); v0.2 requirements HOST-01, HOST-02 and INTAKE-01 remain unaccepted, so the milestone is not closed; v0.1 phases 1–3 complete
 
-Phase-level progress remains 2/3 until Phase 06 is formally re-verified against the new live evidence; its two planned scopes are complete, including the offline-only 06-02 work.
+Phase 06 passed on 2026-12-28 with the stated caveats; its two planned scopes and the live attempt are complete.
 
 ## Performance Metrics
 

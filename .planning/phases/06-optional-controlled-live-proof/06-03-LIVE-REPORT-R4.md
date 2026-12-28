@@ -1,8 +1,8 @@
 # Phase 06-03 live report R4: PASS for sandbox issue #31 (operator-nominated, same-Mac runner)
 
 Recorded 2026-12-28. Sanitized: no credentials, receipts, raw logs or hook contents.
-This report records evidence only. It does not change Phase 06 verification status,
-which remains `gaps_found` until formally re-verified.
+This report records evidence only. Phase 06 verification was re-run on 2026-12-28 and is
+`passed` (5/5, truth 3 qualified) in `06-VERIFICATION.md`, with the caveats stated there.
 
 ## Result
 
@@ -69,6 +69,26 @@ so the child's pre-launch context check could not match. The checkout predated t
 pre-launch parity guard, so the refusal was recorded as uncertain instead of a clean
 pre-dispatch refusal. Job 003's own outcome, usage and any external effects remain
 `UNKNOWN`.
+
+## Readiness inputs for the final run
+
+The controller's first action, `preflight`, was `confirmed` before anything was created. It
+re-read the issue, branch protection and base from GitHub and required the account to match
+the operator. The table separates what was checked before the run from what only the run
+itself evidences.
+
+| Input | Evidence | When |
+| --- | --- | --- |
+| Target and issue eligibility | Issue #31 open, not a pull request, title and body present; its digest (`ab5fa9783f82…`) is pinned in the grant and recorded in the confirmed preflight. | Before the run |
+| Operator identity | The grant operator is `jasonpanggit`. Every controller action except the admitted `route` bookkeeping step requires the effective GitHub account and the CLI execution account to both equal it, and the confirmed preflight performed that check. Provider pins are rechecked at each launch boundary. | Before the run, and per action |
+| Repository permission | `push` was true for this account on the sandbox repository in the #17 readiness read (same account and repository, earlier the same day); `push` and `admin` were observed true after the run. The push, PR creation and merge by that account then succeeded. | Earlier read, after-run read, and the actions themselves |
+| Base | `main` at `aafe3acf979a…`; the runner's locally tracked `main` equals the remote `main`, and the preflight requires that equality. | Before the run |
+| Repository policy | Required check `factory-required-check` (Actions app 15368) with administrator enforcement on, read at readiness and again by the preflight; merge method `merge` with `--match-head-commit` and no administrator bypass. | Before the run, and at merge |
+| Model | `gpt-6.2-sol` bound in the run. Its availability on this account is evidenced by all four role launches (spec-writer, builder, reviewer-code, approver) confirming with that model; no separate pre-run entitlement probe was made. | In-run |
+| Usage | Grant bound is the controller maximum (9007199254740991 nano-credits, effectively no limit, at the operator's direction); measured usage was about 32.9 credits over four invocations. | Grant, then in-run |
+| Hooks and provider | Two hook manifests and the Copilot CLI (`cb3ed7c16873…`) pinned by hash in the grant and unchanged since the earlier snapshot; no active Git hooks or filesystem monitor. Plugin hooks and the scripts the manifests invoke are not pinned. | Before the run, rechecked on every launch |
+| Controller inputs | The 24-file runner set, dashboard asset and entry point are pinned in the grant; the launch parity check accepted the checkout. | Before the run |
+| Bounds | Four role slots, check polling at most 30 reads over 300 seconds at 10-second intervals. | Grant |
 
 ## Self-check of the private records (not independent)
 

@@ -257,6 +257,16 @@ be established, keep dispatch paused. Archiving or retiring a job does not
 confirm its verdict, usage, or external effects: unknown results stay
 `UNKNOWN`. Retirement does not authorize replay, installation, or Gate B.
 
+An admitted (maintainer-accepted intake) job also leaves a published intake record,
+`.intake-intent-<action>.json`, in `factory/jobs/`. Archive that record together with the
+job folder. If it stays behind, every later creation is refused with "published intake job
+is missing; resolve before admitting another job". Then retire the job's number, issue and
+run in the pin so the number is skipped. The pins live in the runner checkout's
+`_validation_state.py`. Launch parity requires the controller files in the invoking tree and
+in the runner checkout to match byte for byte, so when the checkout's copy carries a
+deployment-specific pin, run the controller from the checkout's own
+`tests/nominated_validation.py`; running it from another tree refuses at the parity check.
+
 To propose an exact job ID offline, take one greater than the maximum of
 the numbered entries in the qualified store snapshot and the retired numbers
 for that checkout (maximum zero if both are empty), then use the existing
@@ -300,6 +310,37 @@ drift but do not prove the complete hook set or contain its effects. A
 reviewer is separately invoked, but the result is not proven uninfluenced by
 hook context. Gate A for this implementation is not acceptance of these
 risks, and an earlier read-only decision or Gate B does not accept them.
+
+## One-run accepted hooks for maintainer intake
+
+Maintainer-accepted intake (grant revision 3) can also run with configured Copilot hooks
+through grant field `hook_mode: "accepted-hooks"`. This is separate from the `local-risk`
+mode above, which is unchanged and still limited to issue 30.
+
+- **Scope.** It is valid only on revision-3 maintainer-intake grants, and the run's issue must
+  equal `ACCEPTED_HOOK_ISSUE` in `factory/bin/_nominated_grant.py` (currently 31). Retargeting it
+  is a reviewed code change with tests. The older ordinary mode and the pilot refuse it.
+- **Receipt.** `init` takes the operator's private receipt as `--hook-acceptance` (an alias of
+  `--local-risk`). It must be exactly: `approved` (JSON `true`), `hook_mode`, `run_id`,
+  `grant_sha256`, `operator`, `checkout`, `issue`, `source_paths`, `launches` (spec-writer,
+  builder, reviewer-code, approver) and `accepted_effects` (the same five effects as
+  `local-risk`). It must be owner-only, outside the checkout, distinct from the state, grant and
+  Gate B files, and free of duplicate JSON keys.
+- **Launches.** There is no ACP preflight and no model intake. The first role launch carries its
+  own model availability probe, so an unavailable model stops after the session has started.
+  The controller rechecks the grant and receipt before each protected action and after each
+  role launch, pins the observed hook manifests and the Copilot CLI, and keeps the Git-hook and
+  filesystem-monitor ban. Hook effects remain uncontained.
+- **Disclosure.** The dashboard, report and operator summary show the same hook-risk notice as
+  `local-risk`.
+- **Grant details.** The usage threshold must be a finite positive integer of at most 2^53−1
+  nano-credits; the controller refuses a grant without one, so the maximum is how to express no
+  practical limit. The grant's model binding must equal what `create` derives from the
+  checkout configuration (the scalar `single_issue_model` unless `nominated_models` is
+  configured); a mismatch refuses with "run identity does not match the sandbox grant".
+- **Spent runs.** The run id comes from the grant, and Gate B and the receipt are bound to its
+  digest. A run whose action was recorded uncertain is never retried: draft a fresh grant with a
+  new run id and obtain fresh receipts for identical terms.
 
 The local-risk ACP preflight requires its own one-use, action-bound approval:
 session startup can execute hooks even with no model prompt. A specifically

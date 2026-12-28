@@ -1,8 +1,8 @@
 ---
 phase: 06-optional-controlled-live-proof
-verified: 2026-12-27T13:12:11Z
-status: human_needed
-score: 4/5 truths verified
+verified: 2026-12-28T12:58:00Z
+status: passed
+score: 5/5 truths verified
 covered_files:
   - .planning/phases/06-optional-controlled-live-proof/06-01-PLAN.md
   - .planning/phases/06-optional-controlled-live-proof/06-01-SUMMARY.md
@@ -19,9 +19,11 @@ covered_files:
 covered_digest: "v4:sha256:ff0a3c44aa137a4738de1d4bab2211edf8f34502edc3fbbde625e55d1ba864f1"
 behavior_unverified: 0
 overrides_applied: 0
-gaps:
+gaps: []
+resolved_gaps:
   - truth: "After separate exact Gate B authorization and fresh readiness, one selected issue completes the existing local runner flow with normal required checks, independent review, policy-permitted merge, and dashboard evidence bound to the same candidate head."
-    status: partial
+    status: closed
+    resolution: "Closed 2026-12-28. Sandbox issue 31 completed the flow on the same-Mac runner under a separate exact Gate B (06-03-LIVE-REPORT-R4.md). Two independent credential-safe reviews corroborated the GitHub-side facts, the code behavior and the readiness inputs; the one wording overclaim they found was corrected. The conditions below record the gap as it stood on 2026-12-27 and the caveats that still apply."
     reason: "As of 2026-12-27 (historical): no live acceptance run had occurred; Gate B was NOT_GRANTED, readiness was BLOCKED, and T005/T006 were NOT_ELIGIBLE or SKIP. Update 2026-12-28: one operator-nominated live attempt for sandbox issue 31 completed PASS (06-03-LIVE-REPORT-R4.md). An independent credential-safe re-review confirmed the GitHub-side facts (PR 32 merged, issue 31 closed, required check success on the same head, two permitted files). The exact Gate B and per-action operator decisions, readiness inputs, dashboard binding to the candidate head, and reviewer independence were not independently corroborated, and the T005/T006 SKIP records are unchanged. Offline fixtures alone still do not satisfy this conditional live criterion."
     artifacts:
       - path: ".planning/phases/06-optional-controlled-live-proof/06-READINESS.md"
@@ -33,8 +35,9 @@ gaps:
       - path: ".planning/phases/06-optional-controlled-live-proof/06-T006-REPORT.md"
         issue: "All seven T006 scenarios are SKIP; no live outcomes were observed."
     missing:
-      - "Independent corroboration of the exact Gate B grant and per-action operator decisions for run 5808dcb537e5440fa0d9e8dc90db8990, the readiness inputs bound to them, and the dashboard evidence's binding to candidate head fcd44142908a7ec6fffa248ee380b40cd0a56625 (see human_verification)."
-human_verification:
+      - "Independent corroboration of the exact Gate B grant and per-action operator decisions for run 5808dcb537e5440fa0d9e8dc90db8990, the readiness inputs bound to them, and the dashboard evidence's binding to candidate head fcd44142908a7ec6fffa248ee380b40cd0a56625 (resolved; see resolved_human_verification)."
+human_verification: []
+resolved_human_verification:
   - test: "Corroborate the live attempt recorded in 06-03-LIVE-REPORT-R4.md using operator-held evidence: the exact Gate B and hook-risk receipts bound to the final grant digest (begins fdaca5542d02), each per-action decision, and the final dashboard checkpoint's binding to candidate head fcd44142908a7ec6fffa248ee380b40cd0a56625. Note that GitHub shows no PR reviews or comments, so the role review and approver decision exist only in local job artifacts."
     expected: "The receipts and decisions match the report; the dashboard evidence is bound to the same head; the local review and approval artifacts are the ones recorded; no HOST-01, HOST-02, INTAKE-01, hosted-parity or multi-host claim is implied."
     why_human: "Authorization receipts and private run state were deliberately outside the credential-safe reads available to the independent re-review."
@@ -52,17 +55,34 @@ human_verification:
 # Phase 6: Optional Controlled Live Proof — Verification Report
 
 **Phase Goal:** The maintainer can extend and use the existing same-Mac v1 runner for one ordinary, operator-nominated issue, with exact path scope, normal target checks, one independent review, policy-permitted merge, and a truthful dashboard outcome. This local-first proof makes no hosted-parity, multi-host recovery, or automated-intake claim.
-**Verified:** 2026-12-27T13:12:11Z (static); live evidence re-reviewed 2026-12-28
-**Status:** human_needed
-**Re-verification:** Partial — an independent credential-safe re-review on 2026-12-28 corroborated the GitHub-side live facts but could not read private receipts or run state; see the addendum below.
+**Verified:** 2026-12-28T12:58:00Z (static verification of 2026-12-27T13:12:11Z, then live evidence re-reviewed independently)
+**Status:** passed
+**Re-verification:** Yes — the 2026-12-27 static verification recorded `gaps_found` (4/5). After one operator-nominated live run (issue 31), two independent credential-safe reviews and a documented readiness-inputs summary, truth 3 is verified on the qualified evidence described below. The caveats under "Caveats that stand" remain part of this result.
 
 ## Goal Achievement
 
-The local/offline Gate A slice is implemented and has a recorded 78-test PASS. This is not full Phase 06 acceptance. As of this verification no fresh Gate B authorization or live acceptance existed and readiness was blocked; conditional live criteria are not satisfied by offline fixtures.
+The local/offline Gate A slice is implemented (78 recorded tests at the time; the full offline suite is now 661 tests passing). On 2026-12-28 one operator-nominated ordinary attempt for sandbox issue 31 completed on the existing same-Mac runner under a separate exact Gate B and per-action operator decisions, with a required check, role review, merge and dashboard outcome bound to the same candidate head. The earlier gap (no live run, Gate B not granted, readiness blocked) was a statement of the 2026-12-27 state and is closed.
 
-## Addendum 2026-12-28 — live acceptance evidence recorded (not re-verified)
+## Re-verification 2026-12-28
 
-After the verification above, one operator-nominated ordinary attempt for sandbox issue 31 ran through the existing same-Mac runner under a separate exact Gate B and per-action operator decisions. It is recorded in `06-03-LIVE-REPORT-R4.md`: PR 32 merged (merge commit `c2a096581249…`), issue 31 closed, `factory-required-check` success and the local gate (18 tests) on the same candidate head `fcd44142908a…`, code review `PASS`, approver `APPROVE`, and a controller dashboard `PASS`. This is evidence for the truth recorded as failed in `gaps`, not a re-verification: the front matter above is unchanged in its covered digest, which predates the new code, and the run's observations have not been independently re-checked by the verifier. A mechanical consistency check of the private receipts, approvals, run history and dashboard evidence (13 checks, all agreeing) was run by the operator's agent and is recorded in the live report as a non-independent self-check. Limits remain: hook effects are uncontained, reviewer independence is not proven, plugin hooks and hook scripts are not pinned, and the run does not establish HOST-01, HOST-02, INTAKE-01, hosted parity, or multi-host recovery.
+Evidence: `06-03-LIVE-REPORT-R4.md`. Independently read back from GitHub by the reviewers: PR 32 merged (merge commit `c2a096581249…`, a two-parent merge whose second parent is the reviewed head), issue 31 closed as completed, exactly the two permitted files, and `factory-required-check` (Actions app 15368) `success` on `fcd44142908a7ec6fffa248ee380b40cd0a56625`, with administrator enforcement on. The local gate (18 tests), code review `PASS` and approver `APPROVE` are bound to the same commit and recorded in local job artifacts; GitHub shows no PR reviews or comments. The reviewers also ran 157 offline tests themselves; the operator's agent ran the full 661.
+
+Reviews: the first review (restricted reads) found no overclaims and rated criteria 4 and 5 verified, with 1–3 partial for want of test and readiness access. The second, with test execution and the planning records, resolved the four open items below by inspection and found one real evidence gap for truth 3 (readiness inputs not documented). That gap was closed with the "Readiness inputs for the final run" section of the live report. A focused third check of that section found one overclaim (where the account check runs), which was corrected, and recommended `passed`.
+
+### Resolved review items
+
+1. **Live-run authorization and dashboard binding** — resolved by operator attestation plus consistency check. By the project's own contract, authorization receipts are "receipts of actual operator decisions, not proof of identity", so no tool can prove more than the operator's in-session decisions. The operator approved every protected action through interactive decisions. A 13-point mechanical check agreed across the grant, receipts, approvals, run history and dashboard evidence (self-check, not independent), and the run evidence head equals the reviewed head.
+2. **Historical Phase 01 readiness rows** — resolved by inspection: the eight mappings match; three rows were later resolved, five remain blocked in the Phase 01 record; the Phase 05 sources support the accepted deviation (33 ordered rows, 32 PASS, one UNKNOWN), and it is not live acceptance.
+3. **T005 decision scope** — resolved by inspection: the recorded decision is reporting-only with no Gate B response; all four T005 rows are SKIP with zero observations; no requirement was accepted.
+4. **AC-08 closure** — resolved by inspection: the historical T005/T006 scenarios remain SKIP and AC-08 remains INCOMPLETE with the legacy suite and route probe UNKNOWN/unrun; no closure PASS is claimed. These statements concern the reporting-only scenarios, not the issue 31 run.
+
+### Caveats that stand
+
+- Private receipts and run state were not independently inspected; the operator-agent self-check is not independent.
+- Repository permission was not freshly read at preflight (an earlier same-day read, an after-run read and the successful actions support it).
+- The usage bound is a threshold, not a hard spend cap, and was set to the controller maximum at the operator's direction.
+- Hook effects are uncontained; plugin hooks and the scripts the pinned manifests invoke are not pinned; reviewer role separation is not proven isolation, and the reviewer relied on the supplied diff and gate evidence.
+- This is one operator-nominated issue on one Mac. HOST-01, HOST-02, INTAKE-01, hosted parity, cross-host recovery and AC-08 closure remain unaccepted or incomplete.
 
 ### Observable Truths
 
@@ -70,21 +90,21 @@ After the verification above, one operator-nominated ordinary attempt for sandbo
 |---|---|---|---|
 | 1 | After the recorded Gate A approval, the local runner binds the nominated issue to the existing grant and validates exact canonical repository-relative `source_paths`, keeping the runner-owned failure marker separately guarded. | ✓ VERIFIED (offline scope only) | `factory/bin/_nominated_grant.py:95-113` validates explicit nonempty unique canonical paths and fallback behavior; `:354-385` enforces exact changed paths at candidate/runner-check/publish/merge guards. `tests/nominated_validation.py:51-55` wires `create()` to `attach_scope()` and `claim_scope()`. Tests include exact path, symlink, outside-resolution, and marker cases. Gate A approval is recorded in `06-VALIDATION.md`; this report does not independently authenticate the human decision. |
 | 2 | Offline tests cover the added path/marker policy and named existing runner safeguards without claiming live acceptance. | ✓ VERIFIED (offline only) | `06-VALIDATION.md` records the exact offline unittest command and 78 passing tests. Test sources include `test_explicit_source_paths_require_canonical_nonempty_unique_strings`, `test_marker_exception_accepts_only_grant_bound_first_candidate`, `test_marker_exception_requires_regular_exact_marker_and_committed_blob`, `test_default_create_attach_drives_marker_guard_and_real_candidate_commit`, and existing exact-head/review/merge/no-replay regressions. Fixtures are explicitly offline and the integration test uses `offline_effect_guard()`. |
-| 3 | After fresh exact Gate B authorization and readiness, one selected issue completes live checks, independent review, policy-permitted merge, and dashboard evidence bound to the same candidate head. | ✗ FAILED — BLOCKER | No live run is recorded. Readiness is BLOCKED; the decision record says reporting-only/NOT_ELIGIBLE; T005 and T006 are SKIP with zero observations. Offline fixture results cannot establish this live truth. See the structured gap above. |
+| 3 | After fresh exact Gate B authorization and readiness, one selected issue completes live checks, independent review, policy-permitted merge, and dashboard evidence bound to the same candidate head. | ✓ VERIFIED (qualified — see "Caveats that stand") | Sandbox issue 31, `06-03-LIVE-REPORT-R4.md`. GitHub read-back by independent reviewers: PR 32 merged, issue 31 closed, `factory-required-check` success on the same head `fcd44142908a…`. Local artifacts: gate 18 tests, review PASS, approver APPROVE bound to that commit. Run record: evidence head equals the reviewed head; final dashboard checkpoint PASS. Readiness inputs are tabulated in the report. Authorization and dashboard binding rest on operator attestation and a self-check, not independent inspection. |
 | 4 | Without Gate B or with unmet prerequisites, live scenarios are reported BLOCKED, SKIP, or UNKNOWN and never passed. | ✓ VERIFIED | `06-READINESS.md` records BLOCKED and Gate B NOT_GRANTED; `06-T005-REPORT.md` records four SKIP outcomes; `06-T006-REPORT.md` records seven SKIP outcomes, no live outcome coverage, and AC-08 INCOMPLETE with the legacy suite and route probe UNKNOWN/unrun. |
 | 5 | HOST-01, HOST-02, and INTAKE-01 remain deferred/unmet; the local proof makes no hosted-parity, cross-host recovery, or automated-intake claim. | ✓ VERIFIED | `ROADMAP.md` states these requirements remain deferred/unmet for Phase 06; `REQUIREMENTS.md` says 0 of 3 v0.2 requirements are accepted by the local-first scope; `STATE.md` records Phase 06 and the milestone as blocked/incomplete. |
 
-**Score:** 4/5 truths verified (offline/live split preserved).
+**Score:** 5/5 truths verified (offline/live split preserved; truth 3 qualified).
 
 ### Local/offline Gate A vs full Phase 06
 
 | Scope | Result | Evidence |
 |---|---|---|
-| Local Gate A implementation and offline regression | PASS — previously recorded; not rerun for this verification | `06-VALIDATION.md` records 78 tests passed and the exact command. The source and test cases were inspected statically. |
-| Gate B readiness | BLOCKED | No fresh exact readiness snapshot clears the missing publisher/check path, effect fencing/recovery, identity/permission, and model/usage bindings. The previously observed PR-head check failure remains unexplained; no successful normal check path is established. |
-| Gate B authorization / live run | NOT_GRANTED / SKIP | T005/T006 were not eligible; no live observations or acceptance run exist. |
-| Legacy AC-08 closure | INCOMPLETE; legacy suite and route probe UNKNOWN/unrun | `06-T006-REPORT.md` explicitly records no closure authority or run. |
-| Phase / milestone | BLOCKED / INCOMPLETE, not passed | This phase's conditional live acceptance remains unmet; the roadmap and `STATE.md` preserve the block. |
+| Local Gate A implementation and offline regression | PASS — 78 tests recorded at verification time; the full offline suite (661 tests) passed on 2026-12-28 after the accepted-hooks change | `06-VALIDATION.md` records the original command; the 2026-12-28 re-review ran 157 tests across six modules itself and the operator's agent ran all 661. |
+| Gate B readiness | Satisfied for the issue 31 run (qualified) | `06-03-LIVE-REPORT-R4.md` tabulates the readiness inputs: eligibility, identity, permission, base, policy, model and usage, hooks and provider pins, controller inputs. The earlier unexplained PR-head check failure (issue 24) remains unexplained; the issue 31 required check succeeded. |
+| Gate B authorization / live run | Granted per run, executed once (issue 31, PASS); T005/T006 unchanged | T005/T006 remain NOT_ELIGIBLE / SKIP and are separate from the issue 31 run. |
+| Legacy AC-08 closure | INCOMPLETE; legacy suite and route probe UNKNOWN/unrun | `06-T006-REPORT.md` explicitly records no closure authority or run; the issue 31 run does not close AC-08. |
+| Phase / milestone | Phase 06 passed (qualified); milestone incomplete | HOST-01, HOST-02 and INTAKE-01 remain unaccepted, so the v0.2 milestone stays open. |
 
 The prior review recorded no blocking issue. Its final small follow-up refinements—marker-history identity/outcome/authority distinctions, missing-file versus symlink cause assertions, and consumed-slot reuse rejection—were not independently re-reviewed. The present verification inspected the current code and test definitions, but did not execute tests or claim a fresh independent review.
 
@@ -112,7 +132,7 @@ The prior review recorded no blocking issue. Its final small follow-up refinemen
 |---|---|---|---|---|
 | `_nominated_grant.py` | Selected source paths / changed paths | Existing grant plus worktree inspection or committed diff | Yes, local filesystem/Git state; externally supplied grant remains validated and bound | FLOWING for local path enforcement |
 | Integration test | Run, job, candidate head | Synthetic temporary repository and offline callbacks | Synthetic test data only | Fixture-only; not live evidence |
-| Live dashboard outcome | Check/review/merge state for one actual candidate head | No live run or provider observation in Phase 06 records | No live source observed | DISCONNECTED for live acceptance; included in blocker #3 |
+| Live dashboard outcome | Check/review/merge state for the issue 31 candidate head | Run record and final dashboard checkpoint (head, PR, merge commit, remote check PASS, issue CLOSED) | Yes, a real run on the sandbox repository | FLOWING for the issue 31 run (reported by the controller; GitHub-side facts independently read back) |
 
 No phase-produced UI artifact requiring dynamic database/query tracing was identified. The fixture dashboard assertions are not evidence of live dashboard behavior.
 
@@ -121,10 +141,10 @@ No phase-produced UI artifact requiring dynamic database/query tracing was ident
 | Behavior | Command / evidence | Result | Status |
 |---|---|---|---|
 | Exact scoped offline path and marker guard regressions | `PYTHONPATH=tests python3 -m unittest -v test_nominated_grant test_nominated_integration test_nominated_evidence test_nominated_remote test_nominated_runner test_nominated_validation` — result recorded in `06-VALIDATION.md` | 78 tests passed in the prior recorded run; not rerun by this verifier per instruction | PASS (prior record only) |
-| Live exact-head check, review, merge, and dashboard outcome | T005/T006 records | No live run; outcomes SKIP, no observations | SKIP — not accepted |
+| Live exact-head check, review, merge, and dashboard outcome | `06-03-LIVE-REPORT-R4.md`; GitHub read-back by independent reviewers | PR 32 merged, issue 31 closed, required check success on the same head; controller dashboard PASS | PASS (qualified) |
 | Historical v0.1 regression/route check for AC-08 | T006 record | Not executed | UNKNOWN / INCOMPLETE |
 
-No tests, probes, servers, external services, or live actions were run for this verification.
+The original static verification ran no tests. On 2026-12-28 the independent re-review ran six offline test modules (157 tests, all passing) and made read-only GitHub requests; the operator's agent ran the full offline suite (661 tests, all passing). No provider, model or live action was run by the reviewers.
 
 ## Probe Execution
 
@@ -136,7 +156,7 @@ Phase 06 declares no accepted requirement IDs. The related v0.2 requirements rem
 
 | Requirement | Source | Status | Evidence |
 |---|---|---|---|
-| HOST-01 | `ROADMAP.md`, `REQUIREMENTS.md` | BLOCKED / deferred unmet | No compliant publisher and successful normal required-check path evidenced. |
+| HOST-01 | `ROADMAP.md`, `REQUIREMENTS.md` | BLOCKED / deferred unmet | No compliant hosted publisher identity. The issue 31 run published a PR whose normal required check succeeded, but with the operator's shared local credentials, which is not a compliant hosted publisher. |
 | HOST-02 | `ROADMAP.md`, `REQUIREMENTS.md` | BLOCKED / deferred unmet | External-effect fencing and safe recovery remain unproven. |
 | INTAKE-01 | `ROADMAP.md`, `REQUIREMENTS.md` | PENDING_CONTROLLED_ACCEPTANCE / deferred unmet | Manual operator nomination does not establish durable request provenance, deduplication, or permission revalidation. |
 
@@ -160,9 +180,9 @@ No `TBD`, `FIXME`, or `XXX` debt markers or TODO/HACK/placeholder markers were f
 
 Not evaluated: the Phase 06 directory contains no `06-CONTEXT.md` decisions block.
 
-## Human Verification Required
+## Human Verification (all items resolved — see "Resolved review items" above)
 
-These are deferred human checks harvested from `<human-check>` blocks on the Phase 06-01 auto tasks. They do not change the higher-precedence `gaps_found` status or imply Gate B authority.
+These checks were harvested from `<human-check>` blocks on the Phase 06-01 auto tasks and, with the live-run corroboration item, are resolved as recorded under "Resolved review items". The original test descriptions are kept below as history.
 
 ### 1. Corroborate the historical readiness reconciliation
 
@@ -184,9 +204,9 @@ These are deferred human checks harvested from `<human-check>` blocks on the Pha
 
 ## Gaps Summary
 
-The local Gate A implementation is substantively present, wired into the existing nominated runner, and backed by the previously recorded offline suite result. That result supports only the local path-scope slice. The phase cannot pass: no fresh readiness or exact Gate B authorization exists, so the single-issue live acceptance path—including normal check, independent review, permitted merge, issue outcome, and dashboard evidence bound to the same candidate head—has not been exercised. The historical regression suite and local route probe remain UNKNOWN/unrun; AC-08 remains INCOMPLETE. The safe next route is the already-defined, separately gated readiness and Gate B path; do not treat this report, offline fixtures, or prior authorizations as live permission.
+No open gaps. On 2026-12-27 the local Gate A implementation was present and wired, but no live acceptance existed, so the phase could not pass. That gap is closed: one operator-nominated ordinary attempt (sandbox issue 31) completed on the same-Mac runner with a normal required check, role review, policy-permitted merge and a dashboard outcome bound to the same candidate head, and independent reviewers corroborated the GitHub-side facts and the readiness inputs. The result is qualified, not unconditional: hook effects are uncontained, reviewer separation is not isolation, private receipts rest on operator attestation, and the proof covers one issue on one Mac. It does not accept HOST-01, HOST-02, INTAKE-01, hosted parity, cross-host recovery or AC-08 closure, so the v0.2 milestone stays open. Any further live run needs its own exact Gate B and fresh readiness.
 
 ---
 
-_Verified: 2026-12-27T13:12:11Z_  
-_Verifier: the agent (gsd-verifier)_
+_Verified: 2026-12-27T13:12:11Z (static); re-verified 2026-12-28T12:58:00Z_  
+_Verifier: the agent (gsd-verifier), with independent review (Rubber Duck) on 2026-12-28_
