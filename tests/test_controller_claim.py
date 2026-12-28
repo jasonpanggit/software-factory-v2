@@ -1,0 +1,517 @@
+"""AC-306 and AC-309: the target-wide controller claim, the concurrency bound and failure scopes (plan 08-04).
+
+Offline; fakes and fabricated values only. Every "effect" is a counter; nothing is dispatched, no
+model runs and nothing reaches GitHub. Contention uses a real second open file description of the
+claim lock and a real fork. SCOPE: this proves LOCAL SAME-HOST exclusion only. It says nothing about
+a second host (U-01), is no fence of any external effect (DR-06 is UNRESOLVED), and complete HOST-02
+stays unmet in v0.3.
+"""
+
+import ast
+import fcntl
+import json
+import os
+import runpy
+import contextlib
+import io
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from nomination_fixtures import (FIXTURE_TARGET, ROOT, CheckoutMixin, FixtureClock, FixtureLimits,
+                                 MODULE_RANKS, bound_job, creation_lock, ensure_claim, fixture_allowlist_check,
+                                 fixture_authorizer, fixture_nomination, import_direction_violations,
+                                 imported_modules, install_spies, make_store, offline_effect_guard,
+                                 offline_violations, tree_digest)
+from test_nomination_invalidation import Sandbox
+import _controller_claim
+import _effect_checkpoint
+import _nomination_store
+from _controller_claim import ClaimError
+from _effect_checkpoint import CheckpointRefused, bind_digest, effect_checkpoint
+from _nomination_store import ADMITTED, QUEUED, NominationDeferred
+from _validation_state import ValidationError
+
+TARGET_JOB = "001-add-a-number"
+EFFECT_NAMES = ("model", "job", "pr", "check", "merge")
+
+
+class CountingEffects:
+    """Counting fakes for every protected effect a controller could start. Nothing is dispatched."""
+
+    def __init__(self):
+        self.calls = {name: 0 for name in EFFECT_NAMES}
+
+    def dispatch_all(self):
+        for name in EFFECT_NAMES:
+            self.calls[name] += 1
+
+    def total(self):
+        return sum(self.calls.values())
+
+
+class FakeOwner:
+    """The controller that holds the claim: it works only while require_held() passes."""
+
+    def __init__(self, effects):
+        self.effects = effects
+
+    def step(self):
+        _controller_claim.require_held()
+        self.effects.dispatch_all()
+        return "worked"
+
+
+class FakeContender:
+    """A competing controller on the same host with its OWN run-state path (never shared, never
+    created). It may work only if it can take the claim itself; otherwise it defers."""
+
+    def __init__(self, name, run_state, effects, state_root, clock):
+        self.name, self.run_state, self.effects = name, run_state, effects
+        self.state_root, self.clock = state_root, clock
+        self.deferred = None
+
+    def step(self):
+        try:
+            _controller_claim.acquire(self.state_root, FIXTURE_TARGET, self.name, clock=self.clock)
+        except ClaimError as error:
+            self.deferred = error.category
+            return "deferred"
+        self.effects.dispatch_all()
+        return "worked"
+
+
+def legacy_issue(number):
+    return {"number": number, "title": "Legacy fixture", "url": f"https://github.com/x/y/issues/{number}",
+            "body": "A legacy fixture.", "author": {"login": "author"}, "comments": [], "state": "OPEN",
+            "labels": []}
+
+
+class ControllerClaimTests(CheckoutMixin, unittest.TestCase):
+    def setUp(self):
+        self.clock = FixtureClock()
+        _nomination_store.reset_gate()
+        _effect_checkpoint.reset()
+        _controller_claim.reset_claim()
+        self.addCleanup(_nomination_store.reset_gate)
+        self.addCleanup(_effect_checkpoint.reset)
+        self.addCleanup(_controller_claim.reset_claim)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name).resolve()
+        guard = offline_effect_guard()
+        guard.__enter__()
+        self.addCleanup(guard.__exit__, None, None, None)
+
+    # ---- helpers ------------------------------------------------------------
+
+    def refused_claim(self, category, call, *args, **kwargs):
+        with self.assertRaises(ClaimError) as caught:
+            call(*args, **kwargs)
+        self.assertEqual(caught.exception.category, category)
+
+    def fresh_root(self, name):
+        root = self.directory / name
+        root.mkdir()
+        return root
+
+    def set_config_concurrency(self, value):
+        """Declare the checkout's configured concurrency (a temp checkout, committed so the
+        dispatch parity checks see a clean tree)."""
+        path = self.root / "factory" / "config.json"
+        config = json.loads(path.read_text())
+        config["concurrency"] = value
+        path.write_text(json.dumps(config, indent=2) + "\n")
+        self.git("add", "factory/config.json")
+        self.git("-c", "core.hooksPath=/dev/null", "commit", "-qm", f"Concurrency {value}")
+        self.git("update-ref", "refs/remotes/origin/main", self.git("rev-parse", "HEAD"))
+
+    def attempt(self, nomination, *, name, issue_number, target):
+        state, target, provider, _ = self.configure_nominated_admission(
+            name=name, issue_number=issue_number, target=target)
+        outcomes = []
+        try:
+            self.run_nominated_create(state, provider, nomination, outcomes)
+            error = None
+        except ValidationError as exc:
+            error = exc
+        return outcomes, error
+
+    def legacy_create(self, number):
+        namespace = runpy.run_path(str(self.root / "factory" / "bin" / "job"))
+        namespace["cmd_create"].__globals__["CONCURRENCY"] = 2
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                namespace["cmd_create"](str(number), issue=legacy_issue(number), operator_login="operator")
+        finally:
+            namespace["close_intake_locks"]()
+        return output.getvalue().strip()
+
+    # ---- Task 1 -------------------------------------------------------------
+
+    def test_scenario_controller_contention(self):
+        box = Sandbox(self)
+        job, nomination = box.add_job(0)  # the owner takes the claim here (fixture setup)
+        root = box.directory
+        (box.jobs / job["id"]).mkdir(parents=True)
+        (box.jobs / job["id"] / "job.json").write_text(json.dumps(job))
+        box.authority.load(job)  # the authority file exists too
+        owner_record = _controller_claim.require_held()
+        self.assertEqual((owner_record["epoch"], owner_record["controller_id"], owner_record["repository_id"]),
+                         (1, "fixture-controller-1", FIXTURE_TARGET["repository_id"]))
+        _effect_checkpoint.configure(box.store, box.provider, box.reader, fixture_allowlist_check)
+        provider_reads, reader_asked = box.provider.reads, list(box.reader.asked)
+        digest = bind_digest("push", job["id"], {"label": "contention"})
+        claim_dir = root / "controller"
+        before = tree_digest(root)
+        self.assertTrue((claim_dir / "claim.json").is_file() and (claim_dir / "claim.lock").is_file())
+
+        owner_effects = CountingEffects()
+        with self.subTest("positive control: the owner works"):
+            self.assertEqual(FakeOwner(owner_effects).step(), "worked")
+            self.assertEqual(owner_effects.total(), len(EFFECT_NAMES))
+
+        with self.subTest("a second open file description of the claim lock conflicts"):
+            fd = os.open(claim_dir / "claim.lock", os.O_RDWR)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+
+        with self.subTest("same-process competing controller with a different run-state path defers"):
+            effects = CountingEffects()
+            run_state = self.directory / "other-run" / "run.json"  # never shared, never created
+            contender = FakeContender("fake-controller-2", run_state, effects, root, self.clock)
+            self.assertEqual(contender.step(), "deferred")
+            self.assertEqual(contender.deferred, "contended")
+            self.assertEqual(effects.calls, {name: 0 for name in EFFECT_NAMES})
+            self.assertFalse(run_state.parent.exists())
+            self.assertNotEqual(run_state, root / "run.json")
+
+        with self.subTest("a forked child (inherited descriptor, different run-state path) defers"):
+            pid = os.fork()
+            if pid == 0:
+                code = 99
+                try:
+                    effects = CountingEffects()
+                    bits = 0
+                    try:
+                        _controller_claim.require_held()
+                    except ClaimError:
+                        bits |= 1  # an inherited descriptor is not the claim
+                    contender = FakeContender("fake-controller-3", self.directory / "child-run.json", effects,
+                                              root, self.clock)
+                    if contender.step() == "deferred" and contender.deferred == "contended":
+                        bits |= 2
+                    try:
+                        effect_checkpoint(job, "push", digest, "before")
+                    except CheckpointRefused as refusal:
+                        if refusal.category == "claim not held":
+                            bits |= 4
+                    try:
+                        with creation_lock(box.lock_path) as handle:
+                            box.store.admit(fixture_nomination(5900, issue=999, created_at=self.clock.now),
+                                            creation_lock=handle, active_jobs=lambda issue: [],
+                                            capacity=lambda: False, claim_check=_controller_claim.require_held,
+                                            configured_concurrency=FixtureLimits.concurrency)
+                    except NominationDeferred:
+                        bits |= 8
+                    if effects.total() == 0:
+                        bits |= 16
+                    code = bits
+                finally:
+                    os._exit(code)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 1 | 2 | 4 | 8 | 16)
+
+        self.assertEqual(tree_digest(root), before)  # jobs, nominations, authority and claim: unchanged
+        self.assertEqual((box.provider.reads, box.reader.asked), (provider_reads, reader_asked))
+
+        # A missing, unreadable, corrupt or other-target ownership record fails closed on a fresh
+        # state root nobody holds: a refusal, never a creation.
+        variants = {
+            "never initialized": ("not initialized", None),
+            "record removed": ("not initialized", lambda d: (d / "claim.json").unlink()),
+            "record not owner-only": ("record unreadable", lambda d: (d / "claim.json").chmod(0o666)),
+            "record corrupt": ("record unreadable", lambda d: (d / "claim.json").write_text("{not json")),
+            "record wrong shape": ("record unreadable", lambda d: (d / "claim.json").write_text(
+                json.dumps({"version": 1, "epoch": -1}))),
+            "record of another target": ("target mismatch", lambda d: (d / "claim.json").write_text(json.dumps(
+                {"version": 1, "repository_id": 9999, "repository": "other/repo", "controller_id": None,
+                 "epoch": 0, "acquired_at": None}))),
+            "lock file removed": ("record unreadable", lambda d: (d / "claim.lock").unlink()),
+        }
+        for label, (category, damage) in variants.items():
+            with self.subTest(record=label):
+                state = self.fresh_root(label.replace(" ", "-"))
+                if damage is not None:
+                    _controller_claim.initialize(state, FIXTURE_TARGET)
+                    damage(state / "controller")
+                snapshot = tree_digest(state)
+                effects = CountingEffects()
+                contender = FakeContender("fake-controller-4", self.directory / "x.json", effects, state,
+                                          self.clock)
+                self.assertEqual(contender.step(), "deferred")
+                self.assertEqual((contender.deferred, effects.total()), (category, 0))
+                self.assertEqual(tree_digest(state), snapshot)  # nothing was created or changed
+                if damage is None:
+                    self.assertFalse((state / "controller").exists())
+                if label == "record removed":
+                    self.assertFalse((state / "controller" / "claim.json").exists())
+
+        # The holder itself fails closed when its record or lock file is damaged underneath it.
+        record_path, lock_path = claim_dir / "claim.json", claim_dir / "claim.lock"
+        original = record_path.read_bytes()
+        tampered = {
+            "record removed": ("not initialized", lambda: record_path.unlink()),
+            "record corrupt": ("record unreadable", lambda: record_path.write_text("{not json")),
+            "record of another target": ("target mismatch", lambda: record_path.write_text(json.dumps(
+                {**json.loads(original), "repository_id": 9999}))),
+            "epoch advanced by someone else": ("claim lost", lambda: record_path.write_text(json.dumps(
+                {**json.loads(original), "epoch": 2}))),
+        }
+        for label, (category, damage) in tampered.items():
+            with self.subTest(holder=label):
+                try:
+                    damage()
+                    self.refused_claim(category, _controller_claim.require_held)
+                    with self.assertRaises(CheckpointRefused) as caught:
+                        effect_checkpoint(job, "push", digest, "before")
+                    self.assertEqual(caught.exception.category, "claim not held")
+                finally:
+                    record_path.write_bytes(original)
+                    record_path.chmod(0o600)
+        with self.subTest(holder="lock file replaced by another file"):
+            held_copy = lock_path.read_bytes()
+            lock_path.unlink()
+            lock_path.write_bytes(held_copy)
+            lock_path.chmod(0o600)
+            self.refused_claim("claim lost", _controller_claim.require_held)
+
+    def test_claim_acquire_epoch_and_transfer_authorizer(self):
+        state = self.fresh_root("epoch")
+        record_path = state / "controller" / "claim.json"
+        with self.subTest("an uninitialized state root is a refusal and creates nothing"):
+            self.refused_claim("not initialized", _controller_claim.acquire, state, FIXTURE_TARGET,
+                               "fixture-controller-1", clock=self.clock)
+            self.assertFalse((state / "controller").exists())
+        with self.subTest("explicit initialization creates the sole record, once"):
+            record = _controller_claim.initialize(state, FIXTURE_TARGET)
+            self.assertEqual((record["epoch"], record["controller_id"], record["acquired_at"]), (0, None, None))
+            self.assertEqual(json.loads(record_path.read_text()), record)
+            self.assertEqual(oct(record_path.stat().st_mode & 0o777), "0o600")
+            self.refused_claim("already initialized", _controller_claim.initialize, state, FIXTURE_TARGET)
+        with self.subTest("invalid arguments are refused"):
+            for bad in ({"repository_id": 0, "repository": "x/y"}, {"repository_id": 1}, "x", None):
+                self.refused_claim("invalid argument", _controller_claim.acquire, state, bad, "fixture-c1",
+                                   clock=self.clock)
+            for bad in ("", "Bad Id", None, 5, "x" * 65):
+                self.refused_claim("invalid argument", _controller_claim.acquire, state, FIXTURE_TARGET, bad,
+                                   clock=self.clock)
+            self.refused_claim("invalid argument", _controller_claim.acquire, state, FIXTURE_TARGET, "fixture-c1",
+                               clock=lambda: 0)
+            self.assertEqual(json.loads(record_path.read_text())["epoch"], 0)
+        with self.subTest("the first acquire takes the lock and durably increments the epoch"):
+            taken = _controller_claim.acquire(state, FIXTURE_TARGET, "fixture-c1", clock=self.clock)
+            self.assertEqual((taken["epoch"], taken["controller_id"], taken["acquired_at"]),
+                             (1, "fixture-c1", self.clock.now))
+            self.assertEqual(json.loads(record_path.read_text()), taken)
+            self.assertEqual(_controller_claim.require_held(), taken)
+            self.assertEqual(_controller_claim.held_state_root(), os.path.abspath(state))
+        with self.subTest("a second acquire while held is contended, whatever authorizer it brings"):
+            self.refused_claim("contended", _controller_claim.acquire, state, FIXTURE_TARGET, "fixture-c2",
+                               clock=self.clock, authorizer=fixture_authorizer)
+            self.assertEqual(json.loads(record_path.read_text())["epoch"], 1)
+        _controller_claim.reset_claim()
+        with self.subTest("require_held fails once the claim is released"):
+            self.refused_claim("not held", _controller_claim.require_held)
+        calls = []
+
+        def recording(previous, controller_id):
+            calls.append((previous["epoch"], previous["controller_id"], controller_id))
+            return True
+
+        with self.subTest("acquiring over a prior epoch is a transfer and needs an authorizer"):
+            self.refused_claim("transfer not authorized", _controller_claim.acquire, state, FIXTURE_TARGET,
+                               "fixture-c2", clock=self.clock)
+            for answer in (False, None, "yes", 1):
+                self.refused_claim("transfer not authorized", _controller_claim.acquire, state, FIXTURE_TARGET,
+                                   "fixture-c2", clock=self.clock, authorizer=lambda *_a, answer=answer: answer)
+
+            def explode(previous, controller_id):
+                raise RuntimeError("authorizer failure")
+
+            self.refused_claim("transfer not authorized", _controller_claim.acquire, state, FIXTURE_TARGET,
+                               "fixture-c2", clock=self.clock, authorizer=explode)
+            self.refused_claim("transfer not authorized", _controller_claim.acquire, state, FIXTURE_TARGET,
+                               "fixture-c2", clock=self.clock, authorizer="not callable")
+            self.assertEqual(json.loads(record_path.read_text())["epoch"], 1)  # no refusal changed anything
+            self.refused_claim("not held", _controller_claim.require_held)
+        with self.subTest("an authorized transfer increments the epoch again"):
+            self.clock.advance(5)
+            moved = _controller_claim.acquire(state, FIXTURE_TARGET, "fixture-c2", clock=self.clock,
+                                              authorizer=recording)
+            self.assertEqual((moved["epoch"], moved["controller_id"], moved["acquired_at"]),
+                             (2, "fixture-c2", self.clock.now))
+            self.assertEqual(calls, [(1, "fixture-c1", "fixture-c2")])
+            self.assertEqual(json.loads(record_path.read_text()), moved)
+        with self.subTest("a different target is refused"):
+            _controller_claim.reset_claim()
+            self.refused_claim("target mismatch", _controller_claim.acquire, state,
+                               {"repository_id": 4242, "repository": "other/repo"}, "fixture-c1",
+                               clock=self.clock, authorizer=fixture_authorizer)
+        with self.subTest("module structure: no fence import, rank direction, offline"):
+            path = ROOT / "factory" / "bin" / "_controller_claim.py"
+            source = path.read_text()
+            self.assertNotIn("_effect_fence", imported_modules(source))
+            self.assertEqual(import_direction_violations("_controller_claim", source), [])
+            self.assertEqual(offline_violations(source), [])
+            self.assertLess(MODULE_RANKS["_nomination_authority"], MODULE_RANKS["_controller_claim"])
+            self.assertLess(MODULE_RANKS["_controller_claim"], MODULE_RANKS["_effect_fence"])
+            self.assertFalse(any(isinstance(node, ast.Call) and getattr(node.func, "attr", "") in
+                                 ("getenv", "system", "Popen") for node in ast.walk(ast.parse(source))))
+            store_source = (ROOT / "factory" / "bin" / "_nomination_store.py").read_text()
+            self.assertNotIn("_controller_claim", imported_modules(store_source))
+
+    def test_scenario_concurrency_bound(self):
+        self.assertEqual((FixtureLimits.concurrency, json.loads((ROOT / "factory" / "config.json").read_text())[
+            "concurrency"]), (1, 1))  # the default is one
+        self.make_checkout()
+        calls = install_spies(self)
+        clock = self.clock
+        listing = lambda: sorted(path.name for path in self.jobs.iterdir()) if self.jobs.exists() else []
+        job_dirs = lambda: [name for name in listing() if not name.startswith(".")]
+
+        with self.subTest("limit 1: the first admission starts, the second at the limit is QUEUED"):
+            store = self.configure_gate(clock)
+            outcomes, error = self.attempt(fixture_nomination(5001, issue=301), name="one-a", issue_number=301,
+                                           target=TARGET_JOB)
+            self.assertEqual((outcomes, error), ([TARGET_JOB], None))
+            self.assertEqual(calls["publish"], 1)
+            before = (listing(), tree_digest(self.jobs))
+            calls.update(publish=0)
+            queued = fixture_nomination(5002, issue=302)
+            outcomes, error = self.attempt(queued, name="one-b", issue_number=302, target="002-add-a-number")
+            self.assertEqual(outcomes, [QUEUED])
+            self.assertIsInstance(error, ValidationError)
+            self.assertEqual(calls["publish"], 0)  # no intent was published
+            self.assertEqual((listing(), tree_digest(self.jobs)), before)  # no intent file, no job directory
+            self.assertEqual(job_dirs(), [TARGET_JOB])
+            self.assertEqual(store.read_record(queued.key)["disposition"], QUEUED)
+
+        with self.subTest("a Limits concurrency that differs from the configured one is refused before any write"):
+            for declared in (2, 3):
+                store = self.configure_gate(clock, concurrency=declared)
+                entries, audit, snapshot = store.entries(), store.audit_records(), (listing(), tree_digest(self.jobs))
+                outcomes, error = self.attempt(fixture_nomination(5003 + declared, issue=310 + declared),
+                                               name=f"mismatch-{declared}", issue_number=310 + declared,
+                                               target="002-add-a-number")
+                self.assertEqual(outcomes, [])
+                self.assertIsInstance(error, ValidationError)
+                self.assertIn("concurrency limit does not match", str(error))
+                self.assertEqual((store.entries(), store.audit_records()), (entries, audit))
+                self.assertEqual((listing(), tree_digest(self.jobs)), snapshot)
+
+        # A second checkout whose configured concurrency is 2.
+        self.make_checkout()
+        calls.update(publish=0, holds=0)
+        self.set_config_concurrency(2)
+        with self.subTest("limit 2: the second admission starts, the third beyond the limit is QUEUED"):
+            store = self.configure_gate(clock, concurrency=2)
+            self.assertEqual(self.attempt(fixture_nomination(5101, issue=401), name="two-a", issue_number=401,
+                                          target="001-add-a-number")[0], ["001-add-a-number"])
+            self.assertEqual(self.attempt(fixture_nomination(5102, issue=402), name="two-b", issue_number=402,
+                                          target="002-add-a-number")[0], ["002-add-a-number"])
+            self.assertEqual(calls["publish"], 2)
+            before = (listing(), tree_digest(self.jobs))
+            calls.update(publish=0)
+            outcomes, error = self.attempt(fixture_nomination(5103, issue=403), name="two-c", issue_number=403,
+                                           target="003-add-a-number")
+            self.assertEqual(outcomes, [QUEUED])
+            self.assertIsInstance(error, ValidationError)
+            self.assertEqual(calls["publish"], 0)
+            self.assertEqual((listing(), tree_digest(self.jobs)), before)
+            self.assertEqual(job_dirs(), ["001-add-a-number", "002-add-a-number"])
+
+        with self.subTest("across a restart: new store objects on the same directory still hold the bound"):
+            restarted = self.configure_gate(clock, concurrency=2)
+            self.assertIsNot(restarted, store)
+            self.assertEqual(restarted.read_record(fixture_nomination(5103, issue=403).key)["disposition"], QUEUED)
+            before = (listing(), tree_digest(self.jobs))
+            outcomes, error = self.attempt(fixture_nomination(5104, issue=404), name="two-d", issue_number=404,
+                                           target="003-add-a-number")
+            self.assertEqual(outcomes, [QUEUED])
+            self.assertEqual((listing(), tree_digest(self.jobs)), before)
+            self.assertEqual(job_dirs(), ["001-add-a-number", "002-add-a-number"])
+            self.assertEqual(calls["publish"], 0)
+
+    def test_claim_enforced_for_nominated_requests_only(self):
+        box = Sandbox(self)
+        job, nomination = box.add_job(0)
+        _effect_checkpoint.configure(box.store, box.provider, box.reader, fixture_allowlist_check)
+        digest = bind_digest("push", job["id"], {"label": "enforced"})
+        legacy_job = {"id": "002-legacy-job", "issue": 55, "stage": "intake"}
+        box.authority.load(job)  # the authority file exists before the claim is dropped
+        authority_before = box.authority_path(job).read_bytes()
+        provider_reads, reader_asked = box.provider.reads, list(box.reader.asked)
+
+        _controller_claim.reset_claim()  # this process no longer holds the claim
+        with self.subTest("the checkpoint defers a nomination-bound effect before any read or write"):
+            with self.assertRaises(CheckpointRefused) as caught:
+                effect_checkpoint(job, "push", digest, "before")
+            self.assertEqual(caught.exception.category, "claim not held")
+            self.assertEqual((box.provider.reads, box.reader.asked), (provider_reads, reader_asked))
+            self.assertEqual(box.authority_path(job).read_bytes(), authority_before)
+        with self.subTest("a job without the marker is unaffected: zero reads, no claim needed"):
+            self.assertIsNone(effect_checkpoint(legacy_job, "push", digest, "before"))
+            self.assertEqual((box.provider.reads, box.reader.asked), (provider_reads, reader_asked))
+        with self.subTest("the store defers an admission without a passing claim check, writing nothing"):
+            snapshot = tree_digest(box.directory)
+            entries = box.store.entries()
+            new = fixture_nomination(5800, issue=777, created_at=box.clock.now)
+            for label, store in (
+                    ("real require_held passed as the call argument", box.store),
+                    ("no check at all (a store built without one)",
+                     make_store(box.directory, box.clock, box.lock_path, box.jobs, claim_check=None))):
+                with creation_lock(box.lock_path) as handle:
+                    with self.assertRaises(NominationDeferred):
+                        store.admit(new, creation_lock=handle, active_jobs=lambda issue: [],
+                                    capacity=lambda: False,
+                                    **({"claim_check": _controller_claim.require_held,
+                                        "configured_concurrency": FixtureLimits.concurrency}
+                                       if store is box.store else {}))
+                self.assertEqual((store.entries(), tree_digest(box.directory)), (entries, snapshot), label)
+        with self.subTest("positive control: with the claim held the same effect passes"):
+            ensure_claim(box.directory, box.clock)
+            evidence = effect_checkpoint(job, "push", digest, "before")
+            self.assertEqual((evidence.job_id, evidence.action_digest), (job["id"], digest))
+
+        # Through the real job command (cmd_create reaches the store with the real claim check).
+        self.make_checkout()
+        store = self.configure_gate(self.clock)
+        _controller_claim.reset_claim()
+        calls = install_spies(self)
+        with self.subTest("cmd_create defers a nomination when the claim is not held"):
+            nominated = fixture_nomination(5001, issue=301)
+            outcomes, error = self.attempt(nominated, name="deferred", issue_number=301, target=TARGET_JOB)
+            self.assertEqual(outcomes, [])
+            self.assertIsInstance(error, ValidationError)
+            self.assertIn("nomination deferred: controller claim not held", str(error))
+            self.assertEqual(store.entries(), {})
+            self.assertEqual(calls["publish"], 0)
+            self.assertFalse(self.jobs.exists() and any(self.jobs.iterdir()))
+        with self.subTest("positive control: with the claim held the nomination is admitted"):
+            ensure_claim(self.directory, self.clock)
+            outcomes, error = self.attempt(nominated, name="admitted", issue_number=301, target=TARGET_JOB)
+            self.assertEqual((outcomes, error), ([TARGET_JOB], None))
+            self.assertEqual(store.read_record(nominated.key)["disposition"], ADMITTED)
+        with self.subTest("a legacy create needs no claim"):
+            _controller_claim.reset_claim()
+            self.assertEqual(self.legacy_create(401), "002-legacy-fixture")
+
+
+if __name__ == "__main__":
+    unittest.main()

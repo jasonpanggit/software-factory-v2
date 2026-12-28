@@ -36,6 +36,7 @@ import json
 import re
 from dataclasses import dataclass
 
+from _controller_claim import ClaimError, require_held
 from _nomination_authority import (CATEGORIES as AUTHORITY_CATEGORIES, PAUSE_REASONS, STARTED, UNKNOWN,
                                    AuthorityError, NominationAuthority)
 from _nomination_provenance import Rejected, _eligibility
@@ -47,7 +48,7 @@ PHASES = ("before", "confirm", "after")
 SHA256 = re.compile(r"[a-f0-9]{64}")
 # Fixed categories a CheckpointRefused can carry (nothing else, never free text).
 CATEGORIES = tuple(dict.fromkeys(AUTHORITY_CATEGORIES + (
-    "unconfigured", "unbound effect", "permission uncertain", "unconfirmed effect")))
+    "unconfigured", "unbound effect", "permission uncertain", "unconfirmed effect", "claim not held")))
 
 # The call-site registry (DR-04, T-08-11): "<module under factory/bin, no extension>:<function>" ->
 #   {"status": "checkpointed", "gates": [{"effect_class", "checkpoint": call name, "marker": a constant
@@ -183,6 +184,10 @@ def effect_checkpoint(job, effect_class, action_digest, phase="before"):
     """See the module docstring. Returns bound evidence for `before`, else None."""
     if not isinstance(job, dict) or "nomination" not in job:
         return None  # inactive: no store, provider or reader is touched
+    try:
+        require_held()  # plan 08-04: without the controller claim every effect defers, before any read
+    except ClaimError:
+        raise CheckpointRefused("claim not held") from None
     if effect_class not in EFFECT_CLASSES or phase not in PHASES:
         raise CheckpointRefused("invalid effect")
     if not (isinstance(action_digest, str) and SHA256.fullmatch(action_digest)):

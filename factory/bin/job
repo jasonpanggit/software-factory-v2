@@ -965,9 +965,11 @@ def nomination_gate(nomination, number):
             raise
         return False
 
+    from _controller_claim import require_held  # nomination branch only; legacy jobs never import it
     try:
         return gate_store().admit(nomination, creation_lock=_creation_lock,
-                                  active_jobs=active_jobs, capacity=capacity)
+                                  active_jobs=active_jobs, capacity=capacity,
+                                  claim_check=require_held, configured_concurrency=CONCURRENCY)
     except NominationRefused as exc:
         raise Refused(f"nomination refused: {exc.category}") from None
     except NominationStoreError as exc:

@@ -44,11 +44,18 @@ TOMBSTONE_KEYS = frozenset({"version", "key", "repository_id", "issue", "comment
                             "disposition", "job_id", "digest", "seq", "terminal_at", "tombstone"})
 FULL_KEYS = TOMBSTONE_KEYS | {"nomination", "recorded_at"}
 LIMIT_FIELDS = ("window_seconds", "skew_margin_seconds", "retention_seconds", "tombstone_ceiling",
-                "resume_headroom", "audit_retention")
+                "resume_headroom", "audit_retention", "concurrency")
 
 
 class NominationStoreError(Exception):
     """The store cannot be trusted or used; fail closed with a fixed message."""
+
+
+class NominationDeferred(NominationStoreError):
+    """The controller claim is not held, so the request is deferred: nothing was written."""
+
+    def __init__(self):
+        super().__init__("nomination deferred: controller claim not held")
 
 
 class NominationLockError(NominationStoreError):
@@ -163,7 +170,8 @@ def _valid_audit_item(item):
 class NominationStore:
     """The durable nomination, tombstone and audit store for one factory checkout."""
 
-    def __init__(self, directory, limits, clock, lock_path, jobs_dir):
+    def __init__(self, directory, limits, clock, lock_path, jobs_dir, *, claim_check=None,
+                 configured_concurrency=None):
         if not isinstance(limits, Limits):
             raise NominationStoreError("finite limits are required")
         if not callable(clock):
@@ -171,6 +179,12 @@ class NominationStore:
         self.directory = Path(directory)
         self.limits = limits
         self._clock = clock
+        # Optional construction-time defaults for admit's two call arguments (plan 08-04). A store
+        # built without them defers every admission; the production caller (cmd_create) always passes
+        # both explicitly, so these defaults only serve fixtures. The store never imports the claim
+        # module (it ranks below it): the check is a callable handed in.
+        self._claim_check = claim_check
+        self._configured_concurrency = configured_concurrency
         self._lock_path = Path(lock_path)
         self.jobs_dir = Path(jobs_dir)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -352,15 +366,37 @@ class NominationStore:
 
     # ---- admission -----------------------------------------------------------
 
-    def admit(self, nomination, *, creation_lock, active_jobs, capacity):
+    def _require_claim(self, claim_check, configured_concurrency):
+        """Defer (no write, no audit) unless the controller claim check passes, then refuse a
+        concurrency limit that differs from the configured concurrency. A missing check or a
+        missing configured concurrency fails closed."""
+        check = claim_check if claim_check is not None else self._claim_check
+        if not callable(check):
+            raise NominationDeferred
+        try:
+            held = check()
+        except Exception:
+            raise NominationDeferred from None
+        if held is False:
+            raise NominationDeferred
+        configured = (configured_concurrency if configured_concurrency is not None
+                      else self._configured_concurrency)
+        if type(configured) is not int or configured != self.limits.concurrency:
+            raise NominationStoreError("nomination concurrency limit does not match the configured concurrency")
+
+    def admit(self, nomination, *, creation_lock, active_jobs, capacity, claim_check=None,
+              configured_concurrency=None):
         """Decide one authorized request while the caller holds the creation lock.
 
-        Fixed order: window, duplicate lookup, active-job check, capacity,
-        ceiling, then one atomic write. IGNORED_DUPLICATE for an active job is
-        decided before capacity is consulted, so no holds call occurs on it.
-        Returns ADMITTED, QUEUED or IGNORED_DUPLICATE; refusals raise
-        NominationRefused after one audit record.
+        First the controller claim (plan 08-04): without a passing claim check the
+        request is deferred and nothing is written; a Limits concurrency that differs
+        from the configured concurrency is refused. Then the fixed order: window,
+        duplicate lookup, active-job check, capacity, ceiling, then one atomic write.
+        IGNORED_DUPLICATE for an active job is decided before capacity is consulted,
+        so no holds call occurs on it. Returns ADMITTED, QUEUED or IGNORED_DUPLICATE;
+        refusals raise NominationRefused after one audit record.
         """
+        self._require_claim(claim_check, configured_concurrency)
         self._require_lock(creation_lock)
         now = self._now()
         self._check_window(nomination, now)

@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
 import _intake_admission
+import _controller_claim
 import _nominated_executor as executor
 import _nomination_authority
 import _nomination_store
@@ -69,7 +70,7 @@ class FixtureLimits:
     long_wait_audit_seconds = 600
 
     STORE_FIELDS = ("window_seconds", "skew_margin_seconds", "retention_seconds", "tombstone_ceiling",
-                    "resume_headroom", "audit_retention")
+                    "resume_headroom", "audit_retention", "concurrency")
 
     @classmethod
     def store_values(cls, **overrides):
@@ -299,9 +300,55 @@ def creation_lock(path):
         handle.close()
 
 
-def make_store(directory, clock, lock_path, jobs_dir, **overrides):
+def fixture_claim_check():
+    """A store-level test double for the claim check (the store takes a callable and never imports
+    the claim module). Stores built by make_store get it so the earlier modules' direct admit calls
+    keep their meaning; tests of the real claim pass the real require_held or build the store with
+    claim_check=None (which defers every admission)."""
+    return None
+
+
+_KEEP = object()
+
+
+def make_store(directory, clock, lock_path, jobs_dir, *, claim_check=_KEEP, configured_concurrency=_KEEP,
+               **overrides):
+    if claim_check is _KEEP:
+        claim_check = fixture_claim_check
+    if configured_concurrency is _KEEP:
+        configured_concurrency = overrides.get("concurrency", FixtureLimits.concurrency)
     return NominationStore(Path(directory) / "nominations", FixtureLimits.limits(**overrides), clock,
-                           lock_path, jobs_dir)
+                           lock_path, jobs_dir, claim_check=claim_check,
+                           configured_concurrency=configured_concurrency)
+
+
+FIXTURE_TARGET = {"repository_id": REPOSITORY_ID, "repository": REPOSITORY}
+FIXTURE_CONTROLLER = "fixture-controller-1"
+
+
+def fixture_authorizer(previous, controller_id):
+    """The transfer authorizer fixtures use when a state root was claimed before (a restart)."""
+    return True
+
+
+def ensure_claim(state_root, clock=None, *, controller_id=FIXTURE_CONTROLLER):
+    """Make THIS process hold the controller claim for `state_root` (the directory that holds the
+    nominations/ and authority/ directories). Idempotent for the root already held. Initializes the
+    ownership record explicitly when it is absent. Module cleanup releases the claim at the end of the
+    test module; tests with a TestCase also register reset_claim with addCleanup."""
+    import unittest
+    root = os.path.abspath(state_root)
+    if _controller_claim.held_state_root() == root:
+        return
+    _controller_claim.reset_claim()
+    try:
+        _controller_claim.initialize(root, FIXTURE_TARGET)
+    except _controller_claim.ClaimError as error:
+        if error.category != "already initialized":
+            raise
+    _controller_claim.acquire(root, FIXTURE_TARGET, controller_id, clock=clock or FixtureClock(),
+                              authorizer=fixture_authorizer)
+    unittest.addModuleCleanup(_controller_claim.reset_claim)
 
 
 def admit_under_lock(store, lock_path, nomination, *, active=(), full=False):
@@ -332,6 +379,7 @@ def bound_job(store, lock_path, nomination, job_id="001-add-a-number"):
         store.bind_job(nomination.key, job_id, creation_lock=handle)
         store.mark_published(nomination.key, creation_lock=handle)
     _nomination_store.configure_gate(store)
+    ensure_claim(Path(store.directory).parent)
     return {"id": job_id, "issue": nomination.issue, "stage": "running",
             "nomination": {"key": nomination.key, "digest": nomination.digest}}
 
@@ -550,6 +598,8 @@ class CheckoutMixin:
         store = make_store(self.directory, clock, self.lock_path, self.jobs, **overrides)
         _nomination_store.configure_gate(store)
         self.addCleanup(_nomination_store.reset_gate)
+        ensure_claim(self.directory, clock)
+        self.addCleanup(_controller_claim.reset_claim)
         return store
 
     def run_nominated_create(self, state, provider, nomination, outcomes):
