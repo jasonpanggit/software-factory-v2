@@ -12,6 +12,7 @@ the network.
 """
 
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -33,7 +34,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
 import test_nominated_integration as base  # a module import: discovery must not run its TestCase twice
-from _dashboard_proof import _chromium, _DevTools, _observe, find_browser
+from _dashboard_proof import (_chromium, _DevTools, _observe, _route_bytes, capture_ui_snapshot,
+                              find_browser)
+from _nominated_executor import perform
+from _nominated_grant import read_scope
+from _nominated_runner import drive, execute, require_nomination
+from _nominated_validation import controller_names
+from _validation_state import PreDispatchRefused, ValidationError, read_run
 
 REPOSITORY = "jasonpanggit/software-factory-v2-sandbox"
 REPOSITORY_ID = 990001
@@ -395,6 +402,340 @@ class NominationRunTests(unittest.TestCase):
                 self.assertEqual(argv[1], "get-url", argv)
             if argv[0] == "config":
                 self.assertIn("--get", argv)
+
+    # The tests below use the legacy admission fixture, which patches factory code; see the module
+    # docstring.
+
+    def bind_fixture_grant(self, grant_path):
+        """Let the real nominate command bind the fixture's grant, then restore its mock provider."""
+        draft = json.loads(grant_path.read_text())
+        for key in ("inputs", "provider", "issue_digest"):
+            del draft[key]
+        self.write_private(grant_path, draft)
+        self.serve_github(self.github())
+        result = self.nominate(grant_path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        grant = json.loads(grant_path.read_text())
+        grant["provider"] = {"name": "github-copilot", "hook_files": {}}
+        return grant
+
+    def admission(self, *, name, mutate=None, bind=True, **options):
+        """configure_admission whose grant is bound (and optionally altered) before the real create."""
+        real_create = base.create
+
+        def create_nominated(state, checkout, *args, **kwargs):
+            grant_path = kwargs["grant_path"]
+            grant = self.bind_fixture_grant(grant_path) if bind else json.loads(grant_path.read_text())
+            if mutate is not None:
+                mutate(grant)
+            self.write_private(grant_path, grant)
+            self.write_receipt(kwargs["receipt_path"], grant_path, grant["run_id"])
+            return real_create(state, checkout, *args, **kwargs)
+
+        acceptance = {"decision": "ACCEPT", "reference": REFERENCE, "risk": "low", "surfaces": []}
+        with patch.object(base, "create", create_nominated):
+            return self.configure_admission(name=name, acceptance=acceptance, **options)
+
+    def assert_bind_refused(self, grant_path, state, category, **options):
+        """nominate exits 1 with the fixed category, leaves the draft as it was and creates nothing."""
+        before = grant_path.read_bytes()
+        files = sorted(path.name for path in self.directory.iterdir())
+        result = self.nominate(grant_path, **options)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (1, "", f"nomination refused: {category}\n"))
+        self.assertEqual(grant_path.read_bytes(), before)
+        self.assertEqual(sorted(path.name for path in self.directory.iterdir()), files)
+        self.assertFalse(state.exists())
+
+    def new_draft(self):
+        self.copy_operator_files()
+        state, grant_path = self.directory / "refused.json", self.directory / "refused.grant.json"
+        self.write_private(grant_path, self.draft(state))
+        return state, grant_path
+
+    def test_bind_refuses_invalid_nomination(self):
+        state, grant_path = self.new_draft()
+
+        def responses(value):
+            return value["responses"]
+
+        def comment(value):
+            return responses(value)[COMMENT_ENDPOINT]
+
+        def role(name):
+            return lambda value: responses(value)[PERMISSION_ENDPOINT].update(role_name=name)
+
+        def other_issue(value):
+            comment(value)["issue_url"] = f"https://api.github.com/repos/{REPOSITORY}/issues/31"
+            responses(value)[f"{REPO_ENDPOINT}/issues/31"] = {"number": 31, "title": TITLE, "body": BODY}
+
+        cases = (
+            ("other body", "body not the exact command",
+             lambda value: comment(value).update(body="/factory run now")),
+            ("edited", "edited or edit marker not equal to creation time",
+             lambda value: comment(value).update(updated_at="2026-12-29T08:00:01Z")),
+            ("pull request", "not an issue",
+             lambda value: responses(value)[ISSUE_ENDPOINT].update(pull_request={})),
+            ("comment on another issue", "comment mismatch", other_issue),
+            ("deleted comment", "re-fetch unavailable", lambda value: responses(value).pop(COMMENT_ENDPOINT)),
+            ("unreadable comment", "re-fetch unavailable",
+             lambda value: value["failures"].update({COMMENT_ENDPOINT: 403})),
+            ("role read", "ineligible", role("read")),
+            ("role triage", "ineligible", role("triage")),
+            ("role none", "ineligible", role("none")),
+            ("custom role", "permission uncertain", role("release-manager")),
+            ("permission request failure", "permission uncertain",
+             lambda value: value["failures"].update({PERMISSION_ENDPOINT: 403})),
+        )
+        for label, category, change in cases:
+            with self.subTest(label):
+                value = self.github()
+                change(value)
+                self.serve_github(value)
+                self.assert_bind_refused(grant_path, state, category)
+        with self.subTest("unlisted author"):
+            self.serve_github(self.github())
+            other = self.directory / "other-allowlist.json"
+            self.write_allowlist(other, users=(AUTHOR_ID + 1,))
+            self.assert_bind_refused(grant_path, state, "ineligible", allowlist=other)
+        with self.subTest("control: the unaltered answers bind"):
+            self.serve_github(self.github())
+            result = self.nominate(grant_path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_bind_refuses_unsafe_allowlist_or_draft(self):
+        state, grant_path = self.new_draft()
+        self.serve_github(self.github())
+        good = self.directory / "allowlist.json"
+        wide = self.directory / "wide.json"
+        self.write_allowlist(wide)
+        wide.chmod(0o644)
+        linked = self.directory / "linked.json"
+        linked.symlink_to(good)
+        parent = self.directory / "linked-parent"
+        real = self.directory / "real-parent"
+        real.mkdir()
+        self.write_allowlist(real / "allowlist.json")
+        parent.symlink_to(real)
+        inside = self.root / "allowlist.json"
+        self.write_allowlist(inside)
+        cases = [("mode 0644", wide), ("symlinked file", linked), ("symlinked parent", parent / "allowlist.json"),
+                 ("inside the checkout", inside), ("relative path", "allowlist.json"), ("missing", "/nonexistent")]
+        for index, (label, content) in enumerate((
+                ("not JSON", "{"), ("extra key", {"version": 1, "users": [AUTHOR_ID], "note": "x"}),
+                ("boolean user", {"version": 1, "users": [True, AUTHOR_ID]}),
+                ("string user", {"version": 1, "users": [str(AUTHOR_ID), AUTHOR_ID]}),
+                ("other version", {"version": 2, "users": [AUTHOR_ID]}),
+                ("duplicate key", f'{{"version": 1, "users": [], "users": [{AUTHOR_ID}]}}'))):
+            path = self.directory / f"malformed-{index}.json"
+            self.write_private(path, content)
+            cases.append((f"malformed: {label}", path))
+        for label, allowlist in cases:
+            with self.subTest(label):
+                self.assert_bind_refused(grant_path, state, "ineligible", allowlist=allowlist)
+
+        original = json.loads(grant_path.read_text())
+        acceptance = original["intake_acceptance"]
+        drafts = (
+            ("existing block", {"nomination": {}}),
+            ("existing pins", {"inputs": {}}),
+            ("existing provider", {"provider": {}}),
+            ("existing issue digest", {"issue_digest": "a" * 64}),
+            ("hook mode", {"hook_mode": "local-risk"}),
+            ("plain reference", {"intake_acceptance": {**acceptance, "reference": "maintainer-nomination"}}),
+            ("another comment's reference",
+             {"intake_acceptance": {**acceptance, "reference": "nomination-comment-1"}}),
+            ("non-admission version", {"version": 2}),
+            ("another checkout", {"checkout": str(self.directory)}),
+        )
+        self.gh_log.write_text("")
+        for label, change in drafts:
+            with self.subTest(label):
+                self.write_private(grant_path, {**original, **change})
+                self.assert_bind_refused(grant_path, state, "provenance unestablished")
+        with self.subTest("group-readable"):
+            self.write_private(grant_path, original)
+            grant_path.chmod(0o640)
+            self.assert_bind_refused(grant_path, state, "provenance unestablished")
+        with self.subTest("an unsafe draft is refused before GitHub is read"):
+            self.assertEqual(self.gh_calls(), [])
+        with self.subTest("control: the safe draft and allowlist bind"):
+            grant_path.chmod(0o600)
+            result = self.nominate(grant_path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_grant_binding_is_strict(self):
+        refused = "nomination binding is missing or altered"
+        state, _, _, _ = self.admission(name="control")
+        self.assertEqual(read_run(state)["grant"]["nomination"]["comment_id"], COMMENT_ID)
+
+        def block(**changes):
+            return lambda grant: grant["nomination"].update(changes)
+
+        def reference(value):
+            return lambda grant: grant["intake_acceptance"].update(reference=value)
+
+        cases = [
+            ("reference prefix without block", lambda grant: grant.pop("nomination")),
+            ("plain reference with block", reference("maintainer-nomination")),
+            ("another comment's reference", reference("nomination-comment-1")),
+            ("extra key", block(note="x")),
+            ("block is not an object", lambda grant: grant.update(nomination=[])),
+            ("boolean repository id", block(repository_id=True)),
+            ("boolean author id", block(author_id=True)),
+            ("zero creation time", block(created_at=0)),
+            ("text repository id", block(repository_id=str(REPOSITORY_ID))),
+            ("fractional comment id", block(comment_id=float(COMMENT_ID))),
+            ("issue mismatch", block(issue=31)),
+            ("relative allowlist path", block(allowlist="allowlist.json")),
+            ("invalid login", block(author_login="../escape")),
+        ]
+        cases += [(f"missing {key}", lambda grant, key=key: grant["nomination"].pop(key))
+                  for key in ("repository_id", "issue", "comment_id", "author_id", "author_login",
+                              "created_at", "allowlist")]
+        for index, (label, mutate) in enumerate(cases):
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValidationError, refused):
+                    self.admission(name=f"strict-{index}", mutate=mutate)
+                self.assertFalse((self.directory / f"strict-{index}.json").exists())
+
+        with self.subTest("block on a non-admission grant"):
+            added = copy.deepcopy(read_run(state)["grant"]["nomination"])
+            with self.assertRaisesRegex(ValidationError, refused):
+                self.admission(name="legacy", revision=2, bind=False,
+                               mutate=lambda grant: grant.update(nomination=added))
+            self.assertFalse((self.directory / "legacy.json").exists())
+
+    def test_gh_reads_fail_closed(self):
+        state, _, _, _ = self.admission(name="bound")
+        run = read_run(state)
+        grant = read_scope(state, run)
+        good = self.github()
+        self.gh_log.write_text("")
+        require_nomination(self.root, run, grant)
+        self.assertEqual({argv[5] for argv in self.gh_calls()},
+                         {REPO_ENDPOINT, COMMENT_ENDPOINT, ISSUE_ENDPOINT, PERMISSION_ENDPOINT})
+        draft_state, draft_path = self.new_draft()
+
+        def refused(category, value):
+            self.serve_github(value)
+            with self.assertRaises(PreDispatchRefused) as caught:
+                require_nomination(self.root, run, grant)
+            self.assertEqual(str(caught.exception),
+                             f"nomination check refused: {category}; transition not dispatched")
+
+        def changed(endpoint, **changes):
+            value = copy.deepcopy(good)
+            value["responses"][endpoint].update(changes)
+            return value
+
+        def issue_url(address):
+            return changed(COMMENT_ENDPOINT, issue_url=address)
+
+        api = "https://api.github.com/repos"
+        with self.subTest("wrong repository id"):
+            refused("comment mismatch", changed(REPO_ENDPOINT, id=REPOSITORY_ID + 1))
+        with self.subTest("comment response with another id"):
+            refused("re-fetch unavailable", changed(COMMENT_ENDPOINT, id=COMMENT_ID + 1))
+        with self.subTest("issue_url naming another issue"):
+            value = issue_url(f"{api}/{REPOSITORY}/issues/31")
+            value["responses"][f"{REPO_ENDPOINT}/issues/31"] = {"number": 31, "title": TITLE, "body": BODY}
+            refused("comment mismatch", value)
+        for address in (f"{api}/someone/software-factory-v2-sandbox/issues/30",
+                        f"{api}/jasonpanggit/other/issues/30", f"{api}/{REPOSITORY}-x/issues/30",
+                        f"{api}/jasonpanggit/software-factory-v2/issues/30",
+                        f"https://example.invalid/repos/{REPOSITORY}/issues/30",
+                        f"{api}/{REPOSITORY}/issues/30/", f"{api}/{REPOSITORY}/issues/030", None):
+            with self.subTest("issue_url", address=address):
+                refused("re-fetch unavailable", issue_url(address))
+        with self.subTest("issue response number differing"):
+            refused("re-fetch unavailable", changed(ISSUE_ENDPOINT, number=31))
+        for label, user in (("another user.id", {"id": AUTHOR_ID + 1}), ("missing user.id", {}),
+                            ("missing user", None)):
+            with self.subTest("permission answer", case=label):
+                refused("permission uncertain", changed(PERMISSION_ENDPOINT, user=user))
+        with self.subTest("oversized response"):
+            refused("re-fetch unavailable", changed(COMMENT_ENDPOINT, padding="x" * (1024 * 1024)))
+        with self.subTest("response that is not an object"):
+            value = copy.deepcopy(good)
+            value["responses"][COMMENT_ENDPOINT] = [value["responses"][COMMENT_ENDPOINT]]
+            refused("re-fetch unavailable", value)
+        with self.subTest("a login that is not a login never enters a request path"):
+            self.gh_log.write_text("")
+            refused("permission uncertain",
+                    changed(COMMENT_ENDPOINT, user={"login": "../../other", "id": AUTHOR_ID}))
+            self.assertEqual([argv[5] for argv in self.gh_calls() if "collaborators" in argv[5]], [])
+        for field in ("created_at", "updated_at"):
+            for stamp in (None, CREATED_EPOCH, "2026-12-29T08:00:00.000Z", "2026-12-29T08:00:00+00:00",
+                          "2026-02-30T08:00:00Z"):
+                with self.subTest("timestamp", field=field, stamp=stamp):
+                    refused("provenance unestablished", changed(COMMENT_ENDPOINT, **{field: stamp}))
+        for endpoint, category in ((REPO_ENDPOINT, "re-fetch unavailable"),
+                                   (COMMENT_ENDPOINT, "re-fetch unavailable"),
+                                   (ISSUE_ENDPOINT, "re-fetch unavailable"),
+                                   (PERMISSION_ENDPOINT, "permission uncertain")):
+            for status in (403, 404, 429):
+                value = copy.deepcopy(good)
+                value["failures"][endpoint] = status
+                with self.subTest("re-check", endpoint=endpoint, status=status):
+                    refused(category, value)
+                with self.subTest("bind", endpoint=endpoint, status=status):
+                    self.serve_github(value)
+                    self.assert_bind_refused(draft_path, draft_state, category)
+            with self.subTest("timeout", endpoint=endpoint), patch("_nominated_comment.TIMEOUT", 2):
+                value = copy.deepcopy(good)
+                value["failures"][endpoint] = "sleep"
+                started = time.monotonic()
+                refused(category, value)
+                self.assertLess(time.monotonic() - started, 8)
+
+        canonical = "JasonPangGit/Software-Factory-V2-Sandbox"
+        value = changed(REPO_ENDPOINT, full_name=canonical)
+        value["responses"][COMMENT_ENDPOINT]["issue_url"] = f"{api}/{canonical}/issues/30"
+        with self.subTest("canonical casing is accepted"):
+            self.serve_github(value)
+            require_nomination(self.root, run, grant)
+            result = self.nominate(draft_path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("someone/software-factory-v2-sandbox", "jasonpanggit/other", f"{REPOSITORY}-x",
+                     "jasonpanggit/software-factory-v2", None):
+            with self.subTest("full_name", name=name):
+                refused("re-fetch unavailable", changed(REPO_ENDPOINT, full_name=name))
+
+    def test_runs_without_nomination_read_no_comment(self):
+        state, target, provider, _ = self.configure_admission()
+        self.gh_log.write_text("")
+        drive(state, self.root, perform, read_provider=provider)
+        execute(state, self.root, self.approved(state, "create"), perform, read_provider=provider)
+        paused = drive(state, self.root, perform, read_provider=provider)
+        self.assertEqual(paused["pending"]["operation"], "advance-spec")
+        self.assertEqual(self.gh_calls(), [])
+
+        run = read_run(state)
+        self.assertNotIn("nomination", run["grant"])
+        # The pins of a run without a nomination, written out as they were before this change.
+        self.assertEqual(controller_names(run), [
+            "_nominated_validation.py", "_nominated_runner.py", "_nominated_evidence.py",
+            "_nominated_remote.py", "_nominated_auth.py", "_nominated_preflight.py",
+            "_nominated_executor.py", "_nominated_usage.py", "_validation_state.py", "_proof.py",
+            "_proof_cli.py", "_worktree.py", "_config.py", "_dashboard_proof.py", "_validation_report.py",
+            "_nominated_grant.py", "_nominated_git_guard.py", "_intake_admission.py"])
+        self.assertEqual(set(run["pending"]["context"]["factory_files"]), {
+            "factory/config.json", "factory/checks.sh",
+            *(f"factory/bin/{name}" for name in (
+                "job", "dispatch", "route", "gate", "_worktree.py", "_config.py", "_proof.py", "_proof_cli.py",
+                "_nominated_evidence.py", "_validation_state.py", "_intake_admission.py",
+                "_nominated_git_guard.py")),
+            *(f".github/agents/factory-nominated-{role}.agent.md"
+              for role in ("approver", "builder", "reviewer-code", "spec-writer"))})
+
+        job = json.loads((self.root / "factory" / "jobs" / target / "job.json").read_text())
+        self.assertEqual(set(job["intake"]), {"decision", "risk", "surfaces", "source", "reference"})
+        served = capture_ui_snapshot(self.root, run, "none")["jobs"][target]["job"]
+        self.assertEqual(served["intake"], {"source": "maintainer"})
+        self.assertNotIn("nominator", served)
+        routes, _ = _route_bytes(run, None)
+        self.assertEqual(set(routes), {"dashboard.html", "validation.json", "report.md"})
 
 
 if __name__ == "__main__":
