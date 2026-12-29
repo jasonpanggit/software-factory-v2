@@ -314,6 +314,8 @@ blocking the issue (O-22). So does an interrupted `merge-nominated`.
 - Remains: retention can start late, never early in the tested cases. On the merge path it waits for the next
   admission when no gate is configured in the process (a separate `job merge-nominated` process has none). A job
   folder deleted by hand is never marked. A pruned record makes later ledger writes fail closed (O-21).
+- Correction 2026-12-29: "never early" did not cover a failed directory sync after the replace; retention then
+  started early and a second job could be allowed (also O-01). Fixed in `5b52df7`; see "Review fixes" below.
 
 ### O-07: closed within a structural limit (not proof)
 
@@ -337,6 +339,8 @@ blocking the issue (O-22). So does an interrupted `merge-nominated`.
 - Remains: a refused creation is not reconciled (O-20). A marker-less job never reaches the store. The message
   "nomination record cannot be reconciled" does not reach the caller: `with_job_intake` replaces it with its
   general refusal.
+- Correction 2026-12-29: recovery could also close another interrupted nomination of the issue, and a legacy
+  recovery could change the store. Fixed in `a3d24d2` and `1c1461c`; see "Review fixes" below.
 
 ### O-14: closed as a recheck; a check-then-write window remains
 
@@ -352,6 +356,8 @@ blocking the issue (O-22). So does an interrupted `merge-nominated`.
   `test_gap_o15_the_resume_write_path_has_only_the_gate_as_caller`.
 - Remains: a pause recorded after the gate's second read is not seen by the gate (the effect checkpoint still
   refuses effects). The store's resume methods do not check the pause themselves; the caller scan is by name.
+- Correction 2026-12-29: a clearable pause reported again, identically, after the decision was erased and the job
+  dispatched. Fixed in `53e343d`; see "Review fixes" below.
 
 ### O-16: closed where the claim binding is passed
 
@@ -380,3 +386,28 @@ blocking the issue (O-22). So does an interrupted `merge-nominated`.
 - MD-2 accepted: the shared-pause recheck is added in the recovery gate.
 - MD-3 accepted: O-14 is a recheck only; no lock is held across the write and the window remains.
 - MD-4 accepted: O-20 is left open. O-20 and O-22 are accepted as known limits of 8.1.
+
+## Review fixes (recorded 2026-12-29, after `1c1461c`)
+
+A review found three blockers, and the maintainer approved fixing exactly those. Details, mutations and limits:
+`../08.1-phase-8-gap-closure/08.1-REVIEW-FIXES.md`. Full suite on `1c1461c`: `Ran 835 tests`, `OK`. Offline and
+against fakes; this is not a verification run or an independent review.
+
+- B1 (O-01, O-02): a visible terminal `job.json` whose directory sync had failed started retention and could
+  allow a second job. Fixed in `5b52df7`.
+- B2 (O-15, remediation C item C2): an identical repeated shared-failure report could be erased by a recovery that
+  had already decided. Fixed in `53e343d`.
+- B3 (O-09): intake recovery could close another interrupted nomination of the same issue, including from a legacy
+  recovery. Fixed in `a3d24d2` and `1c1461c`.
+
+New, and NOT fixed:
+
+- A nomination whose identity recovery cannot establish stays `admitted-unpublished` and blocks its issue (same
+  effect as O-20): a record written without the action id (no production writer), or a recovery with no readable
+  `job.json` that meets a store error or no configured gate.
+- A report over an unreadable or invalid pause record replaces it and drops its kinds.
+- A report that cannot write the pause record leaves the generation unchanged.
+- No production path now removes orphan temporary files from the nomination store.
+- Intake recovery takes the `job.json` at the target job id to decide "legacy or nomination", even one of another
+  intake; it can then miss a record, but not settle another one.
+- `.planning/STATE.md` still says 827 tests (not editable in this round).
