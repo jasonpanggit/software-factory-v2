@@ -432,6 +432,57 @@ def shared_pause_state(state_root):
         return "unreadable"
 
 
+def shared_pause_record(state_root):
+    """Read-only: the shared pause record as the STRICT reader validates it, None when there is none, or
+    'unreadable' when it cannot be read or does not validate (remediation C, C2: the recovery gate reads the
+    record with the same validator as every other reader, never with a looser one of its own)."""
+    try:
+        with _Directory(state_root) as directory:
+            return _read_shared_pause(directory)
+    except ClaimError:
+        return "unreadable"
+
+
+def clear_shared_pause(state_root, may_clear):
+    """Clear the shared pause record under `shared-pause.lock`, the lock every report holds while it merges
+    (remediation C, C2). Under the lock the record is read with the strict validator, `may_clear(record)` is
+    asked about THAT fresh record, and only then is it unlinked, so a report that added a kind after the
+    caller's own earlier read cannot be erased. A record that is unreadable or does not validate is never
+    cleared. Returns True when no record exists afterwards (a missing record counts), False otherwise."""
+    try:
+        with _Directory(state_root) as directory:
+            try:
+                lock = os.open(SHARED_PAUSE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            except OSError:
+                return False
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    record = _read_shared_pause(directory)
+                except ClaimError:
+                    return False  # malformed: not clearable (fail closed)
+                if record is None:
+                    return True
+                try:
+                    allowed = may_clear(dict(record)) is True
+                except Exception:
+                    allowed = False
+                if not allowed:
+                    return False
+                try:
+                    os.unlink(SHARED_PAUSE_NAME, dir_fd=directory)
+                except FileNotFoundError:
+                    return True
+                os.fsync(directory)
+                return True
+            except OSError:
+                return False
+            finally:
+                os.close(lock)
+    except ClaimError:
+        return False
+
+
 def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
     """Classify a failure and pause by scope.
 

@@ -66,7 +66,8 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
-from _controller_claim import CLAIM_DIRECTORY, SHARED_PAUSE_NAME, ClaimError, acquire, held_state_root, require_held
+from _controller_claim import (CLAIM_DIRECTORY, SHARED_PAUSE_NAME, ClaimError, acquire, clear_shared_pause,
+                               held_state_root, require_held, shared_pause_record)
 from _effect_checkpoint import bind_digest, effect_name
 from _effect_fence import FenceDescription, FenceError, authorize_transfer, reconcile, same_host_evidence
 from _nomination_authority import CONFIRMED, STARTED, UNKNOWN, AuthorityError, NominationAuthority
@@ -310,27 +311,21 @@ class RecoveryGate:
     # ---- the shared pause record ---------------------------------------------------------
 
     def _shared_pause(self):
-        """None when there is none, the parsed record, or 'unreadable'."""
-        try:
-            with open_directory(self.state_root / CLAIM_DIRECTORY) as handle:
-                data = json.loads(read_regular(handle, SHARED_PAUSE_NAME, MAX_BYTES, private=True))
-        except FileNotFoundError:
-            return None
-        except (OSError, ValueError, ValidationError):
-            return "unreadable"
-        if not (isinstance(data, dict) and isinstance(data.get("kinds"), list)
-                and isinstance(data.get("jobs"), list)):
-            return "unreadable"
-        return data
+        """None when there is none, the record as the claim module's STRICT reader validates it, or
+        'unreadable' (remediation C, C2: one validator for every reader and for the clearing path)."""
+        return shared_pause_record(self.state_root)
 
-    def _clear_shared_pause(self):
-        try:
-            with open_directory(self.state_root / CLAIM_DIRECTORY) as handle:
-                os.unlink(SHARED_PAUSE_NAME, dir_fd=handle)
-                os.fsync(handle)
-        except OSError:
-            return False
-        return True
+    @staticmethod
+    def _clearable(record, job_id):
+        """A shared pause this job's own recovery may clear: it names exactly this job and carries no
+        state-integrity kind. Judged on a record the strict validator already accepted."""
+        return (isinstance(record, dict) and record["jobs"] == [job_id]
+                and not any(kind in STATE_KINDS for kind in record["kinds"]))
+
+    def _clear_shared_pause(self, job_id):
+        """Clear the shared pause under its lock, rechecking the FRESH record with the same predicate the
+        decision used (remediation C, C2). False when it cannot be cleared for any reason."""
+        return clear_shared_pause(self.state_root, lambda record: self._clearable(record, job_id))
 
     # ---- evaluation and resume ----------------------------------------------------------------
 
@@ -386,8 +381,7 @@ class RecoveryGate:
         clear_shared = False
         if shared is not None:
             parts["shared"] = True
-            clearable = (shared != "unreadable" and shared["jobs"] == [job_id]
-                         and not any(kind in STATE_KINDS for kind in shared["kinds"]))
+            clearable = shared != "unreadable" and self._clearable(shared, job_id)
             if clearable:
                 clear_shared = True
             else:
@@ -467,7 +461,7 @@ class RecoveryGate:
         counted, attempts = True, reservation[0]
         cleared = False
         if clear_shared:
-            cleared = self._clear_shared_pause()
+            cleared = self._clear_shared_pause(job_id)
             if not cleared:
                 # The shared pause could not be cleared: nothing is dispatched (remediation A, F4). The attempt
                 # stays counted (the transition happened); the authority is paused again so the state stays

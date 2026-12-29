@@ -644,7 +644,98 @@ class RecoveryTestCase(unittest.TestCase):
             self.assertEqual((decision.allowed, decision.cleared_shared_pause), (True, True))
             self.assertFalse((box.directory / "controller" / "shared-pause.json").exists())
 
-    def test_scenario_recovery_attempt_limit(self):
+    # ---- remediation C, C2: clearing the shared pause is locked and strictly validated ---------------
+
+    def shared_failure(self, name):
+        """A job paused by a shared failure whose pause record names only this job."""
+        box, job = self.setup_job(name)
+        _controller_claim.report_failure(box.directory, "repository-safety signal", authority=box.authority,
+                                         store=box.store, clock=box.clock)
+        self.assertTrue(box.raw(job)["paused"])
+        return box, job, box.directory / "controller" / "shared-pause.json"
+
+    def test_remediation_c2_a_malformed_shared_pause_record_is_never_cleared(self):
+        """C2: the clearing path uses the SAME strict validator as the readers: a record with empty kinds,
+        unknown kinds, duplicate kinds, extra keys or another job set is not clearable (fail closed).
+        contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""
+        for label, build in (
+                ("empty kinds", lambda job: {"version": 1, "kinds": [], "at": 1, "jobs": [job]}),
+                ("an unknown kind", lambda job: {"version": 1, "kinds": ["bogus kind"], "at": 1, "jobs": [job]}),
+                ("duplicate kinds", lambda job: {"version": 1, "kinds": ["repository-safety signal"] * 2, "at": 1,
+                                                 "jobs": [job]}),
+                ("an extra key", lambda job: {"version": 1, "kinds": ["repository-safety signal"], "at": 1,
+                                              "jobs": [job], "note": "x"}),
+                ("a non-integer time", lambda job: {"version": 1, "kinds": ["repository-safety signal"],
+                                                    "at": "now", "jobs": [job]}),
+                ("another job set", lambda job: {"version": 1, "kinds": ["repository-safety signal"], "at": 1,
+                                                 "jobs": ["999-another-job"]})):
+            with self.subTest(label):
+                box, job, path = self.shared_failure("c2-" + label.replace(" ", "-"))
+                path.write_text(json.dumps(build(job["id"])))
+                before = path.read_bytes()
+                decision = self.resume(box, job, box.fresh(FIRST_COMMENT + 1))
+                self.assertEqual((decision.allowed, decision.blocker, decision.executed, decision.cleared_shared_pause),
+                                 (False, "shared pause active", False, False))
+                self.assertEqual((box.executor.calls, path.read_bytes(), box.raw(job)["paused"]), ([], before, True))
+                self.assertFalse(box.gate._clear_shared_pause(job["id"]))  # the clearing path refuses it too
+                self.assertEqual(path.read_bytes(), before)
+        with self.subTest("positive control: a strictly valid record naming only this job is cleared"):
+            box, job, path = self.shared_failure("c2-valid")
+            decision = self.resume(box, job, box.fresh(FIRST_COMMENT + 1))
+            self.assertEqual((decision.allowed, decision.cleared_shared_pause), (True, True))
+            self.assertFalse(path.exists())
+
+    def test_remediation_c2_a_report_between_the_read_and_the_clear_is_not_erased(self):
+        """C2: the decision read the record as clearable; a concurrent report then adds `state divergence`.
+        The clear rechecks the record under shared-pause.lock, so it refuses and the record stays."""
+        box, job, path = self.shared_failure("c2-interleave")
+        original = box.gate._clear_shared_pause
+
+        def concurrent_report_then_clear(*args):
+            _controller_claim.report_failure(box.directory, "state divergence", authority=box.authority,
+                                             store=box.store, clock=box.clock)  # exactly between read and unlink
+            return original(*args)
+
+        with patch.object(box.gate, "_clear_shared_pause", side_effect=concurrent_report_then_clear):
+            decision = self.resume(box, job, box.fresh(FIRST_COMMENT + 1))
+        self.assertEqual((decision.allowed, decision.blocker, decision.executed), (False, "shared pause active", False))
+        record = json.loads(path.read_text())
+        self.assertEqual(record["kinds"], ["repository-safety signal", "state divergence"])
+        self.assertEqual((box.executor.calls, box.raw(job)["paused"]), ([], True))
+        self.assertFalse(_controller_claim.may_progress(box.directory, job, authority=box.authority))
+
+    def test_remediation_c2_the_clear_holds_the_lock_so_a_concurrent_report_cannot_be_erased(self):
+        """C2: a report that arrives while the clear is between its recheck and its unlink waits for the
+        lock, so it is written AFTER the unlink and survives; without the lock it would be merged into the
+        record and then erased by the unlink. contract only (fake executor); real cmd_publish re-entry
+        not changed (P8-D2)."""
+        box, job, path = self.shared_failure("c2-lock")
+        real_unlink, outcome = os.unlink, {}
+
+        def report():
+            try:
+                _controller_claim.report_failure(box.directory, "state divergence", authority=box.authority,
+                                                 store=box.store, clock=box.clock)
+            except BaseException as error:  # reported to the main thread below
+                outcome["error"] = error
+
+        def unlink(target, *args, **kwargs):
+            if target == "shared-pause.json" and "thread" not in outcome:
+                thread = outcome["thread"] = threading.Thread(target=report)
+                thread.start()
+                thread.join(0.5)
+                outcome["blocked_while_clearing"] = thread.is_alive()
+            return real_unlink(target, *args, **kwargs)
+
+        with patch.object(_controller_claim.os, "unlink", side_effect=unlink):
+            decision = self.resume(box, job, box.fresh(FIRST_COMMENT + 1))
+        outcome["thread"].join(10)
+        self.assertNotIn("error", outcome)
+        self.assertEqual((decision.allowed, decision.cleared_shared_pause), (True, True))
+        self.assertTrue(outcome["blocked_while_clearing"])  # the report waited for the clear's lock
+        self.assertEqual(json.loads(path.read_text())["kinds"], ["state divergence"])  # and survived
+        self.assertFalse(_controller_claim.may_progress(box.directory, job, authority=box.authority))
+
         """contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""
         limit = FixtureLimits.recovery_attempts_per_job
         self.assertEqual(limit, 3)
