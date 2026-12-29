@@ -284,6 +284,13 @@ class NominationStore:
         if self.genesis_id() != verified:
             raise NominationStoreError("nomination refused: store header does not match the state genesis")
 
+    def verified_genesis_id(self):
+        """The genesis id every state file this store's job writes must carry: the header id, after the same
+        verification a mutation gets (remediation B, G6). With no genesis check configured it is the header id
+        or None (legacy). Read only: it creates nothing."""
+        self._require_genesis()
+        return self.genesis_id()
+
     def genesis_reading(self):
         """Read-only family reading for the consistency check: the header only; creates nothing."""
         if not self.directory.is_dir():
@@ -442,6 +449,7 @@ class NominationStore:
         """Record ONE authority transition naming both comments and both authors by
         stable id (no body, no login). Idempotent on the (old, new) pair, so a
         roll-forward after a crash never writes a second entry."""
+        self._require_genesis()
         for key in (old_key, new_key):
             if not (isinstance(key, str) and KEY.fullmatch(key)):
                 raise ValueError("transition key is invalid")
@@ -544,6 +552,7 @@ class NominationStore:
 
     def bind_job(self, key, job_id, *, creation_lock):
         """Record the job id on the admitted-unpublished record before staging."""
+        self._require_genesis()
         self._require_lock(creation_lock)
         if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id)):
             raise NominationStoreError("job id is invalid")
@@ -554,6 +563,7 @@ class NominationStore:
             self._write(directory, {**record, "job_id": job_id})
 
     def mark_published(self, key, *, creation_lock):
+        self._require_genesis()
         self._require_lock(creation_lock)
         with open_directory(self.directory) as directory:
             record = self.read_record(key)
@@ -564,6 +574,7 @@ class NominationStore:
     def mark_terminal(self, key, *, creation_lock):
         """Start retention: the record's request reached a terminal outcome (for an
         ADMITTED record, its job is terminal). Retention runs from this moment."""
+        self._require_genesis()
         self._require_lock(creation_lock)
         with open_directory(self.directory) as directory:
             record = self.read_record(key)
@@ -667,6 +678,7 @@ class NominationStore:
     def mark_invalid(self, key, *, creation_lock):
         """A QUEUED record failed re-validation at admission: it becomes INVALID and consumed (its comment
         id is never admitted; only a fresh comment can ask again). Retention starts now."""
+        self._require_genesis()
         self._require_lock(creation_lock)
         with open_directory(self.directory) as directory:
             record = self.read_record(key)
@@ -678,6 +690,7 @@ class NominationStore:
         """Record ONE long-wait entry for a queued nomination: the fixed category and the nomination key
         only. Idempotent while an entry for the key is still inside the bounded audit window (the audit
         store drops its oldest entries beyond the retention, so a later pass may write it again)."""
+        self._require_genesis()
         if not (isinstance(key, str) and KEY.fullmatch(key)):
             raise ValueError("long-wait key is invalid")
         now = self._now()
@@ -724,6 +737,7 @@ class NominationStore:
         return entries
 
     def maintain(self, *, creation_lock):
+        self._require_genesis()
         self._require_lock(creation_lock)
         with open_directory(self.directory) as directory:
             return self._maintain(directory, self._entries(directory), self._now())
@@ -752,6 +766,7 @@ class NominationStore:
         then settles admitted-unpublished records: a matching job marker means
         published; no job directory means closed-unpublished (consumed). It never
         publishes and never creates a job."""
+        self._require_genesis()
         self._require_lock(creation_lock)
         with open_directory(self.directory) as directory:
             for name in os.listdir(directory):

@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from nomination_fixtures import (FIXTURE_TARGET, FakeFence, FixtureClock, fixture_allowlist_check,
+from nomination_fixtures import (FIXTURE_TARGET, FakeFence, FixtureClock, fixture_allowlist_check, genesis_id_of,
                                  offline_effect_guard, tree_digest)
 from test_nomination_invalidation import Sandbox
 import _controller_claim
@@ -467,7 +467,7 @@ class FenceTestCase(unittest.TestCase):
 
     def test_begin_effect_registers_identity(self):
         box, job = self.box_and_job()
-        registry = AttemptRegistry(box.directory)
+        registry = AttemptRegistry(box.directory, genesis_id=genesis_id_of(box.directory))  # G6: the checkpoint stamps it
         key_sets = (frozenset(new_run("o/r", "op", 1, "gpt-5", "main", {"name": "ci", "app_id": 1})),
                     frozenset(propose(new_run("o/r", "op", 1, "gpt-5", "main", {"name": "ci", "app_id": 1}),
                                       "read", "failing-check", {"a": 1})))

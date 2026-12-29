@@ -10,6 +10,8 @@ between hosts need a shared canonical state source that does not exist and canno
 """
 
 import ast
+import dataclasses
+import inspect
 import json
 import os
 import shutil
@@ -22,15 +24,20 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from nomination_fixtures import (FIRST_COMMENT, FIRST_ISSUE, FIXTURE_EPOCH, FIXTURE_TARGET, ROOT, FixtureClock,
-                                 FixtureLimits, admit_under_lock, creation_lock, fixture_nomination,
-                                 genesis_id_of, offline_effect_guard, tree_digest)
+from nomination_fixtures import (FIRST_COMMENT, FIRST_ISSUE, FIXTURE_EPOCH, FIXTURE_TARGET, ROOT, FakePermissionReader,
+                                 FakeProvider, FixtureClock, FixtureLimits, admit_under_lock, bound_job,
+                                 creation_lock, fixture_allowlist_check, fixture_nomination, genesis_id_of,
+                                 make_store, offline_effect_guard, tree_digest)
 from test_nomination_invalidation import Sandbox
 import _controller_claim
+import _effect_checkpoint
 import _nomination_authority
 import _nomination_store
 import _state_genesis
+from _effect_checkpoint import bind_digest, effect_checkpoint
 from _effect_fence import AttemptRegistry, FenceError
+from _nomination_provenance import Nomination
+from _nomination_queue import PassNomination, _PassToken
 from _state_genesis import (DIVERGENCE, GENESIS_LOST, GenesisError, check_consistency, check_loss,
                             create_genesis, verify)
 from _validation_state import (ValidationError, new_run, propose, read_run, require_genesis,
@@ -566,6 +573,129 @@ class GenesisTestCase(unittest.TestCase):
             with self.assertRaises(_nomination_store.NominationStoreError):
                 box.store.stamp_genesis("not-an-id")
             self.assertEqual(box.store.genesis_id(), genesis)
+
+    # ---- remediation B, G6: genesis reaches every checkpoint-created file and every store mutator ----------
+
+    def test_remediation_g6_checkpoint_created_files_carry_the_store_genesis(self):
+        _effect_checkpoint.reset()
+        self.addCleanup(_effect_checkpoint.reset)
+        with self.subTest("a registry and an authority created by the checkpoint carry the store's genesis"):
+            box = Sandbox(self, "g6-created")
+            genesis = genesis_id_of(box.directory)
+            self.assertIsNotNone(genesis)
+            job, _ = box.add_job()
+            _effect_checkpoint.configure(box.store, box.provider, box.reader, fixture_allowlist_check)
+            effect_checkpoint(job, "push", bind_digest("push", job["id"], {"n": 1}), "before")
+            registry_file = box.directory / "fence" / f"i-{job['id']}.json"
+            self.assertEqual(json.loads(registry_file.read_text()).get("genesis_id"), genesis)
+            self.assertEqual(box.raw(job).get("genesis_id"), genesis)
+            calls = []
+            check_consistency(box.directory, FIXTURE_TARGET,
+                              families=self.readers(box, AttemptRegistry(box.directory, genesis_id=genesis)),
+                              pause=lambda kind, jobs: calls.append((kind, jobs)))
+            self.assertEqual(calls, [])  # no divergence: nothing headerless beside a stamped store
+        with self.subTest("an existing stamped registry is not rejected by the checkpoint"):
+            box = Sandbox(self, "g6-existing")
+            genesis = genesis_id_of(box.directory)
+            job, _ = box.add_job()
+            AttemptRegistry(box.directory, genesis_id=genesis).issue(job, "launch-earlier")
+            _effect_checkpoint.configure(box.store, box.provider, box.reader, fixture_allowlist_check)
+            evidence = effect_checkpoint(job, "push", bind_digest("push", job["id"], {"n": 2}), "before")
+            self.assertEqual(evidence.job_id, job["id"])
+            stamped = json.loads((box.directory / "fence" / f"i-{job['id']}.json").read_text())
+            self.assertEqual(stamped["genesis_id"], genesis)
+            self.assertEqual(len(stamped["identities"]), 2)
+        with self.subTest("positive control: a store that never had a genesis keeps the headerless legacy shape"):
+            legacy = self.directory / "g6-legacy"
+            legacy.mkdir()
+            clock, lock_path, provider = FixtureClock(), legacy / ".creation.lock", FakeProvider()
+            store = make_store(legacy, clock, lock_path, legacy / "jobs", genesis=False)
+            job = bound_job(store, lock_path, fixture_nomination(5001, issue=301, provider=provider),
+                            "001-fixture-job")
+            _effect_checkpoint.configure(store, provider, FakePermissionReader("write"), fixture_allowlist_check)
+            effect_checkpoint(job, "push", bind_digest("push", job["id"], {"n": 3}), "before")
+            legacy_file = json.loads((legacy / "fence" / f"i-{job['id']}.json").read_text())
+            self.assertNotIn("genesis_id", legacy_file)
+
+    def prepare_mutator_calls(self, box):
+        """Valid state for, and one call of, every public store mutator that must verify the genesis. Each
+        call would succeed on a healthy store (the positive control runs them all)."""
+        lock = box.lock_path
+        store = box.store
+
+        def admitted(comment, issue, *, full=False):
+            nomination = fixture_nomination(comment, issue=issue, provider=box.provider)
+            with creation_lock(lock) as handle:
+                store.admit(nomination, creation_lock=handle, active_jobs=lambda candidate: [],
+                            capacity=lambda: full)
+            return nomination
+
+        to_bind, to_publish, to_end = admitted(6001, 701), admitted(6002, 702), admitted(6003, 703)
+        queued_promote, queued_invalid = admitted(6004, 704, full=True), admitted(6005, 705, full=True)
+        with creation_lock(lock) as handle:
+            store.bind_job(to_publish.key, "702-job", creation_lock=handle)
+            store.bind_job(to_end.key, "703-job", creation_lock=handle)
+            store.mark_published(to_end.key, creation_lock=handle)
+        fresh = {name: fixture_nomination(6010 + index, issue=710 + index, provider=box.provider)
+                 for index, name in enumerate(("admit", "admit_resume", "check_resume", "record_resume"))}
+        promotion = PassNomination(**{f.name: getattr(queued_promote, f.name)
+                                      for f in dataclasses.fields(Nomination)},
+                                   pass_token=_PassToken("a" * 32, queued_promote.key))
+        _nomination_store.register_pass_nonce("a" * 32)
+        self.addCleanup(_nomination_store.clear_pass_nonce)
+        return {
+            "admit": lambda h: store.admit(fresh["admit"], creation_lock=h, active_jobs=lambda i: [],
+                                           capacity=lambda: False),
+            "bind_job": lambda h: store.bind_job(to_bind.key, "701-job", creation_lock=h),
+            "mark_published": lambda h: store.mark_published(to_publish.key, creation_lock=h),
+            "mark_terminal": lambda h: store.mark_terminal(to_end.key, creation_lock=h),
+            "admit_resume": lambda h: store.admit_resume(fresh["admit_resume"], creation_lock=h),
+            "check_resume": lambda h: store.check_resume(fresh["check_resume"], creation_lock=h),
+            "record_resume": lambda h: store.record_resume(fresh["record_resume"], "713-job", creation_lock=h),
+            "promote_queued": lambda h: store.promote_queued(promotion, creation_lock=h,
+                                                             active_jobs=lambda i: [], capacity=lambda: False),
+            "mark_invalid": lambda h: store.mark_invalid(queued_invalid.key, creation_lock=h),
+            "audit_transition": lambda h: store.audit_transition(to_bind.key, 7001, fresh["admit"].key, 7002),
+            "audit_long_wait": lambda h: store.audit_long_wait(queued_promote.key),
+            "maintain": lambda h: store.maintain(creation_lock=h),
+            "reconcile": lambda h: store.reconcile(creation_lock=h),  # last: it settles unpublished records
+        }
+
+    def test_remediation_g6_every_store_mutator_verifies_the_genesis(self):
+        read_only = {"read_record", "entries", "active_bound_jobs", "queued", "audit_records", "genesis_id",
+                     "genesis_reading", "now", "verified_genesis_id"}
+        # stamp_genesis writes the header itself (explicit setup, never an admission path); audit records only a
+        # fixed category of an untrusted or invalid request (it reaches no nomination state and must keep working
+        # when the genesis is the thing that failed).
+        exempt = {"stamp_genesis", "audit"}
+        writing = ("write_private", "self._write", "os.unlink", "os.rename", "O_CREAT")
+        box = Sandbox(self, "g6-mutators-healthy")
+        calls = self.prepare_mutator_calls(box)
+        public = {name for name, _ in inspect.getmembers(_nomination_store.NominationStore, inspect.isfunction)
+                  if not name.startswith("_")}
+        with self.subTest("every public method is classified (a new mutator must be added here, with a call)"):
+            self.assertEqual(public, read_only | exempt | set(calls))
+            self.assertEqual(set(calls) & (read_only | exempt), set())
+        with self.subTest("a method classified read-only writes nothing"):
+            for name in sorted(read_only):
+                source = inspect.getsource(getattr(_nomination_store.NominationStore, name))
+                for token in writing:
+                    self.assertNotIn(token, source, f"{name} is classified read-only but contains {token}")
+        with self.subTest("positive control: every prepared call succeeds on a healthy store"):
+            for name, call in calls.items():
+                with creation_lock(box.lock_path) as handle:
+                    call(handle)
+        broken = Sandbox(self, "g6-mutators-broken")
+        calls = self.prepare_mutator_calls(broken)
+        (broken.directory / "genesis" / "genesis.json").unlink()  # the genesis is lost
+        for name, call in calls.items():
+            with self.subTest(mutator=name):
+                before = tree_digest(broken.store.directory)
+                with creation_lock(broken.lock_path) as handle:
+                    with self.assertRaises(_nomination_store.NominationStoreError) as caught:
+                        call(handle)
+                self.assertIn("state genesis", str(caught.exception))
+                self.assertEqual(tree_digest(broken.store.directory), before)  # nothing written, nothing audited
 
     # ---- run-level optional keyword and legacy shape ----------------------------------------------------
 

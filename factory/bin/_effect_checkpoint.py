@@ -151,8 +151,16 @@ class _Context:
     def __init__(self, store, provider, reader, allowlist_check):
         self.reader = reader
         self.allowlist_check = allowlist_check
+        self.store = store
         self.authority = NominationAuthority(store, provider, reader, allowlist_check)
-        self.registry = AttemptRegistry(Path(store.directory).parent)
+        self._root = Path(store.directory).parent
+
+    def registry(self):
+        """The attempt registry for THIS call, carrying the store's verified genesis id (remediation B, G6): a
+        registry it creates is stamped like the store, and an existing stamped one is read, not rejected. Built
+        per call because the store's header may be stamped after configuration; a lost or mismatching genesis
+        raises NominationStoreError, which the checkpoint reports as a refusal."""
+        return AttemptRegistry(self._root, genesis_id=self.store.verified_genesis_id())
 
 
 _CONTEXT = None
@@ -249,8 +257,9 @@ def _before(authority, job, effect_class, action_digest, name, state):
     identity = ""
     if state["ledger"].get(name) != CONFIRMED:
         try:
-            identity = _CONTEXT.registry.issue(job, name)
-            spent = _CONTEXT.registry.is_spent(job, identity)
+            registry = _CONTEXT.registry()
+            identity = registry.issue(job, name)
+            spent = registry.is_spent(job, identity)
         except FenceError:
             raise CheckpointRefused("attempt registry") from None
         if spent:
