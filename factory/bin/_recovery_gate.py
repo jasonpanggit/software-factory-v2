@@ -238,10 +238,15 @@ class RecoveryGate:
         return self._update(job_id, change)
 
     def _reserve(self, job_id, snapshot):
-        """Record the attempt durably BEFORE the new authority is installed (record, then act). Returns the
-        new attempt count and the counter as it was, so a transition that provably changed nothing can
-        release exactly this reservation."""
+        """Record the attempt durably BEFORE the new authority is installed (record, then act). Under the
+        counter lock the limit is RECHECKED against the counter as it is now (remediation C, C4): two
+        evaluations that both passed the earlier check cannot both reserve, so only the one that finds an
+        attempt left takes it. Returns None when the limit is already reached, else the new attempt count and
+        the counter as it was, so a transition that provably changed nothing can release exactly this
+        reservation."""
         def change(data):
+            if data["attempts"] >= self.attempt_limit:
+                return None
             prior = dict(data)
             data["attempts"] += 1
             data["last_counted"] = data["last_poll"] = snapshot
@@ -446,6 +451,11 @@ class RecoveryGate:
             # so a crash or failure between the two leaves it counted. Only a clean refusal of the transition
             # (it changed nothing) releases exactly this reservation.
             reservation = self._reserve(job_id, snapshot)
+            if reservation is None:
+                # Another evaluation took the last attempt between the limit check and now: nothing is
+                # installed, dispatched or counted by this one (remediation C, C4).
+                return Decision(False, "recovery limit reached", False, self._read_counter(job_id)["attempts"],
+                                snapshot, None, False, self._unknown(state))
             decision_blocker = self._install(job, state, event, dispatch[0], parts)
             if decision_blocker is not None:
                 self._release(job_id, snapshot, reservation[1])

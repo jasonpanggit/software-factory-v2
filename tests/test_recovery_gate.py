@@ -746,6 +746,8 @@ class RecoveryTestCase(unittest.TestCase):
         (P8-D2)."""
         box, job = self.setup_job("c4-limit", limit=1)
         self.pause(box, job)
+        run_second = box.directory / "run-second.json"  # a second evaluator on its own run state (its own run lock)
+        save_run(run_second, new_run("o/r", "op", 1, "gpt-5", "main", {"name": "ci", "app_id": 1}))
         first, second = box.fresh(FIRST_COMMENT + 1), box.fresh(FIRST_COMMENT + 2)
         original, state = box.gate._reserve, {"nested": None}
         executors = {"first": FakeEffectExecutor(), "second": FakeEffectExecutor()}
@@ -753,14 +755,15 @@ class RecoveryTestCase(unittest.TestCase):
         def interleaved(job_id, snapshot):
             if state["nested"] is None:  # the FIRST evaluation is about to reserve: a second one runs completely
                 state["nested"] = "running"
-                with creation_lock(box.lock_path) as handle:
-                    state["second"] = box.gate.resume(job, second, box.run_path, creation_lock=handle,
-                                                      executor=executors["second"])
+                # the same held creation-lock handle: one thread, and the lock is not re-entrant across opens
+                state["second"] = box.gate.resume(job, second, run_second, creation_lock=state["handle"],
+                                                  executor=executors["second"])
                 state["nested"] = "done"
             return original(job_id, snapshot)
 
         with patch.object(box.gate, "_reserve", side_effect=interleaved):
             with creation_lock(box.lock_path) as handle:
+                state["handle"] = handle
                 outcome = box.gate.resume(job, first, box.run_path, creation_lock=handle, executor=executors["first"])
         with self.subTest("the evaluation that reserved first took the last attempt and dispatched"):
             self.assertEqual((state["second"].allowed, state["second"].counted, state["second"].attempts),
