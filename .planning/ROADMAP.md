@@ -37,6 +37,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 7: Design & Readiness** - Complete 2026-12-28: reviewable v0.3 design, Spec Kit specification and tasks, and a readiness proposal; maintainer accepted P-01 to P-07; P-08 (allowlist identity) open. No implementation or live activity.
 - [~] **Phase 8: Offline Intake and Controller-Safety Slice** - EXECUTED WITH OPEN ITEMS 2026-12-28 (not verified; two independent code reviews returned REVISE; see 08-OPEN-ITEMS.md). Offline, fixture-based implementation and verification of the local slice of durable nomination and single-controller safety; requires explicit Gate A after plan review.
 - [~] **Phase 08.1: Nomination Lifecycle and Controller-Safety Gap Closure** - EXECUTED, NOT VERIFIED (2026-12-29, Gate A). Closes eight Phase 8 open items (O-01, O-02, O-07, O-09, O-14, O-15, O-16, O-18), each only within the limits in 08-OPEN-ITEMS.md, offline against fakes. INTAKE-01 and HOST-02 stay unmet.
+- [ ] **Phase 08.2: Operator-Run Nomination Path and Dashboard View** - PLANNED (reduced slice), awaiting Gate A. One operator command binds one issue's `/factory run` comment into the existing grant and job, the runner re-checks it before each effectful action, and the dashboard shows nominator, comment and "pause protection: unavailable". Offline against fakes; INTAKE-01 and HOST-02 stay unmet.
 - [ ] **Phase 9: Optional Controlled Live Proof** - Conditional. One separately authorized live scenario under an exact Gate B; otherwise recorded BLOCKED, SKIP, or UNKNOWN.
 
 ## v0.1 — Local Factory Proof (Phase Details)
@@ -234,15 +235,43 @@ Plans:
 **Wave 3** *(blocked on Wave 2 completion)*
 - [x] 08.1-03-PLAN.md — Call-site guard shapes and the close-out record (O-07)
 
+### Phase 08.2: Operator-Run Nomination Path and Dashboard View (INSERTED)
+
+**Goal**: An operator runs one command for one issue: the `/factory run` comment is read with `gh` (read-only GET), validated with the existing provenance and eligibility code, and bound into the operator's draft grant, whose computed pins the same command fills; the operator writes the receipt; the existing init, preflight and separately approved create action admit the job into the EXISTING runner flow, the comment and eligibility are re-checked before each effectful action, and the dashboard shows who nominated, which comment, whether the job record matches the admission record, and "pause protection: unavailable". Operator-run, single host, shown offline against fakes.
+**Requirements**: INTAKE-01 (traceability only; stays unmet). HOST-02 is not addressed and stays unmet.
+**Depends on**: Phase 08.1
+**Execution gate (A)**: A NEW explicit maintainer Gate A after plan review. Earlier Gate A approvals do not carry over. It permits local code under `factory/` and `tests/`, offline tests, and the planning documents listed in the plans' files: no model call, GitHub write, Actions run, live runner, merge, network access or push.
+**Execution gate (B)**: Any live run needs a separate exact Gate B. This phase grants none.
+**Success Criteria** (what must be TRUE):
+  1. Against a fake `gh`, one command binds the validated comment into a draft grant and fills its pins; the unpatched init, drive and resume commands admit a job carrying that provenance and no Phase 8 `nomination` marker; grant, operator-written receipt, preflight and per-action approvals stay required.
+  2. A rendered dashboard shows the nominator's numeric id and observed login, the comment link, agreement with the admission record as of the snapshot (never "verified") and "pause protection: unavailable"; the read path writes nothing.
+  3. Before each effectful action the comment, permission and allowlist are re-checked; a failed or unavailable check does not dispatch the transition and cannot be replayed. Read-only recording of work already done, including verification of a confirmed merge, is not blocked by the re-check. A binding removed or altered after init refuses.
+  4. Runs with no nomination block or reference behave as before, legacy test files stay byte-identical to commit `0c96594`, and the full suite passes with the exact expected count and no skips.
+**Not used and left open**: the Phase 8 store, controller claim, genesis, effect checkpoint, fence, queue and recovery gate; O-24 and every other open item. No permission-checked-per-effect claim.
+**Approved defaults**: acceptance fields written by the operator into `intake_acceptance`, reference tied to the comment id; allowlist of numeric GitHub user ids in an owner-only file outside the repository, read at every check.
+**Limits**: the re-check is per action, not per remote effect, with a check-then-act window; it was added by the planning orchestrator, and neither the revised plans nor any code has been re-reviewed. A failed check, including a transient outage, blocks the run for good (future item: a separately designed retryable refusal). A total `gh` outage still stops final verification. A grant written with neither the nomination block nor the reference is an ordinary run by definition. Offline stage tests substitute real role, publish and merge.
+**Live limit**: completing this phase does not make a live run possible by itself. Gate B also needs a Copilot environment with no configured hooks (the only hooks exception is limited to issue 31 and is not changed), a runner checkout with these files, a sandbox issue and declared live limits.
+**Plans**: 2 plans, strictly ordered
+
+Plans:
+**Wave 1**
+- [ ] 08.2-01-PLAN.md — Tracer: comment to admitted job to dashboard against a fake gh, then fail-closed binding cases
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 08.2-02-PLAN.md — Re-check of effectful actions, post-merge, tamper and pin cases, dashboard read path, runbook and open-items record
+
+**UI hint**: yes
+
 ### Phase 9: Optional Controlled Live Proof
-**Goal**: If separately authorized, one live scenario demonstrates the nomination and controller behavior on the real target; otherwise the result is recorded accurately as not run.
-**Depends on**: Phase 8
+**Goal**: If separately authorized, one live scenario exercises the reduced operator-run nomination path built by Phase 08.2 (one comment bound into a grant, admission, per-action re-check, dashboard view; no controller claim or pause protection) on the real target; otherwise the result is recorded accurately as not run.
+**Depends on**: Phase 08.2
 **Execution gate (B)**: Separate exact approval defining the target, identities, models, permissions, usage bound, triggers, and permitted effects. Phase 8 or earlier grants do not carry over.
 **Requirements**: None — live evidence supplements the Phase 8 acceptance and does not replace it.
 **Success Criteria** (what must be TRUE):
   1. Every live scenario reports PASS, FAIL, SKIP, or UNKNOWN; skipped or ambiguous outcomes are never reported as passes.
   2. Without a Gate B, or with any unmet prerequisite, the scenario is recorded BLOCKED, SKIP, or UNKNOWN.
   3. No hosted parity (HOST-01) or cross-host guarantee is claimed.
+  4. No scenario expects behavior that the live path does not have: webhook or scheduled delivery, delivery authentication, queued processing, controller claim, pause, resume or recovery protection, per-effect permission checks, or cross-host behavior.
 **Plans**: 0/0 — not yet planned
 
 ## Progress
@@ -261,4 +290,5 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 7. Design & Readiness (v0.3) | 3/3 | Complete: design documents written and independently reviewed; P-01 to P-07 accepted by the maintainer, P-08 open; no product code, no gate granted | 2026-12-28 |
 | 8. Offline Intake and Controller-Safety Slice (v0.3) | 8/8 | Executed with open items 2026-12-28 (not verified): 809 tests OK (661 baseline + 148 Phase 8), legacy tests byte-identical, two independent reviews returned REVISE, 19 open items in 08-OPEN-ITEMS.md; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
 | 08.1. Nomination Lifecycle and Controller-Safety Gap Closure (v0.3) | 3/3 | Executed, not verified (2026-12-29, offline against fakes): 827 tests OK; see the "Phase 08.1 status" section of 08-OPEN-ITEMS.md; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
+| 08.2. Operator-Run Nomination Path and Dashboard View (v0.3) | 0/2 | Planned (reduced slice); awaiting a new Gate A; Gate B not granted | - |
 | 9. Optional Controlled Live Proof (v0.3) | 0/0 | Not started; conditional on a separate Gate B | - |

@@ -29,6 +29,16 @@ Plan: 8/8 for Phase 8 (plus remediation A, B, C), 3/3 for Phase 8.1
 Status: Phase 8.1 executed; open items remain in 08-OPEN-ITEMS.md; Phase 9 / Gate B await maintainer direction
 Last activity: 2026-12-29 — Phase 8.1 executed under its own Gate A, then one approved review-fix round (offline, local commits): 835 tests OK, legacy tests byte-identical. The re-check says the three fixes are partial (O-23 to O-25 open; O-24 rated a blocker before production use). INTAKE-01 and HOST-02 remain unmet. Gate B not granted. Draft PR #3 holds the pre-8.1 state; 8.1 commits are not pushed.
 
+## Gate A — Phase 8.2 (granted 2026-12-29 by the maintainer)
+
+Maintainer decision: "Approve: commit the plans and grant Gate A for Phase 8.2". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** executing plans 08.2-01 and 08.2-02 in order — local code edits and the planning records the plans list, on branch `planning/v0.3-milestone`, offline tests only, local commits only.
+
+**Not permitted:** any push; merge; model call; sandbox or GitHub write or live read; Actions run; live runner or validation; network access; reading credentials. This is NOT Gate B.
+
+**Accepted limits:** reduced slice (no Phase 8 store, claim, genesis or checkpoint); a GitHub outage during a re-check ends the run; O-24 and other open items stay open; INTAKE-01 and HOST-02 stay unmet.
+
 ## Gate A — Phase 8.1 (granted 2026-12-29 by the maintainer)
 
 Maintainer decision: "Approve: commit and grant Gate A, with defaults MD-1 to MD-4". This is a receipt of the operator's decision, not proof of identity.
