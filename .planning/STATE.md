@@ -348,7 +348,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 Last offline verification: 2026-12-29 (08.2-02, 854 tests OK)
 Last session: 2026-12-29T12:30:00Z
-Stopped at: Phase 9 attempt 1 BLOCKED at advance-spec (09-RUN.md). The Gate B below is used; a second attempt needs a new one.
+Stopped at: Phase 9 attempt 2 COMPLETE (09-RUN.md). Both Gate B grants are used; no further live action is authorized. Next is the maintainer's decision on closing v0.3 and PR #3.
 Evidence: [08.2-02 summary](phases/08.2-operator-run-nomination-path-and-dashboard-view/08.2-02-SUMMARY.md)
 Resume file: None
 

@@ -32,3 +32,37 @@ repository as evidence; do not resume it.
   "Validation report" link is hard to read and the outcome badge overflows the card.
 
 INTAKE-01 and HOST-02 remain unmet.
+
+# Phase 9 live attempt 2 (2026-12-29)
+
+**Result: COMPLETE, overall verdict PASS** for the reduced operator-run nomination path, under the second Gate B.
+
+Run `e4cb68ed128b4c89bd7afcea1eb90661`, job `001-add-an-integer-divisibility`, issue #33, comment 8190101995, new
+runner checkout, factory files from `9d6b4ba`, `gpt-6-luna`.
+
+| Scenario | Result | Note |
+|---|---|---|
+| Comment bound, admitted and built | PASS | builder could not run the tests itself (command permission denied) and reported a checks-only `BLOCKED` |
+| Runner check and committed gate | PASS | 23 fixture tests |
+| Publish and required check | PASS | sandbox PR #34, head `1ec09ab`, `factory-required-check` |
+| Code review and approver | PASS | no findings; `APPROVE` |
+| Merge and read-back | PASS | merge commit `736672bb0b5b`; issue #33 closed |
+| Dashboard | PASS | nominator, comment link, `matched`, pause protection unavailable, final card under Done |
+| Refusal of a removed, edited or revoked nomination | SKIP | not exercised live; offline tests only |
+| Pause, resume, claim, queue, recovery, cross-host | SKIP | not part of this path |
+
+Four role launches, 1.898 CLI-reported AI credits. Every protected step was approved by the maintainer through a
+form; the session wrote the receipt and approval files and ran the commands.
+
+**Needed outside the factory:** `GIT_EXEC_PATH` kept in the controller's environment; a `gh` credential helper set
+in the runner checkout's local git config (the push test failed without it); the sandbox `factory/checks.sh`.
+
+**Dashboard defects seen** (display only, not fixed)
+
+- Before publication the view drops the `not-started` publication value, so a normally paused job shows "outcome
+  unconfirmed", "Publication: undefined" and "Invalid operation state".
+- The credit total lags the latest role until a later step.
+- The "Validation report" link is hard to read, the outcome badge overflows, and the page did not load its data in
+  the app's browser panel.
+
+This is live evidence for the reduced slice only. INTAKE-01 and HOST-02 remain unmet.
