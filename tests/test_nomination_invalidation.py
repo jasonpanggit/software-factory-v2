@@ -264,6 +264,46 @@ class AuthorityTestCase(unittest.TestCase):
         self.assertEqual((blocked["paused"], blocked["pause_reason"]), (True, "nomination deleted"))
         self.assertNotIn("status", blocked["ledger"])
 
+    def test_remediation_w_a_a_stale_transition_does_not_consume_the_fresh_resume_record(self):
+        box = Sandbox(self, "w-a")
+        job, nomination = box.add_job(0)
+        paused = self.pause_by_deletion(box, job)
+        box.clock.advance(30)
+        event = box.fresh()
+        new_key = f"9001:{FIRST_ISSUE}:{FRESH_COMMENT}"
+        real = box.store.check_resume
+        moved = []
+
+        def racing(candidate, *, creation_lock):
+            # A concurrent writer moves the authority's revision after the transition checked it and before
+            # the transition applies (a settled outcome stays recordable while paused).
+            result = real(candidate, creation_lock=creation_lock)
+            moved.append(box.authority.refuse_effect(job, PUSH, revision=paused["revision"])["revision"])
+            return result
+
+        with self.subTest("a stale transition is a conflict and the fresh resume identity stays unconsumed"):
+            with patch.object(box.store, "check_resume", racing):
+                with creation_lock(box.lock_path) as handle:
+                    with self.assertRaises(AuthorityError) as caught:
+                        box.authority.supersede_and_install(job, event, revision=paused["revision"],
+                                                            creation_lock=handle, in_flight_confirmed=lambda: True)
+            self.assertEqual(moved, [paused["revision"] + 1])  # the race really happened
+            self.assertEqual(caught.exception.category, "transition conflict")
+            self.assertIsNone(box.store.read_record(new_key))  # not consumed by the stale transition
+            self.assertEqual([e for e in box.store.entries().values() if e["disposition"] == RESUME], [])
+            self.assertEqual(box.transitions(), [])
+            state = box.authority.load(job)
+            self.assertEqual((state["active"]["key"], state["paused"], state["pause_reason"]),
+                             (nomination.key, True, "transition conflict"))
+        with self.subTest("positive control: the same transition without a race still installs"):
+            control = Sandbox(self, "w-a-control")
+            other_job, other_nomination = control.add_job(0)
+            other_paused = self.pause_by_deletion(control, other_job)
+            control.clock.advance(30)
+            installed = self.transition(control, other_job, control.fresh(), other_paused["revision"])
+            self.assertEqual(installed["active"]["key"], new_key)
+            self.assertEqual(control.store.read_record(new_key)["disposition"], RESUME)
+
     def test_scenario_authority_transition_crash(self):
         """Contract only (fake executor): the transition is a write-ahead intent plus idempotent steps."""
         cases = ((0, False), (1, False), (2, False), (3, False), (4, True))

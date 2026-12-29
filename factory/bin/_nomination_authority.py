@@ -535,11 +535,20 @@ class NominationAuthority:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                self.store.record_resume(_nomination_from(new), job_id, creation_lock=creation_lock)
+                # The revision is rechecked under the authority lock BEFORE the resume record is consumed
+                # (remediation B, W-A): a stale transition must not spend the fresh nomination's identity and
+                # only then discover its conflict. Pending: not yet applied. Applied: a roll-forward after a crash.
                 state = self._read_raw(handle, job_id)
                 if state is None:
                     raise _Conflict
-                if state["revision"] == intent["expected_revision"] and state["active"]["key"] == old["key"]:
+                pending = state["revision"] == intent["expected_revision"] and state["active"]["key"] == old["key"]
+                applied = (not pending and state["revision"] == intent["expected_revision"] + 1
+                           and state["active"]["key"] == new["key"]
+                           and any(item["key"] == old["key"] for item in state["history"]))
+                if not (pending or applied):
+                    raise _Conflict
+                self.store.record_resume(_nomination_from(new), job_id, creation_lock=creation_lock)
+                if pending:
                     updated = copy.deepcopy(state)
                     updated["history"].append({"key": old["key"], "digest": old["digest"],
                                                "comment_id": old["comment_id"], "author_id": old["author_id"],
@@ -548,10 +557,6 @@ class NominationAuthority:
                     updated["paused"], updated["pause_reason"] = False, None
                     updated["revision"] = state["revision"] + 1
                     write_private(handle, names[0], _encode(updated), replace=True)
-                elif not (state["revision"] == intent["expected_revision"] + 1
-                          and state["active"]["key"] == new["key"]
-                          and any(item["key"] == old["key"] for item in state["history"])):
-                    raise _Conflict
                 self.store.audit_transition(old["key"], old["author_id"], new["key"], new["author_id"])
             except NominationLockError:
                 raise
