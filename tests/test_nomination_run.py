@@ -16,6 +16,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import select
 import shlex
 import shutil
@@ -28,7 +29,7 @@ import unittest
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
@@ -38,9 +39,10 @@ from _dashboard_proof import (_chromium, _DevTools, _observe, _route_bytes, capt
                               find_browser)
 from _nominated_executor import perform
 from _nominated_grant import read_scope
-from _nominated_runner import drive, execute, require_nomination
-from _nominated_validation import controller_names
-from _validation_state import PreDispatchRefused, ValidationError, read_run
+from _nominated_runner import (NOMINATION_READ_ONLY, drive, execute, needs_nomination_check,
+                               require_nomination)
+from _nominated_validation import ACCEPTED_STEPS, controller_names
+from _validation_state import (ORDINARY, PreDispatchRefused, ValidationError, read_run, save_run)
 
 REPOSITORY = "jasonpanggit/software-factory-v2-sandbox"
 REPOSITORY_ID = 990001
@@ -57,6 +59,7 @@ REPO_ENDPOINT = f"repos/{REPOSITORY}"
 COMMENT_ENDPOINT = f"{REPO_ENDPOINT}/issues/comments/{COMMENT_ID}"
 ISSUE_ENDPOINT = f"{REPO_ENDPOINT}/issues/{ISSUE}"
 PERMISSION_ENDPOINT = f"{REPO_ENDPOINT}/collaborators/{LOGIN}/permission"
+NOMINATION_ENDPOINTS = (REPO_ENDPOINT, COMMENT_ENDPOINT, ISSUE_ENDPOINT, PERMISSION_ENDPOINT)
 STEPS = ["preflight", "create", "route", "advance-spec", "spec-writer", "advance-build", "builder",
          "runner-before", "candidate", "committed-gate", "publish", "advance-gate", "remote-check",
          "reviewer-code", "advance-approve", "approver", "merge", "verify-ordinary"]
@@ -73,6 +76,9 @@ with open(@LOG@, "a") as stream:
     stream.write(json.dumps(args) + "\\n")
 with open(@STATE@) as stream:
     state = json.load(stream)
+if "*" in state["failures"]:
+    print("gh: fabricated-gh-stderr-marker (HTTP %s)" % state["failures"]["*"], file=sys.stderr)
+    sys.exit(1)
 if args == ["auth", "token", "--hostname", "github.com", "--no-refresh"]:
     print("fabricated-offline-token")
     sys.exit(0)
@@ -434,7 +440,297 @@ class NominationRunTests(unittest.TestCase):
 
         acceptance = {"decision": "ACCEPT", "reference": REFERENCE, "risk": "low", "surfaces": []}
         with patch.object(base, "create", create_nominated):
-            return self.configure_admission(name=name, acceptance=acceptance, **options)
+            # The class's function, not self.configure_admission: nominated_fixture replaces the latter.
+            return base.NominatedIntegrationTests.configure_admission(
+                self, name=name, acceptance=acceptance, **options)
+
+    # The helpers below drive ordinary_fixture. That fixture SUBSTITUTES the real role launches,
+    # publish and merge (and patches the preflight reads, the provider and the bound environment), so
+    # the tests that use it prove the runner's ordering and refusals, not those commands on a
+    # nomination run.
+
+    def nominated_fixture(self):
+        """ordinary_fixture(admitted=True) on a grant bound by the real nominate command."""
+        with patch.object(self, "configure_admission",
+                          lambda **options: self.admission(name="admission", **options)):
+            self.ordinary_fixture(admitted=True)
+
+    @contextlib.contextmanager
+    def recheck(self, before=lambda operation: None):
+        """Pass through require_nomination: before(operation) may change the fabricated GitHub or
+        the allowlist, then the real check runs. Yields the operations that were checked."""
+        seen = []
+
+        def passthrough(root, run, grant):
+            seen.append(run["active"]["operation"])
+            before(seen[-1])
+            return require_nomination(root, run, grant)
+
+        with patch("_nominated_runner.require_nomination", passthrough):
+            yield seen
+
+    @contextlib.contextmanager
+    def dispatches(self, after_sample=lambda result: None):
+        """Record every operation the fixture's executor is given, and optionally observe each
+        required-check sample."""
+        calls = []
+        real_drive, real_execute = base.drive, base.execute
+
+        def recording(executor):
+            def run_operation(root, record, operation, approval):
+                calls.append(operation)
+                return executor(root, record, operation, approval)
+            return run_operation
+
+        def drive_recorded(path, root, executor, *args, **kwargs):
+            if "sample" in kwargs:
+                sample = kwargs["sample"]
+
+                def observed_sample(*sample_args):
+                    result = sample(*sample_args)
+                    after_sample(result)
+                    return result
+
+                kwargs["sample"] = observed_sample
+            return real_drive(path, root, recording(executor), *args, **kwargs)
+
+        def execute_recorded(path, root, approval, executor, *args, **kwargs):
+            return real_execute(path, root, approval, recording(executor), *args, **kwargs)
+
+        with patch.object(base, "drive", drive_recorded), patch.object(base, "execute", execute_recorded):
+            yield calls
+
+    @contextlib.contextmanager
+    def after_confirmed_merge(self, act):
+        """Run act() once, just after the run state holding a confirmed merge is saved."""
+        done = []
+
+        def save_then_act(path, run, **options):
+            save_run(path, run, **options)
+            last = (run.get("history") or [{}])[-1]
+            if not done and (last.get("operation"), last.get("outcome")) == ("merge", "confirmed"):
+                done.append(True)
+                act()
+
+        with patch("_nominated_runner.save_run", save_then_act):
+            yield
+
+    def comment_reads(self):
+        return sum(COMMENT_ENDPOINT in argv for argv in self.gh_calls())
+
+    def job_record(self):
+        return json.loads((self.root / "factory" / "jobs" / JOB / "job.json").read_text())
+
+    def last_step(self, run):
+        return run["history"][-1]["operation"], run["history"][-1]["outcome"]
+
+    def assert_verified_after(self, withdraw):
+        """withdraw() takes effect right after the merge is confirmed; verification still completes."""
+        point = {}
+
+        def act():
+            withdraw()
+            point.update(gh=len(self.gh_calls()), checked=len(checked), dispatched=len(dispatched))
+
+        with self.dispatches() as dispatched, self.recheck() as checked, self.after_confirmed_merge(act):
+            self.nominated_fixture()
+        self.assertTrue(point, "no confirmed merge was saved")
+        state = self.directory / "admission.json"
+        run = read_run(state)
+        self.assertEqual((run["status"], self.last_step(run)), ("COMPLETE", ("verify-ordinary", "confirmed")))
+        self.assertEqual(run["scenarios"][ORDINARY]["result"], "PASS")
+        self.assertEqual(dispatched[point["dispatched"]:], ["verify-ordinary"])
+        self.assertEqual(checked[point["checked"]:], [])
+        self.assertEqual(self.gh_calls()[point["gh"]:], [])
+        # Control: the same state does refuse a checked action.
+        with self.assertRaises(PreDispatchRefused):
+            require_nomination(self.root, run, read_scope(state, run))
+
+    def test_only_effectful_actions_are_rechecked(self):
+        read_only = {"preflight", "advance-gate", "remote-check", "advance-approve", "verify-ordinary"}
+        effectful = {"create", "route", "advance-spec", "spec-writer", "advance-build", "builder",
+                     "runner-before", "candidate", "committed-gate", "publish", "reviewer-code", "approver",
+                     "merge"}
+        # A step added to the run belongs to neither literal set and fails here.
+        self.assertEqual(read_only | effectful, set(ACCEPTED_STEPS))
+        self.assertEqual(read_only & effectful, set())
+        self.assertEqual(NOMINATION_READ_ONLY, read_only)
+        for operation in sorted(effectful | {"skip-runner-check", "an-unlisted-operation"}):
+            with self.subTest(operation):
+                self.assertTrue(needs_nomination_check(operation))
+        for operation in sorted(read_only):
+            with self.subTest(operation):
+                self.assertFalse(needs_nomination_check(operation))
+
+        checked, reads = [], []
+
+        def counted(root, run, grant):
+            before = self.comment_reads()
+            checked.append(run["active"]["operation"])
+            require_nomination(root, run, grant)
+            reads.append(self.comment_reads() - before)
+
+        with patch("_nominated_runner.require_nomination", counted):
+            self.nominated_fixture()
+        # runner-before is skipped for a READY builder report, so it is never dispatched here.
+        self.assertEqual(checked, ["create", "route", "advance-spec", "spec-writer", "advance-build",
+                                   "builder", "candidate", "committed-gate", "publish", "reviewer-code",
+                                   "approver", "merge"])
+        self.assertEqual(reads, [1] * 12)
+        # nominate reads the comment twice (for its author, then to validate it).
+        self.assertEqual(self.comment_reads(), 2 + 12)
+
+    def test_refusal_blocks_without_dispatch_or_replay(self):
+        allowlist = self.directory / "allowlist.json"
+
+        def role(name):
+            return lambda value: value["responses"][PERMISSION_ENDPOINT].update(role_name=name)
+
+        cases = (
+            ("edited", "edited or edit marker not equal to creation time",
+             lambda value: value["responses"][COMMENT_ENDPOINT].update(updated_at="2026-12-29T08:00:01Z")),
+            ("deleted", "re-fetch unavailable", lambda value: value["responses"].pop(COMMENT_ENDPOINT)),
+            ("gh unavailable", "re-fetch unavailable",
+             lambda value: value["failures"].update(dict.fromkeys(NOMINATION_ENDPOINTS, 503))),
+            ("permission lowered", "ineligible", role("read")),
+            ("permission read failure", "permission uncertain",
+             lambda value: value["failures"].update({PERMISSION_ENDPOINT: 403})),
+            ("custom role", "permission uncertain", role("release-manager")),
+            ("removed from allowlist", "ineligible",
+             lambda value: self.write_allowlist(allowlist, users=())),
+            ("allowlist mode widened", "ineligible", lambda value: allowlist.chmod(0o644)),
+        )
+        for index, (label, category, change) in enumerate(cases):
+            with self.subTest(label):
+                self.serve_github(self.github())
+                self.write_allowlist(allowlist)
+                state, target, provider, _ = self.admission(name=f"refusal-{index}")
+                drive(state, self.root, perform, read_provider=provider)
+                approval = self.approved(state, "create")
+                self.assertEqual(self.last_step(read_run(state)), ("preflight", "confirmed"))
+
+                def alter(operation, change=change):
+                    value = self.github()
+                    change(value)
+                    self.serve_github(value)
+
+                executor = Mock(wraps=perform)
+                message = f"nomination check refused: {category}; transition not dispatched"
+                with self.recheck(alter) as checked:
+                    with self.assertRaisesRegex(ValidationError, re.escape(message)):
+                        execute(state, self.root, approval, executor, read_provider=provider)
+                    run = read_run(state)
+                    self.assertEqual((run["status"], self.last_step(run)), ("BLOCKED", ("create", "refused")))
+                    self.assertIn(message, run["blocker"])
+                    calls = self.gh_calls()
+                    self.assertEqual(drive(state, self.root, executor, read_provider=provider)["status"],
+                                     "BLOCKED")
+                    with self.assertRaises(ValidationError):
+                        execute(state, self.root, approval, executor, read_provider=provider)
+                executor.assert_not_called()
+                self.assertEqual(checked, ["create"])
+                self.assertEqual(self.gh_calls(), calls)
+                self.assertEqual(read_run(state)["history"], run["history"])
+                self.assertFalse((self.root / "factory" / "jobs" / target).exists())
+                self.assertEqual(list((self.root / "factory").rglob(".intake-intent-*")), [])
+
+    def test_change_during_required_check_wait_stops_the_next_effect(self):
+        def edit_after_pending(result):
+            if result == "PENDING":
+                value = self.github()
+                value["responses"][COMMENT_ENDPOINT].update(updated_at="2026-12-29T08:00:01Z")
+                self.serve_github(value)
+
+        with self.dispatches(after_sample=edit_after_pending) as dispatched:
+            with self.assertRaisesRegex(ValidationError, "nomination check refused: edited or edit marker not "
+                                                         "equal to creation time; transition not dispatched"):
+                self.nominated_fixture()
+        run = read_run(self.directory / "admission.json")
+        self.assertEqual([(step["operation"], step["outcome"]) for step in run["history"][-2:]],
+                         [("remote-check", "confirmed"), ("reviewer-code", "refused")])
+        self.assertEqual(run["status"], "BLOCKED")
+        self.assertEqual(dispatched[-1], "remote-check")
+        self.assertNotIn("reviewer-code", dispatched)
+        poll = run["polling"][ORDINARY]
+        self.assertEqual((poll["reads"], poll["state"]), (2, "PASS"))
+
+    def test_refusal_at_merge_does_not_dispatch(self):
+        before = {}
+
+        def leave_allowlist(operation):
+            if operation == "merge":
+                before["main"] = self.git("rev-parse", "refs/remotes/origin/main")
+                self.write_allowlist(self.directory / "allowlist.json", users=())
+
+        with self.dispatches() as dispatched, self.recheck(leave_allowlist) as checked:
+            with self.assertRaisesRegex(ValidationError,
+                                        "nomination check refused: ineligible; transition not dispatched"):
+                self.nominated_fixture()
+        run = read_run(self.directory / "admission.json")
+        self.assertEqual((run["status"], self.last_step(run)), ("BLOCKED", ("merge", "refused")))
+        self.assertEqual(checked[-1], "merge")
+        self.assertEqual(dispatched[-1], "approver")
+        self.assertNotIn("merge", dispatched)
+        job = self.job_record()
+        self.assertEqual(job["stage"], "approve")
+        self.assertNotIn("merge", job["candidate"])
+        self.assertNotIn("merge_acknowledgement", job["candidate"])
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main"), before["main"])
+        self.assertNotEqual(before["main"], job["candidate"]["head"])
+
+    def test_revocation_after_confirmed_merge_still_verifies(self):
+        def revoke():
+            self.write_allowlist(self.directory / "allowlist.json", users=())
+            value = self.github()
+            value["responses"][PERMISSION_ENDPOINT].update(permission="read", role_name="read")
+            del value["responses"][COMMENT_ENDPOINT]
+            self.serve_github(value)
+
+        self.assert_verified_after(revoke)
+
+    def test_nomination_outage_after_confirmed_merge_still_verifies(self):
+        def outage():
+            value = self.github()
+            value["failures"].update(dict.fromkeys(NOMINATION_ENDPOINTS, 503))
+            self.serve_github(value)
+
+        self.assert_verified_after(outage)
+
+    def test_total_outage_after_confirmed_merge_keeps_the_record(self):
+        # Existing behaviour, recorded: not a feature. The account binding stays the fixture's mock,
+        # so only the verification's own GitHub read fails here.
+        class StopFixture(Exception):
+            pass
+
+        def stop():
+            raise StopFixture
+
+        with self.after_confirmed_merge(stop):
+            with self.assertRaises(StopFixture):
+                self.nominated_fixture()
+        state = self.directory / "admission.json"
+        job_file = self.root / "factory" / "jobs" / JOB / "job.json"
+        merged = job_file.read_bytes()
+        self.assertEqual(self.last_step(read_run(state)), ("merge", "confirmed"))
+        value = self.github()
+        value["failures"]["*"] = 503
+        self.serve_github(value)
+        self.gh_log.write_text("")
+        executor = Mock(wraps=perform)
+        options = {"read_provider": lambda *_: {"name": "github-copilot", "hook_files": {}}}
+        with self.assertRaisesRegex(ValidationError, "verify-ordinary was not confirmed"):
+            drive(state, self.root, executor, **options)
+        run = read_run(state)
+        self.assertEqual((run["status"], self.last_step(run)), ("BLOCKED", ("verify-ordinary", "uncertain")))
+        self.assertEqual([step["outcome"] for step in run["history"] if step["operation"] == "merge"],
+                         ["confirmed"])
+        self.assertEqual(job_file.read_bytes(), merged)
+        self.assertEqual(self.job_record()["candidate"]["merge"], "confirmed")
+        calls = self.gh_calls()
+        self.assertEqual([argv[:2] for argv in calls], [["pr", "view"]])  # one read, no write
+        self.assertEqual(drive(state, self.root, executor, **options)["status"], "BLOCKED")
+        self.assertEqual(executor.call_count, 1)
+        self.assertEqual(self.gh_calls(), calls)
 
     def assert_bind_refused(self, grant_path, state, category, **options):
         """nominate exits 1 with the fixed category, leaves the draft as it was and creates nothing."""
