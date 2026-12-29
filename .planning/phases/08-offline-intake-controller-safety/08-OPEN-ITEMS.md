@@ -457,4 +457,5 @@ other items above are therefore neither fixed nor exercised by it, and **all sta
   are consumed.
 - Not claimed: INTAKE-01, HOST-02, or any per-effect permission check. The check runs once per action, and an
   action may contain several remote effects.
-- Offline only; see `08.2-RUNBOOK.md` for the limits. The re-check code has not had independent review.
+- Offline only; see `08.2-RUNBOOK.md` for the limits. The independent code review was shallow (`08.2-REVIEW.md`).
+- The per-action re-check does not look at whether the issue is still open. Preflight, publish and merge do.

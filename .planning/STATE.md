@@ -26,8 +26,8 @@ See: .planning/PROJECT.md (updated 2026-12-21)
 
 Phase: 8, 8.1 and 8.2 (reduced slice) executed, not verified; Phase 9 not started
 Plan: 8/8 for Phase 8 (plus remediation A, B, C), 3/3 for Phase 8.1, 2/2 for Phase 8.2
-Status: 08.2-01 and 08.2-02 executed offline under Gate A; 08.2 code not reviewed; open items remain in 08-OPEN-ITEMS.md; Gate B not granted
-Last activity: 2026-12-29 — 08.2-02 executed (offline, local commits ec80ef5, 2b30100, ceca255): 854 tests OK, legacy tests byte-identical, no factory code changed, runbook written and NOT executed live, nothing pushed. Two intermittent test failures are unexplained (08.2-02-SUMMARY.md). No 08.2 code has been reviewed. INTAKE-01 and HOST-02 remain unmet.
+Status: 08.2-01 and 08.2-02 executed offline under Gate A; 08.2 code reviewed (shallow, no blocker named, see 08.2-REVIEW.md), not verified; open items remain in 08-OPEN-ITEMS.md; Gate B not granted
+Last activity: 2026-12-29 — 08.2-02 executed (offline, local commits ec80ef5, 2b30100, ceca255): 854 tests OK, legacy tests byte-identical, no factory code changed, runbook written and NOT executed live, nothing pushed. Two intermittent test failures are unexplained (08.2-02-SUMMARY.md). Later that day the code was pushed, CI passed, and a review was recorded (08.2-REVIEW.md). INTAKE-01 and HOST-02 remain unmet.
 Previous activity: 2026-12-29 — Phase 8.1 executed under its own Gate A, then one approved review-fix round (offline, local commits): 835 tests OK, legacy tests byte-identical. The re-check says the three fixes are partial (O-23 to O-25 open; O-24 rated a blocker before production use). INTAKE-01 and HOST-02 remain unmet. Gate B not granted. Draft PR #3 holds the pre-8.1 state; 8.1 commits are not pushed.
 
 ## Gate A — Phase 8.2 (granted 2026-12-29 by the maintainer)
@@ -332,7 +332,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 Last offline verification: 2026-12-29 (08.2-02, 854 tests OK)
 Last session: 2026-12-29T12:30:00Z
-Stopped at: Completed 08.2-02-PLAN.md. Next is the maintainer's decision (an independent review of the 08.2 code is recommended before any Gate B); no live action is authorized.
+Stopped at: 08.2 review recorded (08.2-REVIEW.md). Next is a read-only local readiness check and a Gate B proposal for the maintainer; no live action is authorized.
 Evidence: [08.2-02 summary](phases/08.2-operator-run-nomination-path-and-dashboard-view/08.2-02-SUMMARY.md)
 Resume file: None
 
