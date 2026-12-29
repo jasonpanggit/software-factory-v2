@@ -50,9 +50,12 @@ not for the offline suite. Recommendations are advice for the maintainer, not de
 | O-14 | Admission reads the shared pause once, then writes (check-then-write window) | Low | Recheck at the write |
 | O-15 | The resume path (`admit_resume`, `record_resume`) does not consult the shared pause | Low | Confirm the gate is the only caller |
 | O-16 | Fence `reconcile` and the attempt registry epoch use `require_held` without a root/target binding | Medium | Bind them like the checkpoint |
-| O-17 | The claim ownership proof relies on flock re-request semantics checked on macOS only | Medium | Verify on the target OS |
+| O-17 | The claim ownership proof relies on flock re-request semantics: probed by hand on macOS only; the offline tests also pass on Linux CI (test evidence, not a proof of the semantics) | Medium | Verify on the target OS |
 | O-18 | Blocked polls can count attempts past the limit under concurrency | Low | Cap `_record` at the limit |
 | O-19 | `shared-pause.lock` and `claim.lock` creation modes and the recovery counters carry no genesis header | Low | Fold into O-04 and O-06 |
+| O-20 | A refused creation leaves an admitted-unpublished record that blocks the issue for good (found during 8.1 planning, not fixed) | High | Fix before any production use |
+| O-21 | After a terminal job's record is pruned, later ledger writes for that job fail closed (found during 8.1 planning, not fixed) | Low | Accept the fail-closed behavior; revisit if merge recovery covers ordinary runs |
+| O-22 | An admitted job can end only as factory-merged or cancelled before start; otherwise it blocks the issue (found during 8.1 planning, not fixed) | High | Design an operator-led terminal outcome |
 
 ## O-01 Fresh same-issue nomination blocked by legacy `cmd_create` (review blocker 8)
 
@@ -196,12 +199,16 @@ not for the offline suite. Recommendations are advice for the maintainer, not de
 - Risk: a claim for another root could reconcile or spend identities for this root's job.
 - Recommendation: bind them next.
 
-## O-17 The ownership proof relies on flock re-request semantics checked on macOS only
+## O-17 The ownership proof relies on flock re-request semantics (hand-probed on macOS only)
 
 - Evidence: remediation C (C3). The held descriptor re-requests its own exclusive lock and that must be a no-op.
   I checked it on this macOS machine (300 verifications while a competitor probed the lock; the competitor never
   got it). I did not check Linux or another OS. The description marker is the file offset, a convention.
-- Minimum change: run the C3 test on the target OS and keep it in CI there.
+- Update 2026-12-29 (new evidence): the offline suite passed on Linux CI on pull request 3, run 52451251939
+  (`ubuntu-latest`, Python 3.14, head `4334ed5`, `Ran 809 tests`, plain `OK`, no skips). The suite includes the C3
+  test. This is CI test evidence that the tests pass on that runner. It is not a proof of the `flock` semantics:
+  it does not establish the behavior for other kernels, filesystems or the target host, and the item stays OPEN.
+- Minimum change: keep the C3 test in CI; confirm the semantics on the intended target OS and filesystem.
 - Risk: on an OS where re-requesting drops and retakes the lock, verification would open a window.
 - Recommendation: verify on the target OS before Gate B.
 
@@ -221,7 +228,50 @@ not for the offline suite. Recommendations are advice for the maintainer, not de
 - Risk: a deleted counter resets a count when its history marker is also deleted.
 - Recommendation: fold into O-04 and O-06.
 
+## O-20 A refused creation permanently blocks the issue (found during 8.1 planning, not fixed)
+
+- Evidence: reported by the independent check of the 08.1 plans and reproduced 2026-12-29 at `4334ed5` in a
+  temporary fixture checkout (fakes; no repository file changed). A creation with a stale `target_job` was refused
+  with "nominated job identity changed" (`factory/bin/job`, `cmd_create`, after `nomination_gate`). The record
+  stayed `admitted-unpublished` with no job id; the run was `BLOCKED` with outcome `refused`;
+  `recover_admission` refused with "only an interrupted local creation can be recovered"; the next fresh comment on
+  the issue got `IGNORED_DUPLICATE` and no job existed. Read: a non-final record never expires, and `reconcile` has
+  no other production caller. Read: the other refusals between the record write and publication (for example a
+  `require_slot` refusal) take the same path; they were not reproduced.
+- Minimum change: when `cmd_create` refuses after the gate admitted and before any intent or job exists, settle the
+  record as closed-unpublished (or let `recover_admission` reconcile a refused creation).
+- Risk: the issue can never be nominated again without editing state by hand. It fails closed (no second job).
+- Recommendation: fix before any production use. Plan 08.1 does not fix it (MD-4, a proposed default awaiting
+  Gate A).
+
+## O-21 A pruned record makes later ledger writes fail closed (found during 8.1 planning, not fixed)
+
+- Evidence: raised by the independent check of the 08.1 plans; checked 2026-12-29 at `4334ed5` in a temporary
+  fixture checkout. After `mark_terminal`, the record became a tombstone past the retention time and still bound;
+  it was pruned at the first maintenance after comment creation plus window plus skew had also passed. Then
+  `nomination_binding` raised "record unavailable" and `_record_merge_ledger` failed with "do not replay". Read:
+  interrupted-merge recovery runs only for `success` scenario runs, and nomination-bound jobs are created by
+  ordinary runs, so that particular path does not reach such a job today. Nothing calls `mark_terminal` yet, so no
+  record is pruned this way until plan 08.1-01 lands.
+- Minimum change: none while fail closed is acceptable; otherwise keep the binding of a job until its ledger is
+  settled (a change to retention, out of 8.1 scope).
+- Risk: a late ledger write, result submission or authority read for a long-terminal job is refused.
+- Recommendation: accept; pin it with a test (planned in 08.1-01) and revisit if merge recovery is extended to
+  ordinary runs.
+
+## O-22 An admitted job has only two terminal outcomes (found during 8.1 planning, not fixed)
+
+- Evidence: raised by the independent check of the 08.1 plans; read 2026-12-29 at `4334ed5`. An admitted job starts
+  at `accepted`. `cancel_intake` requires that no effect has started. The only allowed CLI operation that writes
+  `merged` for an admitted job is `merge-nominated` (`resolve_for_effect` refuses `record-verified-merge`,
+  `merge`, `reject` and an advance to `merged`). A failed job cannot legally be `needs-human`
+  (`_intake_admission._lifecycle`). So a started job that fails, a job whose PR a person merges on GitHub, and an
+  interrupted `merge-nominated` (no read-back recovery for ordinary runs) never become terminal.
+- Minimum change: an operator-led terminal outcome for a started admitted job (a lifecycle change).
+- Risk: the job keeps blocking the issue for new nominations and its nomination record is never retired.
+- Recommendation: design it before any production use; out of 8.1 scope.
+
 ## Self-Check: PASSED
 
 Every item above names its evidence; the items derived from the reviews are marked as relayed and the probes I
-did not re-run are marked as such.
+did not re-run are marked as such. O-20 to O-22 were added on 2026-12-29 during 8.1 planning.

@@ -29,6 +29,16 @@ Plan: 8/8 for Phase 8, plus remediation rounds A, B and C
 Status: Phase 8 executed; awaiting maintainer direction on the 19 open items (08-OPEN-ITEMS.md) and on Phase 9 / Gate B
 Last activity: 2026-12-28 — Phase 8 executed under Gate A (offline local slice, local commits only, not pushed): 809 tests OK (661 baseline + 148 new), legacy tests byte-identical, two independent code reviews returned REVISE, remediation A/B/C applied, 19 open items recorded. INTAKE-01 and HOST-02 remain unmet. Gate B not granted.
 
+## Gate A — Phase 8.1 (granted 2026-12-29 by the maintainer)
+
+Maintainer decision: "Approve: commit and grant Gate A, with defaults MD-1 to MD-4". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** executing plans 08.1-01 to 08.1-03 in order — local code edits under `factory/` and `tests/` on branch `planning/v0.3-milestone`, offline tests only, local commits only.
+
+**Not permitted:** any push; merge; model call; sandbox or GitHub write; Actions run; live runner or validation; network access; reading credentials. This is NOT Gate B.
+
+**Accepted defaults:** MD-1 a finished legacy (unmarked) job is not reopened by a nomination (`IGNORED_DUPLICATE`); MD-2 add a pause recheck in the recovery gate; MD-3 recheck only, no lock held across the write; MD-4 leave O-20 open. O-20 and O-22 are accepted as known limits of 8.1.
+
 ## Gate A — Phase 8 (granted 2026-12-28 by the maintainer)
 
 Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 offline execution". This is a receipt of the operator's decision, not proof of identity.

@@ -36,6 +36,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 7: Design & Readiness** - Complete 2026-12-28: reviewable v0.3 design, Spec Kit specification and tasks, and a readiness proposal; maintainer accepted P-01 to P-07; P-08 (allowlist identity) open. No implementation or live activity.
 - [~] **Phase 8: Offline Intake and Controller-Safety Slice** - EXECUTED WITH OPEN ITEMS 2026-12-28 (not verified; two independent code reviews returned REVISE; see 08-OPEN-ITEMS.md). Offline, fixture-based implementation and verification of the local slice of durable nomination and single-controller safety; requires explicit Gate A after plan review.
+- [ ] **Phase 08.1: Nomination Lifecycle and Controller-Safety Gap Closure** - PLANNED. Closes eight Phase 8 open items (O-01, O-02, O-07, O-09, O-14, O-15, O-16, O-18) offline against fakes; requires a NEW explicit Gate A after plan review. INTAKE-01 and HOST-02 stay unmet.
 - [ ] **Phase 9: Optional Controlled Live Proof** - Conditional. One separately authorized live scenario under an exact Gate B; otherwise recorded BLOCKED, SKIP, or UNKNOWN.
 
 ## v0.1 — Local Factory Proof (Phase Details)
@@ -205,6 +206,34 @@ Plans:
 
 **UI hint**: yes
 
+### Phase 08.1: Nomination Lifecycle and Controller-Safety Gap Closure (INSERTED)
+
+**Goal**: A nomination-bound job has a local lifecycle for its reachable terminal states (a terminal state starts retention, a fresh authorized nomination can then start a new job unless a known blocking case applies (O-20, O-22), and an interrupted admission is reconciled), and the remaining small gaps in the shared pause, claim binding, attempt accounting and call-site guard are closed, all shown offline against fakes. This is gap closure of the local slice; it accepts no requirement.
+**Depends on**: Phase 8
+**Requirements**: INTAKE-01, HOST-02 (traceability only; both stay unmet)
+**Execution gate (A)**: A NEW explicit maintainer Gate A after plan review. The Phase 8 Gate A covered only plans 08-01 to 08-08 and does not carry over. It permits local code under `factory/` and `tests/` and offline tests only: no model call, GitHub write, Actions run, live runner, merge, network access or push.
+**Source of scope**: `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md`, items O-01, O-02, O-07, O-09, O-14, O-15, O-16, O-18.
+**Success Criteria** (what must be TRUE):
+  1. After a nomination-bound job is terminal, a fresh authorized nomination for the same issue creates a second job, unless an earlier refusal between the nomination record write and publication left a blocking record (O-20, not fixed). An admitted job can become terminal only as merged by the factory or cancelled before work starts; a started job that fails, or whose PR a person merges on GitHub, keeps blocking the issue (O-22, not fixed). Legacy creation, an active job and a terminal job without a nomination marker still block (the last is the proposed default MD-1).
+  2. A durably saved terminal job starts retention for every nomination record of that job, never earlier; a missed start is recovered at a later admission; after the record is pruned, later ledger writes for that job fail closed (O-21).
+  3. Intake recovery settles the interrupted nomination record; jobs without the nomination marker behave as before, with legacy test files byte-identical to commit `0c96594`.
+  4. A shared pause recorded before an admission write or during a resume write stops it, within the stated check-then-write limit; fence reconciliation and attempt-identity use refuse a claim for another root or target; counted blocked polls never pass the attempt limit.
+  5. The call-site guard reports a swallowed checkpoint refusal and an unreachable confirmation, and accepts a repeated identical condition.
+  6. The full offline suite passes with the exact expected test count and no skips.
+**Out of scope (stay open)**: O-03, O-04, O-05, O-06, O-08, O-10, O-11, O-12, O-13, O-17 (CI evidence recorded only), O-19, and O-20, O-21, O-22 (found during 8.1 planning); Phase 9; Gate B; HOST-01; any cross-host claim.
+**Proposed maintainer decisions (await Gate A)**: MD-1 a legacy terminal job still blocks (IGNORED_DUPLICATE); MD-2 add the recovery-gate pause recheck; MD-3 recheck only for O-14; MD-4 leave the refusal window open as O-20.
+**Plans**: 3 plans, strictly ordered, not yet executed
+
+Plans:
+**Wave 1**
+- [ ] 08.1-01-PLAN.md — Nomination job lifecycle: terminal retention, fresh same-issue nomination, intake reconciliation (O-01, O-02, O-09)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 08.1-02-PLAN.md — Shared pause at the write, claim binding in the fence, attempt cap (O-14, O-15, O-16, O-18)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 08.1-03-PLAN.md — Call-site guard shapes and the close-out record (O-07)
+
 ### Phase 9: Optional Controlled Live Proof
 **Goal**: If separately authorized, one live scenario demonstrates the nomination and controller behavior on the real target; otherwise the result is recorded accurately as not run.
 **Depends on**: Phase 8
@@ -231,4 +260,5 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 6. Optional Controlled Live Proof | 2/2 | Passed (qualified) 2026-12-28: one operator-nominated live attempt (issue 31, same-Mac runner, hooks intact) completed PASS and was independently re-reviewed; verification `passed` (5/5, truth 3 qualified). HOST-01, HOST-02 and INTAKE-01 remain unaccepted | 2026-12-28 |
 | 7. Design & Readiness (v0.3) | 3/3 | Complete: design documents written and independently reviewed; P-01 to P-07 accepted by the maintainer, P-08 open; no product code, no gate granted | 2026-12-28 |
 | 8. Offline Intake and Controller-Safety Slice (v0.3) | 8/8 | Executed with open items 2026-12-28 (not verified): 809 tests OK (661 baseline + 148 Phase 8), legacy tests byte-identical, two independent reviews returned REVISE, 19 open items in 08-OPEN-ITEMS.md; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
+| 08.1. Nomination Lifecycle and Controller-Safety Gap Closure (v0.3) | 0/3 | Planned; awaiting plan review, maintainer decisions and a new Gate A | - |
 | 9. Optional Controlled Live Proof (v0.3) | 0/0 | Not started; conditional on a separate Gate B | - |

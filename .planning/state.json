@@ -1,7 +1,7 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v0.3",
+  "milestone": "v0.3 — Durable Intake and Controller Safety",
   "phases": [
     {
       "number": "1",
@@ -32,6 +32,21 @@
       "number": "6",
       "name": "Optional Controlled Live Proof",
       "status": "pending"
+    },
+    {
+      "number": "7",
+      "name": "Design & Readiness (v0.3)",
+      "status": "complete"
+    },
+    {
+      "number": "8",
+      "name": "Offline Intake and Controller-Safety Slice (v0.3)",
+      "status": "pending"
+    },
+    {
+      "number": "9",
+      "name": "Optional Controlled Live Proof (v0.3)",
+      "status": "pending"
     }
   ],
   "next": {
@@ -39,5 +54,5 @@
     "label": "Discuss the first phase",
     "reason": "Project initialized — plan your first phase"
   },
-  "updated_at": "2026-12-28T13:59:57.535Z"
+  "updated_at": "2026-12-29T05:08:08.151Z"
 }
