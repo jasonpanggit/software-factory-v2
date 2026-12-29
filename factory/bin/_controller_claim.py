@@ -310,23 +310,31 @@ def require_held():
             except FileNotFoundError:
                 raise ClaimError("claim lost") from None  # the lock file was unlinked under the holder
             _verify_held_descriptor(held, directory, current)
+            try:
+                pause = None if _read_shared_pause(directory) is None else "active"
+            except ClaimError:
+                pause = "unreadable"  # an unreadable pause record is still a pause (fail closed)
     except FileNotFoundError:
         raise ClaimError("record unreadable") from None
     except OSError:
         raise ClaimError("record unreadable") from None
     if record["epoch"] != held["epoch"] or record["controller_id"] != held["controller_id"]:
         raise ClaimError("claim lost")
-    return _VerifiedClaim(record, held["state_root"])
+    return _VerifiedClaim(record, held["state_root"], pause)
 
 
 class _VerifiedClaim(dict):
     """The record `require_held` verified, equal to the plain record, plus the state root the claim was
-    verified for (remediation B, G5). The store compares that root and the record's target with its own
-    binding, so a claim for another root or target never admits."""
+    verified for (remediation B, G5) and the shared-pause state read at verification (remediation C, C1:
+    None, 'active' or 'unreadable'). The store compares the root and the record's target with its own
+    binding, so a claim for another root or target never admits, and refuses admission and queue promotion
+    while `shared_pause` is not None. Verification itself is NOT refused by a shared pause: recording an
+    outcome that already happened, and the recovery gate, still need the claim."""
 
-    def __init__(self, record, state_root):
+    def __init__(self, record, state_root, shared_pause=None):
         super().__init__(record)
         self.state_root = state_root
+        self.shared_pause = shared_pause
 
 
 def _verify_held_descriptor(held, directory, current):
@@ -445,7 +453,10 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
     enumeration_error = None
     try:
         active = {job["id"]: job for job in store.active_bound_jobs()}
-    except NominationStoreError:
+    except Exception:
+        # Any failure to enumerate (a store error, a filesystem error such as a lost or unreadable state
+        # directory, a validation error) is categorized and reported AFTER the pause record is written
+        # (remediation C, C1): an uncaught error here would have skipped the record entirely.
         active, enumeration_error = {}, ClaimError("record unreadable")
     if scope == "job-local":
         if enumeration_error is not None:

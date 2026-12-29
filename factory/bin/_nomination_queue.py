@@ -54,6 +54,7 @@ JOB_STATES = (NO_JOB, ACTIVE_JOB, PAUSED_JOB)
 NEW, RESUME, REJECTED = "NEW", "RESUME", "REJECTED"
 CONTRACT_LABEL = "contract only (fake executor); real cmd_publish re-entry not changed"
 NO_CLAIM_REASON = "controller claim not held"
+PAUSED_REASON = "shared pause active"
 # Why a pass stopped before the end of its slice (None means it handled every nomination it read).
 STOPS = ("capacity", "scan deadline", "revalidation unavailable", "admitter failed", "no outcome")
 
@@ -184,9 +185,13 @@ def wake_up(store, admitter, *, provider, reader, allowlist_check, creation_lock
     if not (callable(admitter) and callable(creation_lock) and isinstance(config, PassConfig)):
         raise QueueError("invalid argument")
     try:
-        require_held()
+        claim = require_held()
     except ClaimError:
         return NO_CLAIM
+    if getattr(claim, "shared_pause", "unverified") is not None:
+        # Remediation C, C1: a shared pause is a barrier at queue promotion. Nothing is read, revalidated,
+        # consumed or promoted; the nominations stay queued until the pause is cleared.
+        return PassResult(False, PAUSED_REASON, 0, (), (), (), ())
     nonce = secrets.token_hex(16)
     register_pass_nonce(nonce)
     try:

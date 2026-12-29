@@ -89,6 +89,19 @@ class NominationClaimMismatch(NominationStoreError):
         super().__init__("nomination refused: claim not bound to this store")
 
 
+SHARED_PAUSE_ACTIVE = "shared pause active"
+
+
+class NominationPaused(NominationDeferred):
+    """A shared pause is active (or its record cannot be read), so no nomination is admitted or promoted
+    (remediation C, C1). Deferred like a missing claim: nothing was written and nothing was audited."""
+
+    category = SHARED_PAUSE_ACTIVE
+
+    def __init__(self):
+        NominationStoreError.__init__(self, "nomination deferred: shared pause active")
+
+
 class NominationRefused(Exception):
     """A request was refused and audited; only a fixed category is carried."""
 
@@ -496,6 +509,12 @@ class NominationStore:
         if held is False:
             raise NominationDeferred
         self._require_claim_binding(held)
+        # Remediation C, C1: the shared pause is a barrier at ADMISSION and queue promotion. The state comes
+        # from the claim check itself (the store imports no claim module). A claim the check returns without
+        # a verified pause state cannot prove there is none, so it is treated as paused (fail closed).
+        if isinstance(held, dict) or hasattr(held, "state_root"):
+            if getattr(held, "shared_pause", "unverified") is not None:
+                raise NominationPaused
         configured = (configured_concurrency if configured_concurrency is not None
                       else self._configured_concurrency)
         if type(configured) is not int or configured != self.limits.concurrency:

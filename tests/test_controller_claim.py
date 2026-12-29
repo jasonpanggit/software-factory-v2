@@ -771,6 +771,111 @@ class ControllerClaimTests(CheckoutMixin, unittest.TestCase):
                 self.assertEqual(self.progress(box, jobs), [False, True])
                 self.assertFalse((box.directory / "controller" / "shared-pause.json").exists())
 
+    # ---- remediation C, C1: the shared pause blocks admission ---------------------------------
+
+    def test_remediation_c1_a_shared_pause_blocks_admission_and_queue_promotion(self):
+        """C1: while a shared pause record exists (or cannot be read) neither a new nomination nor a queued one
+        is admitted. Nothing is written or audited; the pause is read through the claim check the store already
+        calls, so the store imports nothing upward."""
+        from _nomination_queue import PassConfig, _pass_nomination, wake_up
+        box = Sandbox(self, "c1-admission")
+        store = make_store(box.directory, box.clock, box.lock_path, box.jobs,
+                           claim_check=_controller_claim.require_held, tombstone_ceiling=30, resume_headroom=2)
+        ensure_claim(box.directory, box.clock)
+        pause_path = box.directory / "controller" / "shared-pause.json"
+
+        def admit(nomination, *, full=False):
+            with creation_lock(box.lock_path) as handle:
+                return store.admit(nomination, creation_lock=handle, active_jobs=lambda issue: [],
+                                   capacity=lambda: full)
+
+        def refused_by_pause(call):
+            before = tree_digest(box.directory)
+            with self.assertRaises(NominationStoreError) as caught:
+                call()
+            self.assertEqual(getattr(caught.exception, "category", None), "shared pause active")
+            self.assertIsInstance(caught.exception, NominationDeferred)  # deferred: nothing written
+            self.assertEqual(tree_digest(box.directory), before)  # no record, no audit entry
+
+        queued = fixture_nomination(5920, issue=920, created_at=box.clock.now, provider=box.provider)
+        with self.subTest("positive control: with no pause a new nomination admits and a full one queues"):
+            self.assertEqual(admit(fixture_nomination(5921, issue=921, created_at=box.clock.now)), ADMITTED)
+            self.assertEqual(admit(queued, full=True), QUEUED)
+        report_failure(box.directory, "repository-safety signal", authority=box.authority, store=store,
+                       clock=box.clock)
+        self.assertTrue(pause_path.exists())
+        with self.subTest("a new nomination is not admitted while a shared pause exists"):
+            refused_by_pause(lambda: admit(fixture_nomination(5922, issue=922, created_at=box.clock.now)))
+            self.assertIsNone(store.read_record(fixture_nomination(5922, issue=922,
+                                                                    created_at=box.clock.now).key))
+        with self.subTest("a queued nomination is not promoted while a shared pause exists (store level)"):
+            token_nonce = "c1-nonce-" + "0" * 32
+            _nomination_store.register_pass_nonce(token_nonce)
+            self.addCleanup(_nomination_store.clear_pass_nonce)
+            record = store.read_record(queued.key)
+
+            def promote():
+                with creation_lock(box.lock_path) as handle:
+                    return store.promote_queued(_pass_nomination(record, token_nonce), creation_lock=handle,
+                                                active_jobs=lambda issue: [], capacity=lambda: False)
+
+            refused_by_pause(promote)
+            self.assertEqual(store.read_record(queued.key)["disposition"], QUEUED)
+        with self.subTest("the wake-up pass reads and promotes nothing while a shared pause exists"):
+            calls = []
+            before = tree_digest(box.directory)
+            result = wake_up(store, lambda nomination: calls.append(nomination.key), provider=box.provider,
+                             reader=box.reader, allowlist_check=fixture_allowlist_check,
+                             creation_lock=lambda: creation_lock(box.lock_path),
+                             config=PassConfig(FixtureLimits.wake_up_nominations_per_pass,
+                                               FixtureLimits.wake_up_scan_deadline_seconds,
+                                               FixtureLimits.long_wait_audit_seconds))
+            self.assertEqual((result.ran, result.reason, result.read, calls), (False, "shared pause active", 0, []))
+            self.assertEqual(tree_digest(box.directory), before)
+        with self.subTest("an unreadable shared pause record also blocks admission (fail closed)"):
+            pause_path.write_text("{not json")
+            refused_by_pause(lambda: admit(fixture_nomination(5923, issue=923, created_at=box.clock.now)))
+        with self.subTest("positive control: with the pause gone admission resumes"):
+            pause_path.unlink()
+            self.assertEqual(admit(fixture_nomination(5924, issue=924, created_at=box.clock.now)), ADMITTED)
+            record = store.read_record(queued.key)
+            _nomination_store.register_pass_nonce(token_nonce)
+            with creation_lock(box.lock_path) as handle:
+                self.assertEqual(store.promote_queued(_pass_nomination(record, token_nonce), creation_lock=handle,
+                                                      active_jobs=lambda issue: [], capacity=lambda: False),
+                                 ADMITTED)
+
+    def test_remediation_c1_the_pause_record_is_written_when_enumeration_raises_a_filesystem_error(self):
+        """C1: an uncaught OSError while enumerating the active jobs (or a lost store directory) must not
+        skip writing the shared pause record. The failure is still reported, as a categorized ClaimError."""
+        for label, prepare in (
+                ("enumeration raises PermissionError", lambda box: patch.object(
+                    box.store, "active_bound_jobs", side_effect=PermissionError("fabricated"))),
+                ("enumeration raises FileNotFoundError", lambda box: patch.object(
+                    box.store, "active_bound_jobs", side_effect=FileNotFoundError("fabricated"))),
+                ("enumeration raises a validation error", lambda box: patch.object(
+                    box.store, "active_bound_jobs", side_effect=ValidationError("fabricated")))):
+            with self.subTest(label):
+                box, jobs = self.jobs_box("c1-" + label.replace(" ", "-"))
+                with prepare(box):
+                    with self.assertRaises(ClaimError) as caught:
+                        self.report(box, "genesis lost")
+                self.assertEqual(caught.exception.category, "record unreadable")
+                pause = json.loads((box.directory / "controller" / "shared-pause.json").read_text())
+                self.assertEqual(pause["kinds"], ["genesis lost"])
+                self.assertEqual(self.progress(box, jobs), [False, False, False])
+        with self.subTest("the nominations directory was removed"):
+            box, jobs = self.jobs_box("c1-store-removed")
+            shutil.rmtree(box.directory / "nominations")
+            with self.assertRaises(ClaimError) as caught:
+                self.report(box, "state divergence")
+            self.assertEqual(caught.exception.category, "record unreadable")
+            pause = json.loads((box.directory / "controller" / "shared-pause.json").read_text())
+            self.assertEqual(pause["kinds"], ["state divergence"])
+        with self.subTest("positive control: a healthy store still reports the paused jobs"):
+            box, jobs = self.jobs_box("c1-healthy")
+            self.assertEqual(self.report(box, "genesis lost")["paused"], sorted(job["id"] for job in jobs))
+
 
 if __name__ == "__main__":
     unittest.main()
