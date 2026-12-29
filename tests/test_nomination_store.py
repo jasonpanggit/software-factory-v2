@@ -26,7 +26,8 @@ import _nomination_store
 from _intake_admission import STAGE_PREFIX
 from _nomination_provenance import Rejected, validate_event
 from _nomination_store import (ADMITTED, ADMITTED_UNPUBLISHED, AUDIT_CATEGORIES, CLOSED_UNPUBLISHED, IGNORED_DUPLICATE,
-                               QUEUED, RESUME, TEMPORARY_PREFIX, TOMBSTONE_KEYS, NominationRefused)
+                               QUEUED, RESUME, TEMPORARY_PREFIX, TOMBSTONE_KEYS, NominationRefused,
+                               NominationStoreError)
 from _validation_state import ValidationError
 
 TARGET = "001-add-a-number"
@@ -290,6 +291,59 @@ class StoreTestCase(CheckoutMixin, unittest.TestCase):
             {"id": "002-other", "nomination": {"key": published.key, "digest": published.digest}}))
         self.locked(store, "reconcile")
         self.assertEqual(store.read_record(published.key)["disposition"], ADMITTED)
+
+    def test_remediation_w_b_job_marker_reads_are_no_follow_regular_and_bounded(self):
+        marker = lambda nomination, job_id: {"id": job_id, "nomination": {"key": nomination.key,
+                                                                         "digest": nomination.digest}}
+
+        def real(root, nomination, job_id):
+            (root / "jobs" / job_id).mkdir(parents=True)
+            (root / "jobs" / job_id / "job.json").write_text(json.dumps(marker(nomination, job_id)))
+
+        def symlinked_directory(root, nomination, job_id):
+            elsewhere = root / "elsewhere" / job_id
+            elsewhere.mkdir(parents=True)
+            (elsewhere / "job.json").write_text(json.dumps(marker(nomination, job_id)))
+            (root / "jobs").mkdir()
+            (root / "jobs" / job_id).symlink_to(elsewhere, target_is_directory=True)
+
+        def symlinked_file(root, nomination, job_id):
+            outside = root / "outside.json"
+            outside.write_text(json.dumps(marker(nomination, job_id)))
+            (root / "jobs" / job_id).mkdir(parents=True)
+            (root / "jobs" / job_id / "job.json").symlink_to(outside)
+
+        def oversized(root, nomination, job_id):
+            (root / "jobs" / job_id).mkdir(parents=True)
+            (root / "jobs" / job_id / "job.json").write_text(
+                json.dumps({**marker(nomination, job_id), "padding": "x" * (2 * 1024 * 1024)}))
+
+        def directory_instead(root, nomination, job_id):
+            (root / "jobs" / job_id / "job.json").mkdir(parents=True)
+
+        cases = (("a real job directory with a matching marker", real, ADMITTED),
+                 ("the job directory is a symlink", symlinked_directory, None),
+                 ("job.json is a symlink", symlinked_file, None),
+                 ("job.json is larger than the bound", oversized, None),
+                 ("job.json is a directory", directory_instead, None))
+        for number, (label, build, settled) in enumerate(cases):
+            with self.subTest(label):
+                root = self.directory / f"wb{number}"
+                root.mkdir()
+                store = make_store(root, self.clock, self.lock_path, root / "jobs")
+                nomination = fixture_nomination(5200 + number, issue=820 + number)
+                job_id = f"{number + 1:03d}-marker-job"
+                self.assertEqual(self.admit(store, nomination), ADMITTED)
+                self.locked(store, "bind_job", nomination.key, job_id)
+                build(root, nomination, job_id)
+                if settled is not None:
+                    self.locked(store, "reconcile")
+                    self.assertEqual(store.read_record(nomination.key)["disposition"], settled)
+                else:
+                    with self.assertRaises(NominationStoreError):
+                        self.locked(store, "reconcile")
+                    # nothing was settled from a marker that could not be trusted
+                    self.assertEqual(store.read_record(nomination.key)["disposition"], ADMITTED_UNPUBLISHED)
 
     def test_scenario_fresh_nomination_after_terminal_completion(self):
         first = fixture_nomination(5001)

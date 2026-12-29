@@ -24,7 +24,8 @@ from _nomination_provenance import CATEGORIES, bound_digest
 from _validation_state import GENESIS_ID, ValidationError, open_directory, read_regular, write_private
 
 MAX_BYTES = 65536
-# The store's genesis header (plan 08-06): one small file beside the entries. It is not an entry
+# A job's job.json is read for its nomination marker only; this bounds that read (remediation B, W-B).
+MAX_JOB_BYTES = 1048576# The store's genesis header (plan 08-06): one small file beside the entries. It is not an entry
 # (entries come only from RECORD_NAME files) and it is absent in a store that never had a genesis.
 HEADER_NAME = "header.json"
 HEADER_KEYS = frozenset({"version", "genesis_id"})
@@ -744,16 +745,30 @@ class NominationStore:
 
     def _job_marker_matches(self, record):
         """True when the job directory exists with a matching marker; False when it
-        is absent. A present but unreadable or non-matching job fails closed."""
+        is absent. A present but unreadable or non-matching job fails closed.
+
+        The directory and job.json are read with NO symlink following, as a regular file, within a size bound
+        (remediation B, W-B): a symlinked job directory or job.json, a non-regular file and an oversized file
+        are all untrustworthy and refuse (a marker elsewhere cannot publish this record)."""
         job_id = record["job_id"]
         if job_id is None:
             return False
-        job_file = self.jobs_dir / job_id / "job.json"
-        if not (self.jobs_dir / job_id).exists():
-            return False
+        looked = False
         try:
-            job = json.loads(job_file.read_text())
-        except (OSError, ValueError) as exc:
+            with open_directory(self.jobs_dir) as jobs:
+                try:
+                    folder = os.open(job_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=jobs)
+                except FileNotFoundError:
+                    return False
+                looked = True
+                try:
+                    content = read_regular(folder, "job.json", MAX_JOB_BYTES)
+                finally:
+                    os.close(folder)
+            job = json.loads(content)
+        except (OSError, ValueError, ValidationError) as exc:
+            if not looked and isinstance(exc, FileNotFoundError):
+                return False  # no jobs directory at all: no job
             raise NominationStoreError("job exists but its nomination marker is unreadable") from exc
         if not (isinstance(job, dict) and job.get("id") == job_id
                 and job.get("nomination") == {"key": record["key"], "digest": record["digest"]}):
