@@ -987,11 +987,12 @@ def blocks_new_nomination(job):
         return True
 
 
-def nomination_gate(nomination, number):
+def nomination_gate(nomination, number, action):
     """Phase 8 nomination gate. Runs under the creation lock, before the
     existing-job refusal. The store comes from the persisting _nomination_store
     module (this script is re-executed on every call, so it keeps no state);
-    job-namespace dependencies are passed as call arguments."""
+    job-namespace dependencies are passed as call arguments. `action` is the intake
+    action id, recorded with an admitted record so its recovery can find it."""
     from _nomination_store import NominationRefused, NominationStoreError, gate_store
     require(getattr(nomination, "issue", None) == int(number),
             "the nomination does not match the requested issue")
@@ -1016,21 +1017,22 @@ def nomination_gate(nomination, number):
             # read from the Nomination object solely against the nonce _nomination_queue registered.
             return gate_store().promote_queued(nomination, creation_lock=_creation_lock,
                                                active_jobs=active_jobs, capacity=capacity,
-                                               claim_check=require_held, configured_concurrency=CONCURRENCY)
+                                               claim_check=require_held, configured_concurrency=CONCURRENCY,
+                                               action=action)
         return gate_store().admit(nomination, creation_lock=_creation_lock,
                                   active_jobs=active_jobs, capacity=capacity,
-                                  claim_check=require_held, configured_concurrency=CONCURRENCY)
+                                  claim_check=require_held, configured_concurrency=CONCURRENCY, action=action)
     except NominationRefused as exc:
         raise Refused(f"nomination refused: {exc.category}") from None
     except NominationStoreError as exc:
         raise Refused(f"nomination store refused: {exc}") from None
 
 
-def nomination_bind(nomination, job_id, action):
-    """Bind the job id and the intake action before staging; return the job.json marker."""
+def nomination_bind(nomination, job_id):
+    """Bind the job id before staging; return the job.json marker."""
     from _nomination_store import NominationStoreError, gate_store
     try:
-        gate_store().bind_job(nomination.key, job_id, creation_lock=_creation_lock, action=action)
+        gate_store().bind_job(nomination.key, job_id, creation_lock=_creation_lock)
     except NominationStoreError as exc:
         raise Refused(f"nomination store refused: {exc}") from None
     return {"key": nomination.key, "digest": nomination.digest}
@@ -1085,7 +1087,7 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
     try:
         acquire_creation_lock()
         if nomination is not None:
-            disposition = nomination_gate(nomination, number)
+            disposition = nomination_gate(nomination, number, admission[0]["action"])
             if disposition != "ADMITTED":
                 return disposition
         existing = [j for j in all_jobs() if j["issue"] == int(number)]
@@ -1136,7 +1138,7 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
         job["intake"].update(source="maintainer", reference=acceptance["reference"])
         job["updated"] = now()
         if nomination is not None:
-            job["nomination"] = nomination_bind(nomination, job_id, expected["action"])
+            job["nomination"] = nomination_bind(nomination, job_id)
         intake = (f"DECISION: ACCEPT\nRISK: {acceptance['risk']}\n"
                   f"SURFACES: {', '.join(acceptance['surfaces'])}\n\n"
                   f"Accepted by the maintainer at nomination ({acceptance['reference']}). "

@@ -607,6 +607,19 @@ class NominationTracerTests(CheckoutMixin, unittest.TestCase):
         recover_unstaged(self.directory / "run2.json")  # its own recovery still settles it
         self.assertEqual(store.read_record(second.key)["disposition"], CLOSED_UNPUBLISHED)
 
+    def test_review_b3_a_crash_before_the_job_is_bound_is_still_settled(self):
+        """The identity is recorded with the admission write itself, so a crash before bind_job (no job id, no
+        staged job.json) is still the exact record of the recovered creation."""
+        store = self.checkout_with_gate()
+        nomination = fixture_nomination(5001, created_at=self.clock.now)
+        state = self.interrupted(nomination, patch.object(NominationStore, "bind_job",
+                                                          side_effect=OSError("simulated")))
+        record = store.read_record(nomination.key)
+        self.assertEqual((record["disposition"], record["job_id"]), (ADMITTED_UNPUBLISHED, None))
+        with self.assertRaisesRegex(ValidationError, "intake admission intent is missing"):
+            recover_admission(state, self.root)
+        self.assertEqual(store.read_record(nomination.key)["disposition"], CLOSED_UNPUBLISHED)
+
     def test_review_b3_a_legacy_recovery_leaves_the_store_byte_identical(self):
         """A marker-less intake with no readable job.json: its recovery changes no byte of the store, although an
         interrupted nomination for the same issue is waiting, and a store error does not reach it."""

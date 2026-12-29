@@ -57,8 +57,8 @@ BOUND_KEYS = ("repository_id", "issue", "comment_id", "author_id", "body", "even
 TOMBSTONE_KEYS = frozenset({"version", "key", "repository_id", "issue", "comment_id", "created_at",
                             "disposition", "job_id", "digest", "seq", "terminal_at", "tombstone"})
 FULL_KEYS = TOMBSTONE_KEYS | {"nomination", "recorded_at"}
-# The intake action that bound the job id (a full record only): what lets recovery settle exactly the record
-# of the creation it recovers, even when no job.json was ever staged. A tombstone drops it.
+# The intake action that admitted the record (a full admitted record only), written with the admission so that
+# recovery can settle exactly the record of the creation it recovers, even when nothing was staged.
 ACTION_KEY = "action"
 LIMIT_FIELDS = ("window_seconds", "skew_margin_seconds", "retention_seconds", "tombstone_ceiling",
                 "resume_headroom", "audit_retention", "concurrency")
@@ -165,6 +165,15 @@ def _record_name(repository_id, issue, comment_id):
 
 def _int(value):
     return type(value) is int and value > 0
+
+
+def _action_field(action):
+    """The record field for an intake action id (none given: no field). An invalid id is refused."""
+    if action is None:
+        return {}
+    if not (isinstance(action, str) and RUN_ID.fullmatch(action)):
+        raise NominationStoreError("intake action id is invalid")
+    return {ACTION_KEY: action}
 
 
 def read_durable_job(jobs_dir, job_id):
@@ -447,7 +456,8 @@ class NominationStore:
                 or created - now > self.limits.skew_margin_seconds:
             self._refuse("stale")
 
-    def _write_new(self, directory, entries, nomination, disposition, *, resume=False, job_id=None):
+    def _write_new(self, directory, entries, nomination, disposition, *, resume=False, job_id=None,
+                   action=None):
         limit = self.limits.tombstone_ceiling if resume else (
             self.limits.tombstone_ceiling - self.limits.resume_headroom)
         if len(entries) >= limit:
@@ -458,7 +468,7 @@ class NominationStore:
                   "created_at": nomination.created_at, "disposition": disposition, "job_id": job_id,
                   "digest": nomination.digest, "seq": max((e["seq"] for e in entries.values()), default=0) + 1,
                   "terminal_at": now if disposition == IGNORED_DUPLICATE else None, "tombstone": False,
-                  "nomination": nomination.bound(), "recorded_at": now}
+                  "nomination": nomination.bound(), "recorded_at": now, **_action_field(action)}
         self._write(directory, record)
         return record
 
@@ -583,7 +593,7 @@ class NominationStore:
             raise NominationClaimMismatch
 
     def admit(self, nomination, *, creation_lock, active_jobs, capacity, claim_check=None,
-              configured_concurrency=None):
+              configured_concurrency=None, action=None):
         """Decide one authorized request while the caller holds the creation lock.
 
         First the controller claim (plan 08-04): without a passing claim check the
@@ -598,10 +608,13 @@ class NominationStore:
         pause or a lost claim that appeared after the first check writes nothing. This is a
         recheck only: a pause recorded between it and the atomic replace is not seen here
         (the effect checkpoint still refuses effects).
+
+        `action` (the intake action id) is written with an admitted-unpublished record and nowhere else.
         """
         self._require_claim(claim_check, configured_concurrency)
         self._require_genesis()
         self._require_lock(creation_lock)
+        _action_field(action)  # an invalid id is refused before anything is written
         now = self._now()
         self._check_window(nomination, now)
         with open_directory(self.directory) as directory:
@@ -618,24 +631,21 @@ class NominationStore:
             if type(full) is not bool:
                 raise NominationStoreError("capacity answer must be a boolean")
             self._require_claim(claim_check, configured_concurrency)
-            self._write_new(directory, entries, nomination, QUEUED if full else ADMITTED_UNPUBLISHED)
+            self._write_new(directory, entries, nomination, QUEUED if full else ADMITTED_UNPUBLISHED,
+                            action=None if full else action)
             return QUEUED if full else ADMITTED
 
-    def bind_job(self, key, job_id, *, creation_lock, action=None):
-        """Record the job id (and the intake action, when given) on the admitted-unpublished record before
-        staging."""
+    def bind_job(self, key, job_id, *, creation_lock):
+        """Record the job id on the admitted-unpublished record before staging."""
         self._require_genesis()
         self._require_lock(creation_lock)
         if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id)):
             raise NominationStoreError("job id is invalid")
-        if action is not None and not (isinstance(action, str) and RUN_ID.fullmatch(action)):
-            raise NominationStoreError("intake action id is invalid")
         with open_directory(self.directory) as directory:
             record = self.read_record(key)
             if record is None or record["disposition"] != ADMITTED_UNPUBLISHED or record["job_id"] is not None:
                 raise NominationStoreError("nomination record cannot be bound to a job")
-            bound = {} if action is None else {ACTION_KEY: action}
-            self._write(directory, {**record, "job_id": job_id, **bound})
+            self._write(directory, {**record, "job_id": job_id})
 
     def mark_published(self, key, *, creation_lock):
         self._require_genesis()
@@ -736,7 +746,7 @@ class NominationStore:
         return sorted(found, key=lambda record: (record["seq"], record["comment_id"]))
 
     def promote_queued(self, nomination, *, creation_lock, active_jobs, capacity, claim_check=None,
-                       configured_concurrency=None):
+                       configured_concurrency=None, action=None):
         """Promote ONE QUEUED record to admitted-unpublished while the caller holds the creation lock.
 
         Only the claim-holder pass can call this successfully: the nomination must carry a pass token whose
@@ -755,6 +765,7 @@ class NominationStore:
         self._require_claim(claim_check, configured_concurrency)
         self._require_genesis()
         self._require_lock(creation_lock)
+        admitted = _action_field(action)  # written with the promotion (see admit)
         now = self._now()
         with open_directory(self.directory) as directory:
             record = self._sweep(directory, self._entries(directory), now).get(nomination.key)
@@ -771,7 +782,7 @@ class NominationStore:
             if full:
                 return QUEUED
             self._require_claim(claim_check, configured_concurrency)
-            self._write(directory, {**record, "disposition": ADMITTED_UNPUBLISHED})
+            self._write(directory, {**record, "disposition": ADMITTED_UNPUBLISHED, **admitted})
             return ADMITTED
 
     def mark_invalid(self, key, *, creation_lock):

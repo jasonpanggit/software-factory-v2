@@ -380,9 +380,13 @@ class StoreTestCase(CheckoutMixin, unittest.TestCase):
     def test_review_b3_reconcile_for_an_action_settles_only_the_record_bound_to_it(self):
         first, second = fixture_nomination(5001), fixture_nomination(5002, issue=302)
         actions = ("a" * 32, "b" * 32)
-        for nomination, job_id, action in ((first, TARGET, actions[0]), (second, "002-other-job", actions[1])):
-            self.assertEqual(self.admit(self.store, nomination), ADMITTED)
-            self.locked(self.store, "bind_job", nomination.key, job_id, action=action)
+
+        def admit(nomination, action):
+            return self.locked(self.store, "admit", nomination, active_jobs=lambda issue: [],
+                               capacity=lambda: False, action=action)
+
+        for nomination, action in zip((first, second), actions):
+            self.assertEqual(admit(nomination, action), ADMITTED)
 
         def dispositions():
             return [self.store.read_record(n.key)["disposition"] for n in (first, second)]
@@ -391,14 +395,13 @@ class StoreTestCase(CheckoutMixin, unittest.TestCase):
         for issue, action in ((301, "c" * 32), (302, actions[0])):  # an unknown action, then another issue
             self.locked(self.store, "reconcile", issue=issue, action=action)
             self.assertEqual(tree_digest(self.store.directory), before)
-        self.locked(self.store, "reconcile", issue=301, action=actions[0])
-        self.assertEqual(dispositions(), [CLOSED_UNPUBLISHED, ADMITTED_UNPUBLISHED])
         third = fixture_nomination(5003, issue=303)
-        self.assertEqual(self.admit(self.store, third), ADMITTED)
         for value in ("", "A" * 32, "a" * 31, 7):
             with self.subTest(value=value), self.assertRaises(NominationStoreError):
-                self.locked(self.store, "bind_job", third.key, "003-third", action=value)
-        self.assertIsNone(self.store.read_record(third.key)["job_id"])
+                admit(third, value)
+        self.assertEqual(tree_digest(self.store.directory), before)
+        self.locked(self.store, "reconcile", issue=301, action=actions[0])
+        self.assertEqual(dispositions(), [CLOSED_UNPUBLISHED, ADMITTED_UNPUBLISHED])
 
     # ---- the accepted consequence of P-01 and P-06 -----------------------------
 
