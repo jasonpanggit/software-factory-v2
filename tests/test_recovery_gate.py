@@ -736,6 +736,51 @@ class RecoveryTestCase(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text())["kinds"], ["state divergence"])  # and survived
         self.assertFalse(_controller_claim.may_progress(box.directory, job, authority=box.authority))
 
+    # ---- remediation C, C4(b): the attempt limit is rechecked and reserved atomically ------------
+
+    def test_remediation_c4_the_attempt_limit_is_rechecked_when_the_attempt_is_reserved(self):
+        """C4(b): two evaluations both pass the limit check on the same counter; the first one to reach the
+        reservation takes the last attempt and the other finds it gone under the counter lock, so the limit is
+        never exceeded and only one dispatches. The interleaving is injected at the exact point between the
+        limit check and the reservation. contract only (fake executor); real cmd_publish re-entry not changed
+        (P8-D2)."""
+        box, job = self.setup_job("c4-limit", limit=1)
+        self.pause(box, job)
+        first, second = box.fresh(FIRST_COMMENT + 1), box.fresh(FIRST_COMMENT + 2)
+        original, state = box.gate._reserve, {"nested": None}
+        executors = {"first": FakeEffectExecutor(), "second": FakeEffectExecutor()}
+
+        def interleaved(job_id, snapshot):
+            if state["nested"] is None:  # the FIRST evaluation is about to reserve: a second one runs completely
+                state["nested"] = "running"
+                with creation_lock(box.lock_path) as handle:
+                    state["second"] = box.gate.resume(job, second, box.run_path, creation_lock=handle,
+                                                      executor=executors["second"])
+                state["nested"] = "done"
+            return original(job_id, snapshot)
+
+        with patch.object(box.gate, "_reserve", side_effect=interleaved):
+            with creation_lock(box.lock_path) as handle:
+                outcome = box.gate.resume(job, first, box.run_path, creation_lock=handle, executor=executors["first"])
+        with self.subTest("the evaluation that reserved first took the last attempt and dispatched"):
+            self.assertEqual((state["second"].allowed, state["second"].counted, state["second"].attempts),
+                             (True, True, 1))
+            self.assertEqual(len(executors["second"].calls), 1)
+        with self.subTest("the other one found the limit reached at the reservation and dispatched nothing"):
+            self.assertEqual((outcome.allowed, outcome.blocker, outcome.executed),
+                             (False, "recovery limit reached", False))
+            self.assertEqual(executors["first"].calls, [])
+        with self.subTest("the counter never exceeds the limit"):
+            self.assertEqual(box.gate.attempts(job)["attempts"], 1)
+        with self.subTest("positive control: below the limit two sequential evaluations both proceed"):
+            box2, job2 = self.setup_job("c4-limit-ok", limit=2)
+            self.pause(box2, job2)
+            self.assertTrue(self.resume(box2, job2, box2.fresh(FIRST_COMMENT + 1)).allowed)
+            self.pause(box2, job2)
+            self.assertTrue(self.resume(box2, job2, box2.fresh(FIRST_COMMENT + 2)).allowed)
+            self.assertEqual(box2.gate.attempts(job2)["attempts"], 2)
+
+    def test_scenario_recovery_attempt_limit(self):
         """contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""
         limit = FixtureLimits.recovery_attempts_per_job
         self.assertEqual(limit, 3)
