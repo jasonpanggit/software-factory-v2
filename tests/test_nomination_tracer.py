@@ -582,6 +582,53 @@ class NominationTracerTests(CheckoutMixin, unittest.TestCase):
             with self.assertRaisesRegex(ValidationError, "intake admission intent is missing"):
                 recover_admission(state, self.root)
 
+    def test_review_b3_recovery_settles_only_the_interrupted_creation_it_recovers(self):
+        """Two interrupted creations for one issue, neither with a readable job.json: recovering the first one
+        again must not close the second one's record."""
+        store = self.checkout_with_gate()
+        unstaged = lambda: patch("_intake_admission.publish", side_effect=OSError("simulated"))
+        first = fixture_nomination(5001, created_at=self.clock.now)
+        first_state = self.interrupted(first, unstaged())
+
+        def recover_unstaged(state):
+            with self.assertRaisesRegex(ValidationError, "intake admission intent is missing"):
+                recover_admission(state, self.root)
+
+        recover_unstaged(first_state)
+        self.assertEqual(store.read_record(first.key)["disposition"], CLOSED_UNPUBLISHED)
+        second = fixture_nomination(5002, created_at=self.clock.now)
+        with unstaged():
+            outcomes, _ = self.attempt(second, name="run2", issue_number=301, target=TARGET)
+        record = store.read_record(second.key)  # the same issue and the same job id as the first
+        self.assertEqual((outcomes, record["disposition"], record["job_id"]), ([], ADMITTED_UNPUBLISHED, TARGET))
+        before = tree_digest(store.directory)
+        recover_unstaged(first_state)
+        self.assertEqual(tree_digest(store.directory), before)
+        recover_unstaged(self.directory / "run2.json")  # its own recovery still settles it
+        self.assertEqual(store.read_record(second.key)["disposition"], CLOSED_UNPUBLISHED)
+
+    def test_review_b3_a_legacy_recovery_leaves_the_store_byte_identical(self):
+        """A marker-less intake with no readable job.json: its recovery changes no byte of the store, although an
+        interrupted nomination for the same issue is waiting, and a store error does not reach it."""
+        for label, fault in (("a waiting record", None), ("a failing store", OSError("simulated store failure"))):
+            with self.subTest(label):
+                store = self.checkout_with_gate()
+                waiting = fixture_nomination(5001, created_at=self.clock.now)  # admitted-unpublished, no job
+                admit_under_lock(store, self.lock_path, waiting)
+                state, _, provider, _ = self.configure_nominated_admission(name="plain")
+                drive(state, self.root, executor.perform, read_provider=provider)
+                with patch("_intake_admission.publish", side_effect=OSError("simulated")), \
+                        self.assertRaisesRegex(ValidationError, "create was not confirmed"):
+                    execute(state, self.root, self.approved(state, "create"), executor.perform,
+                            read_provider=provider)
+                before = tree_digest(store.directory)
+                with patch.object(NominationStore, "reconcile", side_effect=fault) if fault \
+                        else contextlib.nullcontext(), \
+                        self.assertRaisesRegex(ValidationError, "intake admission intent is missing"):
+                    recover_admission(state, self.root)
+                self.assertEqual(tree_digest(store.directory), before)
+                self.assertEqual(store.read_record(waiting.key)["disposition"], ADMITTED_UNPUBLISHED)
+
     # ---- the tracer -------------------------------------------------------
 
     def test_tracer_nomination_end_to_end(self):

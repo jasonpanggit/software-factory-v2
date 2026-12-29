@@ -22,7 +22,8 @@ from pathlib import Path
 
 from _intake_admission import publication
 from _nomination_provenance import CATEGORIES, bound_digest
-from _validation_state import GENESIS_ID, ValidationError, open_directory, read_regular, write_private
+from _validation_state import (GENESIS_ID, RUN_ID, ValidationError, open_directory, read_regular,
+                               write_private)
 
 MAX_BYTES = 65536
 # A job's job.json is read for its nomination marker only; this bounds that read (remediation B, W-B).
@@ -56,6 +57,9 @@ BOUND_KEYS = ("repository_id", "issue", "comment_id", "author_id", "body", "even
 TOMBSTONE_KEYS = frozenset({"version", "key", "repository_id", "issue", "comment_id", "created_at",
                             "disposition", "job_id", "digest", "seq", "terminal_at", "tombstone"})
 FULL_KEYS = TOMBSTONE_KEYS | {"nomination", "recorded_at"}
+# The intake action that bound the job id (a full record only): what lets recovery settle exactly the record
+# of the creation it recovers, even when no job.json was ever staged. A tombstone drops it.
+ACTION_KEY = "action"
 LIMIT_FIELDS = ("window_seconds", "skew_margin_seconds", "retention_seconds", "tombstone_ceiling",
                 "resume_headroom", "audit_retention", "concurrency")
 
@@ -191,7 +195,10 @@ def _valid_record(record, name):
     if not isinstance(record, dict) or record.get("tombstone") not in (True, False):
         return False
     if set(record) != (TOMBSTONE_KEYS if record["tombstone"] else FULL_KEYS):
-        return False
+        if record["tombstone"] or set(record) != FULL_KEYS | {ACTION_KEY}:
+            return False
+        if not (isinstance(record[ACTION_KEY], str) and RUN_ID.fullmatch(record[ACTION_KEY])):
+            return False
     if not (record["version"] == 1 and all(_int(record[k]) for k in
                                            ("repository_id", "issue", "comment_id", "created_at", "seq"))):
         return False
@@ -614,17 +621,21 @@ class NominationStore:
             self._write_new(directory, entries, nomination, QUEUED if full else ADMITTED_UNPUBLISHED)
             return QUEUED if full else ADMITTED
 
-    def bind_job(self, key, job_id, *, creation_lock):
-        """Record the job id on the admitted-unpublished record before staging."""
+    def bind_job(self, key, job_id, *, creation_lock, action=None):
+        """Record the job id (and the intake action, when given) on the admitted-unpublished record before
+        staging."""
         self._require_genesis()
         self._require_lock(creation_lock)
         if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id)):
             raise NominationStoreError("job id is invalid")
+        if action is not None and not (isinstance(action, str) and RUN_ID.fullmatch(action)):
+            raise NominationStoreError("intake action id is invalid")
         with open_directory(self.directory) as directory:
             record = self.read_record(key)
             if record is None or record["disposition"] != ADMITTED_UNPUBLISHED or record["job_id"] is not None:
                 raise NominationStoreError("nomination record cannot be bound to a job")
-            self._write(directory, {**record, "job_id": job_id})
+            bound = {} if action is None else {ACTION_KEY: action}
+            self._write(directory, {**record, "job_id": job_id, **bound})
 
     def mark_published(self, key, *, creation_lock):
         self._require_genesis()
@@ -890,25 +901,30 @@ class NominationStore:
             raise NominationStoreError("job exists but its nomination marker does not match")
         return True
 
-    def reconcile(self, *, creation_lock, issue=None):
+    def reconcile(self, *, creation_lock, issue=None, action=None):
         """Run on store open under the creation-lock proof. Removes orphan temporary
         files (not done in the constructor, which cannot prove no writer is active),
         then settles admitted-unpublished records (of one issue when `issue` is given): a
         matching job marker means published; no job directory means closed-unpublished
-        (consumed). It never publishes and never creates a job."""
+        (consumed). It never publishes and never creates a job.
+
+        With `action` (intake recovery) it settles ONLY the record bound to that intake action and writes
+        nothing else: no matching record leaves the store untouched."""
         self._require_genesis()
         self._require_lock(creation_lock)
         with open_directory(self.directory) as directory:
-            for name in os.listdir(directory):
-                if name.startswith(TEMPORARY_PREFIX):
-                    try:
-                        os.unlink(name, dir_fd=directory)
-                    except FileNotFoundError:
-                        pass
+            if action is None:
+                for name in os.listdir(directory):
+                    if name.startswith(TEMPORARY_PREFIX):
+                        try:
+                            os.unlink(name, dir_fd=directory)
+                        except FileNotFoundError:
+                            pass
             entries = self._entries(directory)
             now = self._now()
             for record in list(entries.values()):
-                if record["disposition"] != ADMITTED_UNPUBLISHED or issue is not None and record["issue"] != issue:
+                if record["disposition"] != ADMITTED_UNPUBLISHED or issue is not None and record["issue"] != issue \
+                        or action is not None and record.get(ACTION_KEY) != action:
                     continue
                 if self._job_marker_matches(record):
                     updated = {**record, "disposition": ADMITTED}
@@ -916,7 +932,7 @@ class NominationStore:
                     updated = {**record, "disposition": CLOSED_UNPUBLISHED, "terminal_at": now}
                 self._write(directory, updated)
                 entries[record["key"]] = updated
-            return self._maintain(directory, entries, now)
+            return entries if action is not None else self._maintain(directory, entries, now)
 
 
 # ---- the pass token context: persists in sys.modules across job re-execution ----

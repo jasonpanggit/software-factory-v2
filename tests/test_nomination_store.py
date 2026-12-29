@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from nomination_fixtures import (FABRICATED_SECRET, FIXTURE_EPOCH, REPOSITORY_ID, ROOT, CheckoutMixin,
                                  FakePermissionReader, FakeProvider, FixtureClock, admit_under_lock, created_event,
                                  creation_lock, fill_store, fixture_allowlist_check, fixture_nomination, make_store,
-                                 offline_effect_guard)
+                                 offline_effect_guard, tree_digest)
 import _intake_admission
 import _nomination_store
 from _intake_admission import STAGE_PREFIX
@@ -376,6 +376,29 @@ class StoreTestCase(CheckoutMixin, unittest.TestCase):
         self.assertEqual(len(restarted.audit_records()), 8)
         with self.assertRaises(ValueError):
             restarted.audit("free text is never allowed")
+
+    def test_review_b3_reconcile_for_an_action_settles_only_the_record_bound_to_it(self):
+        first, second = fixture_nomination(5001), fixture_nomination(5002, issue=302)
+        actions = ("a" * 32, "b" * 32)
+        for nomination, job_id, action in ((first, TARGET, actions[0]), (second, "002-other-job", actions[1])):
+            self.assertEqual(self.admit(self.store, nomination), ADMITTED)
+            self.locked(self.store, "bind_job", nomination.key, job_id, action=action)
+
+        def dispositions():
+            return [self.store.read_record(n.key)["disposition"] for n in (first, second)]
+
+        before = tree_digest(self.store.directory)
+        for issue, action in ((301, "c" * 32), (302, actions[0])):  # an unknown action, then another issue
+            self.locked(self.store, "reconcile", issue=issue, action=action)
+            self.assertEqual(tree_digest(self.store.directory), before)
+        self.locked(self.store, "reconcile", issue=301, action=actions[0])
+        self.assertEqual(dispositions(), [CLOSED_UNPUBLISHED, ADMITTED_UNPUBLISHED])
+        third = fixture_nomination(5003, issue=303)
+        self.assertEqual(self.admit(self.store, third), ADMITTED)
+        for value in ("", "A" * 32, "a" * 31, 7):
+            with self.subTest(value=value), self.assertRaises(NominationStoreError):
+                self.locked(self.store, "bind_job", third.key, "003-third", action=value)
+        self.assertIsNone(self.store.read_record(third.key)["job_id"])
 
     # ---- the accepted consequence of P-01 and P-06 -----------------------------
 

@@ -1026,11 +1026,11 @@ def nomination_gate(nomination, number):
         raise Refused(f"nomination store refused: {exc}") from None
 
 
-def nomination_bind(nomination, job_id):
-    """Bind the job id before staging; return the job.json marker."""
+def nomination_bind(nomination, job_id, action):
+    """Bind the job id and the intake action before staging; return the job.json marker."""
     from _nomination_store import NominationStoreError, gate_store
     try:
-        gate_store().bind_job(nomination.key, job_id, creation_lock=_creation_lock)
+        gate_store().bind_job(nomination.key, job_id, creation_lock=_creation_lock, action=action)
     except NominationStoreError as exc:
         raise Refused(f"nomination store refused: {exc}") from None
     return {"key": nomination.key, "digest": nomination.digest}
@@ -1136,7 +1136,7 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
         job["intake"].update(source="maintainer", reference=acceptance["reference"])
         job["updated"] = now()
         if nomination is not None:
-            job["nomination"] = nomination_bind(nomination, job_id)
+            job["nomination"] = nomination_bind(nomination, job_id, expected["action"])
         intake = (f"DECISION: ACCEPT\nRISK: {acceptance['risk']}\n"
                   f"SURFACES: {', '.join(acceptance['surfaces'])}\n\n"
                   f"Accepted by the maintainer at nomination ({acceptance['reference']}). "
@@ -1178,8 +1178,10 @@ def read_job_record(folder):
 
 def reconcile_interrupted_nomination(expected):
     """Settle the nomination record of an interrupted intake, under the creation lock and before recover()
-    (which raises when the intent is missing). A job without the marker never reaches the store; a marked job
-    is refused unless the store can settle it."""
+    (which raises when the intent is missing). Only the record bound to this intake action is settled; a store
+    without one is left untouched. A job without the marker never reaches the store; a marked job is refused
+    unless the store can settle it. With no readable job.json the intake may be a legacy one, so no store
+    error reaches it."""
     job = read_job_record(job_dir(expected["job"]))
     if job is None:
         job = read_job_record(JOBS / (STAGE_PREFIX + expected["action"]))
@@ -1187,8 +1189,8 @@ def reconcile_interrupted_nomination(expected):
         return
     from _nomination_store import NominationStoreError, gate_store
     try:
-        gate_store().reconcile(creation_lock=_creation_lock, issue=expected["issue"])
-    except NominationStoreError as exc:
+        gate_store().reconcile(creation_lock=_creation_lock, issue=expected["issue"], action=expected["action"])
+    except (NominationStoreError, ValidationError, OSError) as exc:
         if job is not None:
             raise Refused("nomination record cannot be reconciled; inspect before recovery") from exc
 
