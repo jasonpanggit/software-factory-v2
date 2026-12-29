@@ -24,10 +24,10 @@ See: .planning/PROJECT.md (updated 2026-12-21)
 
 ## Current Position
 
-Phase: 8 and 8.1 executed, not verified; 8.2 in execution (reduced slice); Phase 9 not started
-Plan: 8/8 for Phase 8 (plus remediation A, B, C), 3/3 for Phase 8.1, 1/2 for Phase 8.2
-Status: 08.2-01 executed offline under Gate A; 08.2-02 not started (it carries the proof of the re-check before effectful actions); open items remain in 08-OPEN-ITEMS.md; Gate B not granted
-Last activity: 2026-12-29 — 08.2-01 executed (offline, local commits 3cd0f70, 7ba42bf, 2a3dfd9): 841 tests OK, legacy tests byte-identical, nothing pushed. No 08.2 code has been reviewed. INTAKE-01 and HOST-02 remain unmet.
+Phase: 8, 8.1 and 8.2 (reduced slice) executed, not verified; Phase 9 not started
+Plan: 8/8 for Phase 8 (plus remediation A, B, C), 3/3 for Phase 8.1, 2/2 for Phase 8.2
+Status: 08.2-01 and 08.2-02 executed offline under Gate A; 08.2 code not reviewed; open items remain in 08-OPEN-ITEMS.md; Gate B not granted
+Last activity: 2026-12-29 — 08.2-02 executed (offline, local commits ec80ef5, 2b30100, ceca255): 854 tests OK, legacy tests byte-identical, no factory code changed, runbook written and NOT executed live, nothing pushed. Two intermittent test failures are unexplained (08.2-02-SUMMARY.md). No 08.2 code has been reviewed. INTAKE-01 and HOST-02 remain unmet.
 Previous activity: 2026-12-29 — Phase 8.1 executed under its own Gate A, then one approved review-fix round (offline, local commits): 835 tests OK, legacy tests byte-identical. The re-check says the three fixes are partial (O-23 to O-25 open; O-24 rated a blocker before production use). INTAKE-01 and HOST-02 remain unmet. Gate B not granted. Draft PR #3 holds the pre-8.1 state; 8.1 commits are not pushed.
 
 ## Gate A — Phase 8.2 (granted 2026-12-29 by the maintainer)
@@ -85,6 +85,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 |------|----------|-------|-------|
 | v0.1 plans | not tracked | — | — |
 | Phase 08.2 P01 | 29min | 2 tasks | 9 files |
+| Phase 08.2 P02 | 2h20min | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -92,6 +93,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 - Phase 1 is limited to detailed planning/specification and validation readiness; it does not authorize implementation or live activity.
 - [Phase 08.2]: A nomination is re-checked before every operation not listed in the literal NOMINATION_READ_ONLY set; the check can only refuse, and a run without a nomination block reads no comment (08.2-01).
+- [Phase 08.2]: The re-check partition, post-merge behaviour, binding tamper, pins and dashboard read path are covered by offline tests with mutation checks; a cancelled job still blocks a new job for its issue in the same checkout (08.2-02).
 - Phase 2 requires explicit Gate A approval for offline implementation. Phase 3 requires explicit Gate B approval and resolution of all live readiness items.
 - Phase 2 delivers the single-issue pipeline and minimum dashboard together; Phase 3 automates the real end-to-end validation.
 - Use Copilot CLI and observed subscription entitlement; do not assume Claude/Copilot model equivalence.
@@ -328,10 +330,10 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 ## Session Continuity
 
-Last offline verification: 2026-12-29 (08.2-01, 841 tests OK)
-Last session: 2026-12-29T10:08:00Z
-Stopped at: Completed 08.2-01-PLAN.md. Next is 08.2-02, under the same Gate A; no live action is authorized.
-Evidence: [08.2-01 summary](phases/08.2-operator-run-nomination-path-and-dashboard-view/08.2-01-SUMMARY.md)
+Last offline verification: 2026-12-29 (08.2-02, 854 tests OK)
+Last session: 2026-12-29T12:30:00Z
+Stopped at: Completed 08.2-02-PLAN.md. Next is the maintainer's decision (an independent review of the 08.2 code is recommended before any Gate B); no live action is authorized.
+Evidence: [08.2-02 summary](phases/08.2-operator-run-nomination-path-and-dashboard-view/08.2-02-SUMMARY.md)
 Resume file: None
 
 The frontier plan review flagged GSD's default commit behavior and a
