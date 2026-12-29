@@ -67,6 +67,8 @@ STATEMENTS = (
     "guarantee exists; the DR-06 positive fence stays UNRESOLVED.",
     "INTAKE-01 and HOST-02 stay Pending (unmet) in v0.3: only the local slice is evidenced. This report "
     "accepts no requirement and neither grants nor implies Gate B.",
+    "A scenario PASS means only that the tests mapped to it passed. It does not close the open items recorded "
+    "in 08-OPEN-ITEMS.md and it is not a claim beyond what those fakes exercise.",
 )
 
 # Acceptance criterion -> scenarios (the map in plan 08-08's context).
@@ -426,8 +428,9 @@ def evidence_line(row, title, status, reason):
     return f"{row} | {shown} | {title} | {reason}"
 
 
-def build_report(scenarios, discovered, results, readiness, full=None):
-    """The whole report as a list of lines, from parsed inputs only (a pure function)."""
+def build_report(scenarios, discovered, results, readiness, full=None, phase8_count=None):
+    """The whole report as a list of lines, from parsed inputs only (a pure function). `phase8_count` is the
+    number of Phase 8 tests the caller measured just now (None: this build did not measure it)."""
     statuses = scenario_statuses(scenarios, discovered, results)
     limits = limit_statuses(results)
     lines = ["PHASE 8 OFFLINE REPORT (tests/phase8_report.py)", "", "== Statements =="]
@@ -437,7 +440,8 @@ def build_report(scenarios, discovered, results, readiness, full=None):
               for number, name in enumerate(scenarios, 1)]
     counts = {status: sum(1 for name in scenarios if statuses[name][0] == status)
               for status in (PASS, FAIL, SKIP, UNKNOWN)}
-    lines += ["", "Scenario totals: " + ", ".join(f"{status} {counts[status]}" for status in counts)]
+    lines += ["", "Scenario totals: " + ", ".join(f"{status} {counts[status]}" for status in counts),
+              "- These totals count mapped tests that passed; they do not close the open items in 08-OPEN-ITEMS.md."]
     unknowns = readiness["U"]
     lines += ["", "== Evidence rows E-01 to E-21 =="]
     for row in EVIDENCE_ROWS:
@@ -448,6 +452,11 @@ def build_report(scenarios, discovered, results, readiness, full=None):
         suffix = f" | {LIMIT_LABELS[name]}" if name in LIMIT_LABELS else ""
         lines.append(f"{name} | {status}{suffix} | tests: {', '.join(ids)}")
     lines += ["", "== Full offline suite =="]
+    lines.append("- Phase 8 test modules discovered now: "
+                 + (f"{phase8_count} tests (measured by this run)" if phase8_count is not None
+                    else "not measured by this build"))
+    lines.append("- The 784-test figure in 08-OFFLINE-REPORT.md is the historical count at plan 08-08, "
+                 "not the current count; the current full-suite count is measured only with --full.")
     if full is None:
         lines.append("not run in this invocation (use --full)")
     else:
@@ -476,7 +485,7 @@ def main(argv):
         wanted |= {test_id for ids in LIMIT_TESTS.values() for test_id in ids}
         results = run_suite(load_suite(wanted))
     full = run_full_suite() if "--full" in flags else None
-    for line in build_report(scenarios, discovered, results, readiness, full):
+    for line in build_report(scenarios, discovered, results, readiness, full, phase8_count=new_test_count()):
         print(line)
     statuses = scenario_statuses(scenarios, discovered, results)
     everything = len(scenarios) >= 71 and all(status == PASS for status, _ in statuses.values())
