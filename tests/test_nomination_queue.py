@@ -435,6 +435,80 @@ class QueueStoreTests(unittest.TestCase):
                                  (record, QUEUED))  # nothing skipped, nothing consumed
                 self.assertEqual(world.admitter.calls, [])
 
+    # ---- remediation B, G10 and W-C: a definite answer is needed to promote or to invalidate -------------
+
+    def test_remediation_g10_revalidation_requires_a_definite_issue_result(self):
+        def flag(value):
+            def change(world, nomination):
+                world.provider.comments[nomination.comment_id]["is_pull_request"] = value
+            return change
+
+        def missing(world, nomination):
+            del world.provider.comments[nomination.comment_id]["is_pull_request"]
+
+        with self.subTest("positive control: a re-fetch that positively says issue is promoted"):
+            world = World(self, "g10-issue")
+            (nomination,) = world.queue(1)
+            flag(False)(world, nomination)
+            result = wake(world, world.admitter)
+            self.assertEqual((result.admitted, result.invalid, result.reason), ((nomination.key,), (), None))
+        with self.subTest("a re-fetch that says pull request is definitively not an issue: INVALID, consumed"):
+            world = World(self, "g10-pr")
+            (nomination,) = world.queue(1)
+            flag(True)(world, nomination)
+            result = wake(world, world.admitter)
+            self.assertEqual((result.invalid, result.admitted, world.admitter.calls), ((nomination.key,), (), []))
+            self.assertEqual(world.state(nomination)["disposition"], INVALID)
+        for label, change in (("the issue type is missing", missing), ("the issue type is null", flag(None)),
+                              ("the issue type is a string", flag("false")), ("the issue type is zero", flag(0))):
+            with self.subTest(label + ": not promoted, stays queued as unavailable, the pass stops"):
+                world = World(self, "g10-" + label.replace(" ", "-"))
+                nominations = world.queue(2)
+                change(world, nominations[0])
+                record = world.state(nominations[0])
+                result = wake(world, world.admitter)
+                self.assertEqual((result.reason, result.admitted, result.invalid, result.read),
+                                 ("revalidation unavailable", (), (), 1))
+                self.assertEqual((world.state(nominations[0]), world.state(nominations[1])["disposition"]),
+                                 (record, QUEUED))
+                self.assertEqual((world.admitter.calls, world.admitter.jobs), ([], []))
+
+    def test_remediation_w_c_an_unavailable_allowlist_check_leaves_the_nomination_queued(self):
+        def raising(actor_id):
+            raise RuntimeError("allowlist source unavailable")
+
+        def run(world, check):
+            return wake_up(world.store, world.admitter, provider=world.provider, reader=world.reader,
+                           allowlist_check=check, creation_lock=lambda: creation_lock(world.lock_path),
+                           config=CONFIG)
+
+        with self.subTest("an allowlist check that raises is uncertain: stays queued, the pass stops"):
+            world = World(self, "wc-raises")
+            nominations = world.queue(2)
+            record = world.state(nominations[0])
+            result = run(world, raising)
+            self.assertEqual((result.reason, result.invalid, result.admitted, result.read),
+                             ("revalidation unavailable", (), (), 1))
+            self.assertEqual((world.state(nominations[0]), world.state(nominations[1])["disposition"]),
+                             (record, QUEUED))
+            self.assertEqual(world.admitter.calls, [])
+            with self.subTest("a later pass with a working check still admits the same nomination"):
+                later = run(world, fixture_allowlist_check)
+                self.assertEqual(later.admitted, tuple(n.key for n in nominations))
+        with self.subTest("an allowlist check that answers neither True nor False is uncertain too"):
+            world = World(self, "wc-ambiguous")
+            (nomination,) = world.queue(1)
+            record = world.state(nomination)
+            result = run(world, lambda actor_id: None)
+            self.assertEqual((result.reason, result.invalid, result.admitted), ("revalidation unavailable", (), ()))
+            self.assertEqual(world.state(nomination), record)
+        with self.subTest("an allowlist check that answers not listed is definitive: INVALID, consumed"):
+            world = World(self, "wc-denied")
+            (nomination,) = world.queue(1)
+            result = run(world, lambda actor_id: False)
+            self.assertEqual((result.invalid, result.admitted, world.admitter.calls), ((nomination.key,), (), []))
+            self.assertEqual(world.state(nomination)["disposition"], INVALID)
+
     # ---- AC-316 (ceiling drain) ---------------------------------------------------------------
 
     def test_ceiling_full_of_queued_drains_after_terminal(self):

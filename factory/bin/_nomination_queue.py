@@ -135,17 +135,23 @@ def _eligibility(reader, allowlist_check, repository_id, author_id):
         return "uncertain"
     if role not in WRITE_ROLES:
         return "ineligible"
+    # Only an answer of exactly True or False decides (remediation B, W-C): a check that raises or answers
+    # anything else is UNCERTAIN (the nomination stays queued), never a reason to consume it.
     try:
         listed = allowlist_check(author_id)
     except Exception:
-        return "ineligible"
-    return "ok" if listed is True else "ineligible"
+        return "uncertain"
+    if listed is True:
+        return "ok"
+    return "ineligible" if listed is False else "uncertain"
 
 
 def revalidate(record, provider, reader, allowlist_check):
     """Re-validate a QUEUED record: 'valid', 'invalid' or 'unavailable'. A fresh re-fetch must still be
     exactly the recorded comment (the same comparison the active-authority revalidation uses), never edited
-    (the edit marker still equals the creation time), and its author must still be eligible."""
+    (the edit marker still equals the creation time), positively an ISSUE comment (as at initial validation:
+    a pull-request answer is invalid, a missing or ambiguous answer is unavailable and the nomination stays
+    queued), and its author must still be eligible."""
     bound = record["nomination"]
     try:
         comment = provider.get_comment(bound["repository_id"], bound["comment_id"])
@@ -153,6 +159,11 @@ def revalidate(record, provider, reader, allowlist_check):
         return "invalid"  # deleted
     except Exception:
         return "unavailable"
+    if isinstance(comment, dict):
+        if comment.get("is_pull_request") is True:
+            return "invalid"  # definitively not an issue
+        if comment.get("is_pull_request") is not False:
+            return "unavailable"  # the issue type is not established: never promoted on a guess
     problem = NominationAuthority._compare(bound, comment)
     if problem == "re-fetch unavailable":
         return "unavailable"
