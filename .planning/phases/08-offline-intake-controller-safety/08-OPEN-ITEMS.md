@@ -440,3 +440,21 @@ open. No production code builds a nomination store, so none is exposed today.
   escapes `reconcile_interrupted_nomination` when no `job.json` is readable.
 - Minimum change: contain all ordinary store exceptions on the ambiguous path.
 - Recommendation: fix with the next change to intake recovery.
+
+## Phase 08.2 reduced slice (recorded 2026-12-29, plans 08.2-01 and 08.2-02)
+
+The operator-run nomination path (`factory/bin/nominate`, the re-check before effectful actions, the dashboard
+`nominator` block) does not use the store, claim, genesis, checkpoint, fence, queue or recovery gate. O-24 and the
+other items above are therefore neither fixed nor exercised by it, and **all stay open**.
+
+- O-11: pinning is applied only to the provenance module (`_nomination_provenance.py`) and the new code of
+  nomination runs. The other Phase 8 modules are still not pinned by any grant.
+- O-22 applies to these runs, and a refused re-check is a new way to reach it: if later work has started, the
+  admitted job cannot be cancelled and keeps blocking its issue. Before that it can be cancelled, but the cancelled
+  job still blocks a new job for the same issue in that checkout (`factory/bin/job:1098`).
+- Future item, not designed: **refused-but-retryable** for a proven pre-dispatch transient outage of a nomination
+  read. Today the refusal is terminal. It needs a separately reviewed state-machine design, because begun actions
+  are consumed.
+- Not claimed: INTAKE-01, HOST-02, or any per-effect permission check. The check runs once per action, and an
+  action may contain several remote effects.
+- Offline only; see `08.2-RUNBOOK.md` for the limits. The re-check code has not had independent review.
