@@ -31,6 +31,33 @@ Scope: offline fakes only, under Gate A for Phase 8. No push, no model call, no 
 
 This document corrects, without rewriting them, claims in earlier Phase 8 artifacts that an independent code review (REVISE) showed to be false. The earlier SUMMARY files are untouched. Where an earlier statement and this document disagree, this document governs for the behavior it describes. I did not re-read every earlier SUMMARY in this step; the earlier claims listed below are the ones I verified against the code, the module docstrings and the tests that I read.
 
+## Corrections added 2026-12-29 (remediation C; the text above is left as it was written)
+
+**D1: the shared pause was NOT a barrier at admission when this document was written.** The frontmatter item
+"F4: the shared pause is a barrier at admission and at each effect boundary" and the heading of the F4 section
+overstated what commit `072add4` did. What was true then: `report_failure` wrote the shared pause record,
+`may_progress` (08-04) returned False for every nomination-bound job, and the effect checkpoint refused `before`
+and the launch `after` boundary while a record existed. What was NOT true: `NominationStore.admit` and
+`promote_queued` never consulted the pause, so a new nomination could be admitted, and a queued one promoted,
+while a shared pause existed. What remediation C, item C1 (commit `a729918`) makes true: `require_held` reports the
+pause state it read, the store defers admission and queue promotion while it is set (category
+`shared pause active`, nothing written, nothing audited), and the wake-up pass reads and promotes nothing. Still not
+covered (see 08-OPEN-ITEMS.md): the pause is read when the claim is verified at the start of the admission; a pause
+written between that read and the admission write is not blocked.
+
+**D2: "Nothing in production calls these modules" is false as worded.** Legacy production code imports and calls
+the checkpoint and ledger hooks: `factory/bin/job` (`cmd_publish`: push and pr_create before and confirm;
+`cmd_merge_nominated`: pr_ready and merge; `cmd_create` passes `require_held` to the store for the nomination
+branch), `_nominated_runner.py` (imports `effect_checkpoint` at module level; the launch boundary, reached from
+`dispatch.role_launch_boundary` when `git_guard_active()`; `_reconcile_interrupted_merge` through
+`_record_merge_ledger`, which imports `_effect_fence` and `_recovery_gate.record_merge_read_back` lazily). Every
+one of these returns immediately for a job without the `nomination` marker, so legacy behavior is **argued and
+tested to be inactive, not proven**. The import closure of `job` and `dispatch` (computed read-only on 2026-12-29)
+reaches `_nomination_store`, `_nomination_authority`, `_nomination_provenance`, `_controller_claim`,
+`_effect_checkpoint`, `_effect_fence` and `_recovery_gate`; it does not reach `_nomination_queue`, `_retry_budget` or
+`_state_genesis`. What remains true: no production code configures the checkpoint, acquires or initializes the
+claim, constructs `RecoveryGate`, calls `take_over`, `report_failure` or `may_progress`.
+
 ## Findings addressed, with evidence
 
 ### F1 (BLOCKER, confirmed): an UNKNOWN or STARTED effect could be replayed

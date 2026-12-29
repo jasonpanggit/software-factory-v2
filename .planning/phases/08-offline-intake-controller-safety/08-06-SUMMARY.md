@@ -137,6 +137,10 @@ None.
 
 T-08-21 (silent recreation or overwrite): mitigated, sole explicit genesis plus AST no-caller guard with controls, pause on loss or mismatch, tree digest and path listing unchanged after divergence. T-08-22 (git clean): detected and paused on; no recovery built, flagged above. T-08-23 (genesis mandatory bypass): mitigated in the store when built with the check; not wired into any production caller (see Interpretations 4). T-08-SC: no package installed. New local file surface: `nominations/header.json` (owner-only, exclusive create) and an optional key in three existing record families; no network, model, sandbox, GitHub, Actions, merge or credential access; `.factory-credentials.env` was not read; nothing was pushed.
 
+## Correction added 2026-12-29 (remediation C, D2; the text above is left as written)
+
+`_state_genesis.py` and `_retry_budget.py` are in fact imported by nothing in production, as stated. The related statement that nothing in production builds a nomination store with a genesis check stays true. The broader reading that the Phase 8 modules are not reached by production is false for the claim, checkpoint, fence and recovery-gate modules (see 08-REMEDIATION-C.md, D2). The genesis check is still not run by every authority mutator (open item in 08-OPEN-ITEMS.md).
+
 ## Self-Check: PASSED
 
 Files exist: factory/bin/_state_genesis.py, tests/test_state_genesis.py and every modified file; commits 9a39684 and c5e42a2 are ancestors of HEAD; the test counts above are the actual runner lines; `commits: 4` and the two heads are measured from the ledger (`git rev-list --count a127621..HEAD` at HEAD c5e42a2, before this commit).

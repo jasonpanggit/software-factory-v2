@@ -33,6 +33,22 @@ Scope: offline fakes only, under Gate A for Phase 8. No push, no model call, no 
 
 Where an earlier Phase 8 artifact disagrees with this document about the behavior described here, this document governs. The earlier SUMMARY files and 08-REMEDIATION-A are not rewritten.
 
+## Corrections added 2026-12-29 (remediation C; the text above is left as it was written)
+
+**D2: "Nothing in production calls these modules" is false as worded.** Legacy production code imports and calls
+the checkpoint and ledger hooks: `factory/bin/job` (`cmd_publish`, `cmd_merge_nominated`, and `cmd_create`, which
+hands `require_held` to the store on the nomination branch), `_nominated_runner.py` (module-level import of
+`effect_checkpoint`; the launch boundary reached from `dispatch.role_launch_boundary` when `git_guard_active()`;
+`_reconcile_interrupted_merge` through `_record_merge_ledger` with lazy imports of `_effect_fence` and
+`_recovery_gate`). They return immediately for a job without the `nomination` marker, so legacy inactivity is
+argued and tested, not proven. No production code configures the checkpoint, acquires the claim, constructs
+`RecoveryGate`, or imports `_nomination_queue`, `_retry_budget` or `_state_genesis`.
+
+**G5 binding, correction.** The store-level binding in G5 covered admission only. The effect checkpoint consulted
+the held claim without comparing its root and target with the authority it was configured for; remediation C, item
+C4(a), adds that comparison at every boundary. The G5 descriptor check proved that SOME descriptor held the lock;
+remediation C, item C3, makes `require_held` prove that the registered descriptor holds it.
+
 ## Findings addressed, with evidence
 
 Every finding was checked against the code first; none was wrong. Each new test was run on the code as it was and FAILED (output shown in the session) before the fix, then passed, then a guard mutation proved it can fail (see Mutations).

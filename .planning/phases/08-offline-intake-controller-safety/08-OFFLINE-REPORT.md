@@ -2,6 +2,22 @@
 
 Generated from the real output of `PYTHONPATH=tests python3 -B tests/phase8_report.py --scenarios --full` (exit 0, `RESULT: every scenario PASS; full suite OK`) on the final Phase 8 code, then arranged for review. The statuses below are copied from what the generator printed, not from memory. Re-run the command to regenerate them; the generator prints only allowlisted fields (scenario names, statuses, test ids, acceptance-criterion ids and the runner's own `Ran N` and `OK` lines).
 
+## Correction added 2026-12-29 (remediation C, D2 and D3; the report below is left as generated)
+
+- **"71 of 71 PASS" means that the tests mapped to the 71 scenarios passed.** It does not close the open items in
+  08-OPEN-ITEMS.md, it is not evidence beyond what the fakes exercise, and the independent reviews of Phase 8
+  returned REVISE with findings that those mapped tests did not catch. Remediation A, B and C fixed the findings
+  the maintainer approved; the rest are recorded as open.
+- **The `784` figure below is the full-suite count at plan 08-08, not the current count.** The suite has grown with
+  each remediation (801 after remediation B; the final count is in 08-REMEDIATION-C.md). `tests/phase8_report.py` now
+  prints the number of Phase 8 tests it measured at run time and states that the full-suite total is measured only
+  with `--full`; it never carries a hard-coded count.
+- **"The production executor never passes a nomination" and "nothing in production calls these modules" are
+  false or incomplete as worded.** Legacy production code (`cmd_publish`, `cmd_merge_nominated`, the launch
+  boundary, `_reconcile_interrupted_merge`) imports and calls the checkpoint and ledger hooks, which return
+  immediately for a job without the nomination marker. That legacy inactivity is argued and tested, not proven. See
+  08-REMEDIATION-C.md (D2).
+
 ## Statements (binding on this report)
 
 - **Phase 8 delivers the nomination contract against fakes and is NOT a usable production nomination path.** A production comment-to-acceptance mapping is a separate future decision (P8-D1). No production admitter and no production acceptance source exist; the production executor never passes a nomination.

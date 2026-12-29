@@ -170,6 +170,10 @@ None.
 
 None beyond the plan's threat model (T-08-11 to T-08-14, T-08-SC): T-08-11 mitigated by the coverage guard with positive controls, T-08-12 by the ledger and the absence of any replay or rollback path (asserted), T-08-13 accepted, T-08-14 by the fail-closed tests. No network, model, sandbox, GitHub, Actions, merge or credential access occurred; no package was installed; `.factory-credentials.env` was not read; nothing was pushed.
 
+## Correction added 2026-12-29 (remediation C, D2; the text above is left as written)
+
+"Nothing in production configures the checkpoint" is true (no production code calls `_effect_checkpoint.configure`), but the statement that production does not call the checkpoint is false as worded: `factory/bin/job` (`cmd_publish`, `cmd_merge_nominated`) and `_nominated_runner.py` (the launch boundary reached from `dispatch.role_launch_boundary` when `git_guard_active()`) DO import and call `effect_checkpoint`, which returns immediately for a job without the `nomination` marker. For a marked job in production it refuses as `claim not held` (no production code acquires the claim, so the claim check precedes the `unconfigured` check). Legacy inactivity is argued and tested, not proven. See 08-REMEDIATION-C.md and 08-OPEN-ITEMS.md.
+
 ## Self-Check: PASSED
 
 Created files exist (factory/bin/_effect_checkpoint.py, tests/test_effect_checkpoint.py, tests/test_effect_callsites.py); commits 46383bb and 316a48b are ancestors of HEAD; `commits: 2` is measured from the ledger (`git rev-list --count eda956e..HEAD` at HEAD 316a48b); the documentation commit that carries this file follows and is not counted.

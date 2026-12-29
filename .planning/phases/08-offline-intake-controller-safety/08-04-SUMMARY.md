@@ -147,6 +147,10 @@ None. `fixture_claim_check` and `fixture_authorizer` are tests-only doubles with
 
 None beyond the plan's threat model (T-08-15 to T-08-17, T-08-SC): T-08-15 mitigated by the claim, with contention, fork and damage-variant tests; T-08-16 by the closed classification and the unclassified refusal; T-08-17 by explicit initialization, `acquire` never creating, and the transfer authorizer. New local file surface: `controller/claim.json`, `controller/claim.lock`, `controller/shared-pause.json` (owner-only, no-follow reads, atomic writes). No network, model, sandbox, GitHub, Actions, merge or credential access occurred; no package was installed; `.factory-credentials.env` was not read; nothing was pushed.
 
+## Correction added 2026-12-29 (remediation C, D1 and D2; the text above is left as written)
+
+"Nothing in production calls `initialize`, `acquire` or `report_failure`" is true, but `_controller_claim` IS imported and called by production: `factory/bin/job` (`cmd_create`, nomination branch) passes `require_held` to the store, and `_effect_checkpoint`, `_effect_fence` and `_recovery_gate` (reached from `job` and `_nominated_runner.py`) import it. The calls that production makes return or refuse without the `nomination` marker; legacy inactivity is argued and tested, not proven. Also, the shared pause was not a barrier at admission when this plan completed; it became one in remediation C (item C1). See 08-REMEDIATION-A.md, 08-REMEDIATION-C.md and 08-OPEN-ITEMS.md.
+
 ## Self-Check: PASSED
 
 Created files exist (factory/bin/_controller_claim.py, tests/test_controller_claim.py); commits 9a583e7 and 5c2c468 are ancestors of HEAD; `commits: 2` is measured from the ledger (`git rev-list --count 457ca9c..HEAD` at HEAD 5c2c468); the documentation commit that carries this file follows and is not counted.

@@ -142,6 +142,10 @@ None. `FixtureAcceptanceSupplier` remains a tests-only fake; no production modul
 
 None beyond the plan's threat model (T-08-07 to T-08-10, T-08-SC). New local file surface: the `authority/` directory (owner-only, no-follow reads and atomic writes). No network, model, sandbox, GitHub, Actions, merge or credential access occurred; no package was installed; `.factory-credentials.env` was not read; no push.
 
+## Correction added 2026-12-29 (remediation C, D2; the text above is left as written)
+
+Statements in this summary that production never imports or calls the modules of this plan (P8-D1 wording: "imported by nothing in production", "nothing in production calls ...") are false as worded for `_nomination_authority`: `factory/bin/job` and `_nominated_runner.py` import it through `_effect_checkpoint` and `_nomination_store`, and the checkpoint hooks they call return immediately for a job without the `nomination` marker. Legacy inactivity is argued and tested, not proven. See 08-REMEDIATION-C.md and 08-OPEN-ITEMS.md.
+
 ## Self-Check: PASSED
 
 Created files exist (factory/bin/_nomination_authority.py, tests/test_nomination_provenance.py, tests/test_nomination_invalidation.py); commits eb8ec67 and 671e560 are ancestors of HEAD; `commits: 2` is measured from the ledger (`git rev-list --count 09d48fe..HEAD` at HEAD 671e560); the documentation commit that carries this file follows and is not counted.
