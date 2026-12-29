@@ -6,12 +6,15 @@ function that contains a gh write subcommand, a git push or a model-launch argum
 such a function is neither registered as checkpointed nor excluded with a written reason in
 _effect_checkpoint.CALL_SITES, or when a checkpointed site calls its checkpoint after, or without, its
 effect. Every positive control feeds the scanner synthetic source that must be reported.
+The guard is structural and per function: it reads the shape of one function body, does not follow helpers and does
+not prove control flow (see gate_violations).
 Contract only (fake executor); real cmd_publish re-entry not changed (P8-D2).
 """
 
 import ast
 import sys
 import unittest
+from collections import Counter, namedtuple
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,49 +115,164 @@ def calls_in(source, function_name):
 # Control flow (remediation B, W-D). A node's field is CONDITIONAL when what sits in it may not run although the
 # node is reached: a branch of an if, a loop body or its else, an except handler or a try-else, a conditional
 # expression branch, every operand of a boolean operator after the first, a match case, a comprehension element.
-# A try body, a finally block and a with body are on the unconditional path (they start to run whenever reached).
+# A finally block, and a try or with body that cannot discard a failure, are on the unconditional path (they start to
+# run whenever reached). O-07: a try body with a handler that can complete normally, and a `with suppress(...)` body,
+# are conditional too, because a refusal raised there can be discarded and the code after them still runs.
 CONDITIONAL_FIELDS = {ast.If: ("body", "orelse"), ast.For: ("body", "orelse"), ast.AsyncFor: ("body", "orelse"),
                       ast.While: ("body", "orelse"), ast.IfExp: ("body", "orelse"),
                       ast.Try: ("handlers", "orelse"), ast.BoolOp: ("values",), ast.Match: ("cases",),
                       ast.ListComp: ("elt",), ast.SetComp: ("elt",), ast.GeneratorExp: ("elt",),
                       ast.DictComp: ("key", "value")}
+TRY_NODES = (ast.Try,)
 if hasattr(ast, "TryStar"):
     CONDITIONAL_FIELDS[ast.TryStar] = ("handlers", "orelse")
+    TRY_NODES += (ast.TryStar,)
 INDEXED_FIELDS = ("handlers", "cases", "values")
+FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+# call: as calls_in; contexts: the conditional entries enclosing the call; constant: one of them is guarded by a
+# constant test; protected: the try statements whose body, handler or else holds the call; final: those whose finally
+# holds it; dead: an earlier statement of an enclosing block always leaves the block.
+Site = namedtuple("Site", "call contexts constant protected final dead")
+Exit = namedtuple("Exit", "line contexts protected")
+ROOT_STATE = Site(None, frozenset(), False, frozenset(), frozenset(), False)
 
 
-def contexts_in(source, function_name):
-    """(call tuple as calls_in, the frozenset of conditional (node, field) entries enclosing the call, whether one
-    of those entries is guarded by a constant test) for each call in the function, nested functions excluded."""
+def is_exit(statement):
+    """A statement that leaves the function by itself: return, raise, die(...) or sys.exit(...)."""
+    if isinstance(statement, (ast.Return, ast.Raise)):
+        return True
+    if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)):
+        return False
+    func = statement.value.func
+    if isinstance(func, ast.Name):
+        return func.id == "die"
+    return (isinstance(func, ast.Attribute) and func.attr == "exit"
+            and isinstance(func.value, ast.Name) and func.value.id == "sys")
+
+
+def leaves_block(statement):
+    """Control never reaches the statement after this one in the same block."""
+    if is_exit(statement) or isinstance(statement, (ast.Continue, ast.Break)):
+        return True
+    return isinstance(statement, ast.If) and bool(statement.orelse) \
+        and any(map(leaves_block, statement.body)) and any(map(leaves_block, statement.orelse))
+
+
+def handler_completes(handler):
+    """The handler can finish without raising or leaving the function; continue and break count as completing."""
+    def always_exits(statement):
+        if isinstance(statement, ast.If):
+            return bool(statement.orelse) and always_exits(statement.body[-1]) and always_exits(statement.orelse[-1])
+        return is_exit(statement)
+
+    return any(isinstance(node, (ast.Continue, ast.Break)) for node in ast.walk(handler)) \
+        or not always_exits(handler.body[-1])
+
+
+def discards_failures(node):
+    if isinstance(node, TRY_NODES):
+        return any(map(handler_completes, node.handlers))
+    return isinstance(node, (ast.With, ast.AsyncWith)) and any(
+        isinstance(item.context_expr, ast.Call) and call_name(item.context_expr.func) == "suppress"
+        for item in node.items)
+
+
+def root_name(node):
+    while isinstance(node, (ast.Attribute, ast.Subscript, ast.Call, ast.Starred)):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def unstable_names(function):
+    """Names bound more than once in the function (nested functions included), declared global or nonlocal, or the
+    target of an attribute or item store, a del, an augmented assignment or a method call."""
+    bound, changed = Counter(), set()
+    for node in ast.walk(function):
+        if node is function:
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound[node.id] += 1
+            if isinstance(node.ctx, ast.Del):
+                changed.add(node.id)
+        elif isinstance(node, ast.arg):
+            bound[node.arg] += 1
+        elif isinstance(node, ast.alias):
+            bound[(node.asname or node.name).split(".")[0]] += 1
+        elif isinstance(node, (ast.ExceptHandler, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                               ast.MatchAs, ast.MatchStar)):
+            bound[node.name] += 1
+        elif isinstance(node, ast.MatchMapping):
+            bound[node.rest] += 1
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            changed.update(node.names)
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            changed.add(root_name(node))
+        elif isinstance(node, ast.AugAssign):
+            changed.add(root_name(node.target))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            changed.add(root_name(node.func))
+    return changed | {name for name, count in bound.items() if count > 1}
+
+
+def stable_condition(test, unstable):
+    """The same text means the same value: no call, await or assignment, and no name that can change."""
+    return not any(isinstance(node, (ast.Call, ast.Await, ast.NamedExpr, ast.Yield, ast.YieldFrom))
+                   or (isinstance(node, ast.Name) and node.id in unstable) for node in ast.walk(test))
+
+
+def flow_in(source, function_name):
+    """(a Site for each call, an Exit for each leaving statement) in the function, nested functions excluded;
+    None when the function is not found."""
     for function in functions(ast.parse(source)):
         if function.name != function_name:
             continue
-        found = []
+        sites, exits, unstable = [], [], unstable_names(function)
 
-        def visit(node, chain, constant):
-            conditional = CONDITIONAL_FIELDS.get(type(node), ())
+        def inside(node, field, index, state):
+            if field in CONDITIONAL_FIELDS.get(type(node), ()) and not (isinstance(node, ast.BoolOp) and index == 0):
+                if isinstance(node, (ast.If, ast.IfExp)) and stable_condition(node.test, unstable):
+                    entry = ("condition", field, ast.dump(node.test))  # a repeated condition is one context
+                else:
+                    entry = (id(node), field, index if field in INDEXED_FIELDS else None)
+                state = state._replace(
+                    contexts=state.contexts | {entry},
+                    constant=state.constant or isinstance(getattr(node, "test", None), ast.Constant))
+            if field in ("body", "orelse") and discards_failures(node):  # a try's else needs the body to succeed
+                state = state._replace(contexts=state.contexts | {(id(node), "body", None)})
+            if isinstance(node, TRY_NODES):
+                if field == "finalbody":
+                    state = state._replace(final=state.final | {id(node)})
+                else:
+                    state = state._replace(protected=state.protected | {id(node)})
+            return state
+
+        def visit_block(statements, state):
+            for statement in statements:
+                visit(statement, state)
+                if leaves_block(statement):
+                    state = state._replace(dead=True)
+
+        def visit(node, state):
+            if isinstance(node, FUNCTION_NODES):
+                return
+            if isinstance(node, ast.Call):
+                constants = {arg.value for arg in node.args
+                             if isinstance(arg, ast.Constant) and isinstance(arg.value, str)}
+                sites.append(state._replace(call=(call_name(node.func), constants,
+                                                  any(k.arg is None for k in node.keywords), node.lineno)))
+            elif isinstance(node, ast.stmt) and is_exit(node):
+                exits.append(Exit(node.lineno, state.contexts, state.protected))
             for field, value in ast.iter_fields(node):
-                items = value if isinstance(value, list) else [value]
-                for index, child in enumerate(items):
-                    if not isinstance(child, ast.AST) or isinstance(
-                            child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                        continue
-                    inner, inner_constant = chain, constant
-                    if field in conditional and not (isinstance(node, ast.BoolOp) and index == 0):
-                        entry = (id(node), field, index if field in INDEXED_FIELDS else None)
-                        inner = chain | {entry}
-                        inner_constant = constant or isinstance(getattr(node, "test", None), ast.Constant)
-                    if isinstance(child, ast.Call):
-                        constants = {arg.value for arg in child.args
-                                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str)}
-                        found.append(((call_name(child.func), constants, any(k.arg is None for k in child.keywords),
-                                       child.lineno), inner, inner_constant))
-                    visit(child, inner, inner_constant)
+                if isinstance(value, list) and value and isinstance(value[0], ast.stmt):
+                    visit_block(value, inside(node, field, 0, state))
+                    continue
+                for index, child in enumerate(value if isinstance(value, list) else [value]):
+                    if isinstance(child, ast.AST):
+                        visit(child, inside(node, field, index, state))
 
-        for statement in function.body:
-            visit_root = ast.Module(body=[statement], type_ignores=[])
-            visit(visit_root, frozenset(), False)
-        return found
+        visit_block(function.body, ROOT_STATE)
+        return sites, exits
     return None
 
 
@@ -169,33 +287,46 @@ def matches(call, name, marker):
     return marker is None or marker in constants
 
 
+def confirms(site, effect, exits):
+    """`site` can still be reached, and counts as unconditional, once `effect` has run."""
+    return (site.call[3] > effect.call[3] and not site.dead and not site.constant and site.contexts <= effect.contexts
+            # An exit every such run takes skips the confirmation, unless a finally that holds it still runs.
+            and not any(effect.call[3] <= leave.line < site.call[3] and leave.contexts <= effect.contexts
+                        and not (leave.protected & site.final) for leave in exits))
+
+
 def gate_violations(source, function_name, gates):
-    contexts = contexts_in(source, function_name)
-    if contexts is None:
+    """Structural, per function: it compares the shape of one function body. It does not follow helpers, see an
+    alias or a helper changing a condition's value, or prove control flow."""
+    flow = flow_in(source, function_name)
+    if flow is None:
         return [f"{function_name} not found"]
-    calls = [call for call, _, _ in contexts]
+    sites, exits = flow
     problems = []
     for gate in gates:
-        checkpoints = [item for item in contexts if matches(item[0], gate["checkpoint"], gate["marker"])]
-        effects = [item for item in contexts if matches(item[0], *gate["effect"])]
+        checkpoints = [site for site in sites if matches(site.call, gate["checkpoint"], gate["marker"])]
+        effects = [site for site in sites if matches(site.call, *gate["effect"])]
         label = f"{function_name}/{gate['effect_class']}"
         if not checkpoints:
             problems.append(f"{label}: no checkpoint call")
         if not effects:
             problems.append(f"{label}: effect call not found")
-        if checkpoints and effects and min(c[0][3] for c in checkpoints) >= min(e[0][3] for e in effects):
+        if checkpoints and effects and min(c.call[3] for c in checkpoints) >= min(e.call[3] for e in effects):
             problems.append(f"{label}: checkpoint is not before the effect")
         elif checkpoints and effects:
             # Reachability, not source order (remediation B, W-D): EVERY effect call needs an earlier checkpoint
             # call on its unconditional path: no constant guard, and every conditional context enclosing the
             # checkpoint also encloses the effect (so whenever the effect runs, the checkpoint ran first), as for
-            # pr_create under `if not previous_head`, where checkpoint and effect share that one condition.
+            # pr_create under `if not previous_head`, where checkpoint and effect share that one condition. A
+            # finally runs even when its try body was refused, so a checkpoint there never covers it (O-07).
             for effect in effects:
-                if not any(c[0][3] < effect[0][3] and not c[2] and c[1] <= effect[1] for c in checkpoints):
+                if not any(c.call[3] < effect.call[3] and not c.constant and c.contexts <= effect.contexts
+                           and not (c.protected & effect.final) for c in checkpoints):
                     problems.append(f"{label}: checkpoint is not on the unconditional path of the effect")
                     break
-        if gate.get("after") and effects and not any(
-                matches(c, *gate["after"]) and c[3] > min(e[0][3] for e in effects) for c in calls):
+        if gate.get("after") and effects and not all(
+                any(matches(site.call, *gate["after"]) and confirms(site, effect, exits) for site in sites)
+                for effect in effects):
             problems.append(f"{label}: no outcome call after the effect")
     return problems
 
@@ -288,9 +419,125 @@ SYNTHETIC_FLOW_ACCEPTED = {
 }
 
 
+SYNTHETIC_CONFIRM = "effect_checkpoint(job, 'push', d, 'confirm')"
+SYNTHETIC_EFFECT = "git(job, 'push', 'origin')"
+UNGATED = ["site/push: checkpoint is not on the unconditional path of the effect"]
+UNCONFIRMED = ["site/push: no outcome call after the effect"]
+
+
+def site_source(*lines):
+    return "def site(job):\n" + "".join(f"    {line}\n" for line in lines)
+
+
+def guarded_by(header, *footer):
+    """The checkpoint inside `header`, the effect and its confirmation after the whole construct."""
+    return site_source(header, f"    {SYNTHETIC_CHECKPOINT}", *footer, SYNTHETIC_EFFECT, SYNTHETIC_CONFIRM)
+
+
+def after_effect(*lines):
+    """The checkpoint, then `lines`, which hold the effect and whatever confirms it."""
+    return site_source(SYNTHETIC_CHECKPOINT, *lines)
+
+
+SYNTHETIC_SWALLOWED_REJECTED = {
+    "handler passes": guarded_by("try:", "except Exception:", "    pass"),
+    "handler only reports": guarded_by("try:", "except ValueError as exc:", "    print(exc)"),
+    "handler raises in one branch only": guarded_by("try:", "except Exception:", "    if strict:", "        raise"),
+    "second handler swallows": guarded_by(
+        "try:", "except ValueError:", "    raise", "except Exception:", "    pass"),
+    "handler breaks out of the loop": site_source(
+        "for item in items:", "    try:", f"        {SYNTHETIC_CHECKPOINT}", "    except Exception:",
+        "        break", f"    {SYNTHETIC_EFFECT}", f"    {SYNTHETIC_CONFIRM}"),
+    "with suppress": guarded_by("with suppress(Exception):"),
+    "with contextlib.suppress beside a lock": guarded_by("with lock, contextlib.suppress(Exception):"),
+    "effect in the finally of the try": site_source(
+        "try:", f"    {SYNTHETIC_CHECKPOINT}", "finally:", f"    {SYNTHETIC_EFFECT}", f"    {SYNTHETIC_CONFIRM}"),
+    "effect in the finally although the handler raises": site_source(
+        "try:", f"    {SYNTHETIC_CHECKPOINT}", "except Exception:", "    raise", "finally:",
+        f"    {SYNTHETIC_EFFECT}", f"    {SYNTHETIC_CONFIRM}"),
+}
+SYNTHETIC_SWALLOWED_ACCEPTED = {
+    "handler raises": guarded_by("try:", "except Exception as exc:", "    raise Refused(str(exc)) from exc"),
+    "handler returns": guarded_by("try:", "except Exception:", "    return None"),
+    "handler calls sys.exit": guarded_by("try:", "except Exception:", "    sys.exit(1)"),
+    "handler calls die": guarded_by("try:", "except Exception:", "    die('refused')"),
+    "handler leaves in both branches": guarded_by(
+        "try:", "except Exception:", "    if strict:", "        raise", "    else:", "        return None"),
+    "checkpoint and effect in the same swallowing try": site_source(
+        "try:", f"    {SYNTHETIC_CHECKPOINT}", f"    {SYNTHETIC_EFFECT}", f"    {SYNTHETIC_CONFIRM}",
+        "except Exception:", "    pass"),
+    "effect in the else of the swallowing try": site_source(
+        "try:", f"    {SYNTHETIC_CHECKPOINT}", "except Exception:", "    pass", "else:", f"    {SYNTHETIC_EFFECT}",
+        f"    {SYNTHETIC_CONFIRM}"),
+}
+SYNTHETIC_UNREACHABLE_REJECTED = {
+    "after a return": after_effect(SYNTHETIC_EFFECT, "return", SYNTHETIC_CONFIRM),
+    "after a raise": after_effect(SYNTHETIC_EFFECT, "raise RuntimeError()", SYNTHETIC_CONFIRM),
+    "after sys.exit": after_effect(SYNTHETIC_EFFECT, "sys.exit(0)", SYNTHETIC_CONFIRM),
+    "after a return inside a with block": after_effect(
+        SYNTHETIC_EFFECT, "with lock:", "    return", SYNTHETIC_CONFIRM),
+    "after a return that carries the effect": after_effect(
+        "with lock:", f"    return {SYNTHETIC_EFFECT}", SYNTHETIC_CONFIRM),
+    "after an if whose two branches both leave": after_effect(
+        SYNTHETIC_EFFECT, "if flag:", "    return", "else:", "    raise RuntimeError()", SYNTHETIC_CONFIRM),
+    "after a return in the finally that holds it": after_effect(
+        "try:", f"    {SYNTHETIC_EFFECT}", "finally:", "    return", f"    {SYNTHETIC_CONFIRM}"),
+    "under a constant guard that also holds the effect": after_effect(
+        "if True:", f"    {SYNTHETIC_EFFECT}", f"    {SYNTHETIC_CONFIRM}"),
+    "only in an except handler": after_effect(
+        "try:", f"    {SYNTHETIC_EFFECT}", "except Exception:", f"    {SYNTHETIC_CONFIRM}", "    raise"),
+    "only in a nested function": after_effect(SYNTHETIC_EFFECT, "def later():", f"    {SYNTHETIC_CONFIRM}"),
+    "under a condition that does not enclose the effect": after_effect(
+        SYNTHETIC_EFFECT, "if flag:", f"    {SYNTHETIC_CONFIRM}"),
+}
+SYNTHETIC_UNREACHABLE_ACCEPTED = {
+    "in a finally after the effect": after_effect(
+        "try:", f"    {SYNTHETIC_EFFECT}", "finally:", f"    {SYNTHETIC_CONFIRM}"),
+    "in a finally although the try body returns": after_effect(
+        "try:", f"    {SYNTHETIC_EFFECT}", "    return", "finally:", f"    {SYNTHETIC_CONFIRM}"),
+    "after an exit that only some runs take": after_effect(
+        SYNTHETIC_EFFECT, "if done:", "    return", SYNTHETIC_CONFIRM),
+    "after a return in an except handler": after_effect(
+        "try:", f"    {SYNTHETIC_EFFECT}", "except Exception:", "    return", SYNTHETIC_CONFIRM),
+    "after a return taken before the effect": after_effect(
+        "if not job:", "    return", SYNTHETIC_EFFECT, SYNTHETIC_CONFIRM),
+}
+
+
+def repeated(condition, *between, setup=()):
+    """Checkpoint under `if condition`, then `between`, then effect and confirmation under a second such `if`."""
+    return site_source(*setup, f"if {condition}:", f"    {SYNTHETIC_CHECKPOINT}", *between, f"if {condition}:",
+                       f"    {SYNTHETIC_EFFECT}", f"    {SYNTHETIC_CONFIRM}")
+
+
+SYNTHETIC_REPEATED_ACCEPTED = {
+    "a name bound once": repeated("flag", setup=("flag = job.ready",)),
+    "a subscript read": repeated("pr['isDraft']", setup=("pr = view(job)",)),
+    "three statements as in cmd_publish": site_source(
+        "previous = job.previous", "if not previous:", f"    {SYNTHETIC_CHECKPOINT}", "if not previous:",
+        f"    {SYNTHETIC_EFFECT}", "if not previous:", f"    {SYNTHETIC_CONFIRM}"),
+    "conditional expressions": site_source(
+        f"first = {SYNTHETIC_CHECKPOINT} if flag else None", f"second = {SYNTHETIC_EFFECT} if flag else None",
+        f"third = {SYNTHETIC_CONFIRM} if flag else None"),
+}
+SYNTHETIC_REPEATED_REJECTED = {
+    "name rebound": repeated("flag", "flag = True", setup=("flag = job.ready",)),
+    "parameter rebound": repeated("job", "job = reload(job)"),
+    "rebound by a nested function": repeated(
+        "flag", "def reset():", "    nonlocal flag", "    flag = True", setup=("flag = job.ready",)),
+    "attribute stored": repeated("state.ready", "state.ready = True"),
+    "item stored": repeated("state['ready']", "state['ready'] = True"),
+    "item deleted": repeated("state", "del state['ready']"),
+    "augmented assignment": repeated("seen", "seen |= job.more"),
+    "method called on the name": repeated("items", "items.clear()"),
+    "call in the condition": repeated("ready(job)"),
+}
+
+
 def wrap_checkpoint(source, function_name, gate, wrapper):
     """The source with the simple statement holding the gate's checkpoint call wrapped in a control-flow
-    construct (an in-memory mutation of the real source; nothing is written). None when no statement matched."""
+    construct (an in-memory mutation of the real source; nothing is written). None when no statement matched.
+    A wrapper may return a list, which replaces the statement."""
     tree = ast.parse(source)
     function = next(f for f in functions(tree) if f.name == function_name)
 
@@ -319,7 +566,8 @@ def wrap_checkpoint(source, function_name, gate, wrapper):
                 if any(rewrite(inner) for inner in nested):
                     return True
             elif holds_checkpoint(statement):
-                statements[position] = wrapper(statement)
+                replacement = wrapper(statement)
+                statements[position:position + 1] = replacement if isinstance(replacement, list) else [replacement]
                 return True
         return False
 
@@ -335,6 +583,10 @@ WRAPPERS = {
     "else of an if": lambda s: ast.If(NAME_FLAG(), [ast.Pass()], [s]),
     "while flag": lambda s: ast.While(NAME_FLAG(), [s], []),
     "for over items": lambda s: ast.For(ast.Name("_item", ast.Store()), ast.Name("items", ast.Load()), [s], [], None),
+    "a try that swallows": lambda s: ast.Try(
+        [s], [ast.ExceptHandler(ast.Name("Exception", ast.Load()), None, [ast.Pass()])], [], []),
+    "with suppress": lambda s: ast.With(
+        [ast.withitem(ast.Call(ast.Name("suppress", ast.Load()), [ast.Name("Exception", ast.Load())], []))], [s]),
 }
 
 
@@ -405,6 +657,39 @@ class CallSiteTests(unittest.TestCase):
             gates = sum(len(entry["gates"]) for entry in CALL_SITES.values() if entry["status"] == "checkpointed")
             self.assertGreaterEqual(gates, 5)
             self.assertEqual(checked, gates * len(WRAPPERS))  # every gate of the registry was mutated
+        with self.subTest("the real tree: an early return before any registered confirmation is reported"):
+            checked = 0
+            for key, entry in CALL_SITES.items():
+                if entry["status"] != "checkpointed":
+                    continue
+                module, function = key.split(":")
+                for gate in entry["gates"]:
+                    with self.subTest(f"{key}/{gate['effect_class']}"):
+                        name, marker = gate["after"]
+                        mutated = wrap_checkpoint(sources[module], function, {"checkpoint": name, "marker": marker},
+                                                  lambda s: [ast.Return(None), s])
+                        self.assertIsNotNone(mutated, "the confirmation statement was not found")
+                        self.assertEqual(gate_violations(mutated, function, [gate]),
+                                         [f"{function}/{gate['effect_class']}: no outcome call after the effect"])
+                        checked += 1
+            self.assertEqual(checked, gates)  # every registered gate names a confirmation
+
+    def assert_verdicts(self, rejected, expected, accepted):
+        for label, source in rejected.items():
+            with self.subTest(f"rejected: {label}"):
+                self.assertEqual(gate_violations(source, "site", PUSH_GATE), expected)
+        for label, source in accepted.items():
+            with self.subTest(f"accepted: {label}"):
+                self.assertEqual(gate_violations(source, "site", PUSH_GATE), [])
+
+    def test_gap_o07_a_swallowed_checkpoint_refusal_is_reported(self):
+        self.assert_verdicts(SYNTHETIC_SWALLOWED_REJECTED, UNGATED, SYNTHETIC_SWALLOWED_ACCEPTED)
+
+    def test_gap_o07_an_unreachable_confirmation_is_reported(self):
+        self.assert_verdicts(SYNTHETIC_UNREACHABLE_REJECTED, UNCONFIRMED, SYNTHETIC_UNREACHABLE_ACCEPTED)
+
+    def test_gap_o07_a_repeated_stable_condition_is_accepted(self):
+        self.assert_verdicts(SYNTHETIC_REPEATED_REJECTED, UNGATED, SYNTHETIC_REPEATED_ACCEPTED)
 
     def test_checkpoint_ordering_in_cmd_publish(self):
         source = (BIN / "job").read_text()
