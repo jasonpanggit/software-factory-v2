@@ -663,7 +663,7 @@ class GenesisTestCase(unittest.TestCase):
 
     def test_remediation_g6_every_store_mutator_verifies_the_genesis(self):
         read_only = {"read_record", "entries", "active_bound_jobs", "queued", "audit_records", "genesis_id",
-                     "genesis_reading", "now", "verified_genesis_id"}
+                     "genesis_reading", "now", "verified_genesis_id", "verify_claim_binding"}
         # stamp_genesis writes the header itself (explicit setup, never an admission path); audit records only a
         # fixed category of an untrusted or invalid request (it reaches no nomination state and must keep working
         # when the genesis is the thing that failed).
