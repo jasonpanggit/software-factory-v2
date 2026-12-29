@@ -17,6 +17,7 @@ import io
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -641,6 +642,91 @@ class ControllerClaimTests(CheckoutMixin, unittest.TestCase):
             _controller_claim._HELD["state_root"] = os.path.abspath(second)
             _controller_claim._HELD["identity"] = (lock.st_dev, lock.st_ino)
             self.refused_claim("claim lost", _controller_claim.require_held)
+
+    # ---- remediation C, C3: the claim proves THIS descriptor owns the lock ------------------------
+
+    def test_remediation_c3_require_held_proves_that_the_registered_descriptor_owns_the_lock(self):
+        def held_on(name):
+            _controller_claim.reset_claim()
+            root = self.fresh_root(name)
+            _controller_claim.initialize(root, FIXTURE_TARGET)
+            return root, _controller_claim.acquire(root, FIXTURE_TARGET, "fixture-c1", clock=self.clock)
+
+        with self.subTest("positive control: the registered descriptor holding its lock verifies, repeatedly"):
+            _root, taken = held_on("c3-control")
+            for _ in range(3):
+                self.assertEqual(_controller_claim.require_held(), taken)
+        with self.subTest("descriptor A is unlocked while descriptor B of the same file holds the lock"):
+            root, _taken = held_on("c3-competing")
+            lock_path = root / "controller" / "claim.lock"
+            competitor = os.open(lock_path, os.O_RDWR)
+            self.addCleanup(os.close, competitor)
+            fcntl.flock(_controller_claim._HELD["fd"], fcntl.LOCK_UN)  # A lets go ...
+            fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)  # ... and B takes it: someone holds it, not A
+            self.refused_claim("claim lost", _controller_claim.require_held)
+        with self.subTest("the held descriptor number now names another open of the same lock file that holds it"):
+            root, _taken = held_on("c3-reused-number")
+            held_fd = _controller_claim._HELD["fd"]
+            lookalike = os.open(root / "controller" / "claim.lock", os.O_RDWR)
+            os.dup2(lookalike, held_fd)  # the original description is gone, its lock with it
+            os.close(lookalike)
+            fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # same inode, locked: only the description differs
+            try:
+                self.refused_claim("claim lost", _controller_claim.require_held)
+            finally:
+                _controller_claim.reset_claim()
+        with self.subTest("a forked child that inherited the descriptor does not hold the claim"):
+            root, _taken = held_on("c3-fork")
+            read_end, write_end = os.pipe()
+            child = os.fork()
+            if child == 0:  # pragma: no cover - the child process
+                os.close(read_end)
+                try:
+                    _controller_claim.require_held()
+                    answer = b"held"
+                except ClaimError as error:
+                    answer = error.category.encode()
+                os.write(write_end, answer)
+                os._exit(0)
+            os.close(write_end)
+            answer = os.read(read_end, 64)
+            os.close(read_end)
+            os.waitpid(child, 0)
+            self.assertEqual(answer, b"not held")
+            self.assertEqual(_controller_claim.require_held()["epoch"], 1)  # the parent still holds it
+        with self.subTest("release drops the registration and closes the registered descriptor"):
+            root, _taken = held_on("c3-release")
+            held_fd = _controller_claim._HELD["fd"]
+            _controller_claim.reset_claim()
+            self.assertIsNone(_controller_claim._HELD)
+            with self.assertRaises(OSError):
+                os.fstat(held_fd)
+            self.refused_claim("not held", _controller_claim.require_held)
+        with self.subTest("verifying never drops the lock (a competitor probing meanwhile never gets it)"):
+            root, _taken = held_on("c3-stress")
+            lock_path = root / "controller" / "claim.lock"
+            stop, taken_lock = threading.Event(), []
+
+            def contend():
+                while not stop.is_set():
+                    probe = os.open(lock_path, os.O_RDONLY)
+                    try:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        taken_lock.append(True)
+                    except BlockingIOError:
+                        pass
+                    finally:
+                        os.close(probe)
+
+            thread = threading.Thread(target=contend)
+            thread.start()
+            try:
+                for _ in range(300):
+                    _controller_claim.require_held()
+            finally:
+                stop.set()
+                thread.join(10)
+            self.assertEqual(taken_lock, [])
 
     # ---- Task 2 -------------------------------------------------------------
 

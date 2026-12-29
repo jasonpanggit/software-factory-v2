@@ -38,6 +38,7 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import stat
 from pathlib import Path
 
@@ -287,8 +288,19 @@ def acquire(state_root, target, controller_id, *, clock, authorizer=None):
             os.close(fd)
             raise
     _release()  # a stale claim of this process on another root (never the one just locked)
+    # Remediation C, C3: the registration. It names the exact descriptor that took the lock and carries a marker
+    # that belongs to its open file description (the file offset, which a lookalike open of the same lock
+    # file, or a reused descriptor number, does not share). Nothing else ever reads or writes through this
+    # descriptor, so the marker stays put for the life of the claim.
+    token = (1 << 20) + secrets.randbits(40)
+    try:
+        os.lseek(fd, token, os.SEEK_SET)
+    except OSError:
+        os.close(fd)
+        raise ClaimError("record unreadable") from None
     _HELD = {"pid": os.getpid(), "fd": fd, "state_root": os.path.abspath(state_root), "target": dict(target),
-             "controller_id": controller_id, "epoch": new["epoch"], "identity": (metadata.st_dev, metadata.st_ino)}
+             "controller_id": controller_id, "epoch": new["epoch"], "identity": (metadata.st_dev, metadata.st_ino),
+             "token": token}
     return dict(new)
 
 
@@ -360,12 +372,25 @@ def _verify_held_descriptor(held, directory, current):
         try:
             fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return  # the lock is held by the descriptor this process keeps: as it must be
+            pass  # somebody holds the lock; whether it is THIS descriptor is judged below
         except OSError:
             raise ClaimError("claim lost") from None
-        raise ClaimError("claim lost")  # the probe could take it, so the held descriptor no longer holds it
+        else:
+            raise ClaimError("claim lost")  # the probe could take it, so the held descriptor no longer holds it
     finally:
         os.close(probe)  # closing the probe also drops a lock it just took
+    # Remediation C, C3: a refused probe only proves that SOME descriptor holds the lock (a competing descriptor
+    # of the same file would do). Ask the registered descriptor itself: re-requesting the lock it owns changes
+    # nothing and succeeds, while a descriptor that let go (or never held it) is refused when another one holds
+    # it. The registered open file description must also be the one the claim was taken on.
+    try:
+        if os.lseek(held["fd"], 0, os.SEEK_CUR) != held["token"]:
+            raise ClaimError("claim lost")  # not the descriptor that took the claim (closed and reused number)
+        fcntl.flock(held["fd"], fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ClaimError("claim lost") from None
+    except OSError:
+        raise ClaimError("claim lost") from None
 
 
 # ---- failure scopes, the shared pause and may_progress (DR-08, AC-309) --------
