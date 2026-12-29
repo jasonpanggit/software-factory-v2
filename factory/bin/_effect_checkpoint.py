@@ -42,7 +42,7 @@ from _effect_fence import AttemptRegistry, FenceError
 from _nomination_authority import (CATEGORIES as AUTHORITY_CATEGORIES, CONFIRMED, PAUSE_REASONS, STARTED, UNKNOWN,
                                    AuthorityError, NominationAuthority)
 from _nomination_provenance import Rejected, _eligibility
-from _nomination_store import NominationBindingError, NominationStoreError
+from _nomination_store import CLAIM_NOT_BOUND, NominationBindingError, NominationStoreError
 from _validation_state import ValidationError
 
 EFFECT_CLASSES = ("launch", "push", "pr_create", "pr_ready", "check_status", "merge")
@@ -51,7 +51,7 @@ SHA256 = re.compile(r"[a-f0-9]{64}")
 # Fixed categories a CheckpointRefused can carry (nothing else, never free text).
 CATEGORIES = tuple(dict.fromkeys(AUTHORITY_CATEGORIES + (
     "unconfigured", "unbound effect", "permission uncertain", "unconfirmed effect", "claim not held",
-    "attempt registry", "spent identity")))
+    "attempt registry", "spent identity", CLAIM_NOT_BOUND)))
 
 # The call-site registry (DR-04, T-08-11): "<module under factory/bin, no extension>:<function>" ->
 #   {"status": "checkpointed", "gates": [{"effect_class", "checkpoint": call name, "marker": a constant
@@ -198,7 +198,7 @@ def effect_checkpoint(job, effect_class, action_digest, phase="before"):
     if not isinstance(job, dict) or "nomination" not in job:
         return None  # inactive: no store, provider or reader is touched
     try:
-        require_held()  # plan 08-04: without the controller claim every effect defers, before any read
+        claim = require_held()  # plan 08-04: without the controller claim every effect defers, before any read
     except ClaimError:
         raise CheckpointRefused("claim not held") from None
     if effect_class not in EFFECT_CLASSES or phase not in PHASES:
@@ -207,6 +207,13 @@ def effect_checkpoint(job, effect_class, action_digest, phase="before"):
         raise CheckpointRefused("unbound effect")
     if _CONTEXT is None:
         raise CheckpointRefused("unconfigured")
+    # Remediation C, C4: the claim must be the claim for THIS store's state root and target, at EVERY boundary
+    # (before, confirm, after): a claim for root A never begins, confirms or closes an effect of an authority
+    # configured for root B, and the shared pause consulted below is then the right root's.
+    try:
+        _CONTEXT.store.verify_claim_binding(claim)
+    except NominationStoreError:
+        raise CheckpointRefused(CLAIM_NOT_BOUND) from None
     authority = _CONTEXT.authority
     name = effect_name(effect_class, action_digest)
     # The shared pause (DR-08, AC-309) is a barrier at EACH effect boundary, not only at admission (remediation

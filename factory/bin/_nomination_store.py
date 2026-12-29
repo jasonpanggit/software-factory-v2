@@ -520,6 +520,16 @@ class NominationStore:
         if type(configured) is not int or configured != self.limits.concurrency:
             raise NominationStoreError("nomination concurrency limit does not match the configured concurrency")
 
+    def verify_claim_binding(self, held):
+        """Strict binding check for a caller that holds a claim and is about to act on THIS store (remediation
+        C, C4: the effect checkpoint, at every boundary). Raises NominationClaimMismatch unless `held` is a
+        verified claim (it carries the state root) built for this store's root and target. Unlike the
+        admission check, a result that carries no claim is refused too: an effect is never begun, confirmed or
+        closed on the strength of a claim for something else."""
+        if not (isinstance(held, dict) and hasattr(held, "state_root")):
+            raise NominationClaimMismatch
+        self._require_claim_binding(held)
+
     def _require_claim_binding(self, held):
         """The claim the check proved must be built for THIS store: its state root is this store's root and
         its record names this store's target (remediation B, G5). A result that carries a claim (a record)

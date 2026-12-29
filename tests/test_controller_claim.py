@@ -34,7 +34,7 @@ import _effect_checkpoint
 import _nomination_store
 from _controller_claim import (JOB_LOCAL_KINDS, SHARED_KINDS, ClaimError, classify, may_progress, report_failure,
                                request_resume)
-from _effect_checkpoint import CheckpointRefused, bind_digest, effect_checkpoint
+from _effect_checkpoint import CheckpointRefused, bind_digest, effect_checkpoint, effect_name
 from _nomination_store import ADMITTED, QUEUED, NominationDeferred, NominationStoreError
 from _validation_state import ValidationError
 
@@ -727,6 +727,56 @@ class ControllerClaimTests(CheckoutMixin, unittest.TestCase):
                 stop.set()
                 thread.join(10)
             self.assertEqual(taken_lock, [])
+
+    # ---- remediation C, C4(a): the checkpoint is bound to the claim's root and target -----------
+
+    def test_remediation_c4_checkpoint_refuses_a_claim_for_another_root_or_target_at_every_boundary(self):
+        """C4(a): a claim for state root A (or for another target) used with an authority configured for root B
+        is refused, categorized, at each effect boundary (before, confirm, after), and writes nothing in B."""
+        box_b = Sandbox(self, "c4-root-b")
+        job_b, _ = box_b.add_job(0)
+        box_b.authority.load(job_b)
+        box_a = Sandbox(self, "c4-root-a")
+        box_a.add_job(0)  # the fixture takes the claim for root A here
+        _effect_checkpoint.configure(box_b.store, box_b.provider, box_b.reader, fixture_allowlist_check)
+        push = bind_digest("push", job_b["id"], {"label": "c4"})
+        launch = bind_digest("launch", job_b["id"], {"label": "c4"})
+        bound = "claim not bound to this store"
+
+        def refused(effect_class, digest, phase, directory):
+            before = tree_digest(directory)
+            with self.assertRaises(CheckpointRefused) as caught:
+                effect_checkpoint(job_b, effect_class, digest, phase)
+            self.assertEqual(caught.exception.category, bound)
+            self.assertEqual(tree_digest(directory), before)  # nothing written, nothing audited, nothing begun
+
+        with self.subTest("before: the claim of root A does not begin an effect of root B"):
+            self.assertEqual(_controller_claim.held_state_root(), os.path.abspath(box_a.directory))
+            refused("push", push, "before", box_b.directory)
+        with self.subTest("positive control: the claim of root B begins the effect"):
+            ensure_claim(box_b.directory, box_b.clock)
+            self.assertEqual(effect_checkpoint(job_b, "push", push, "before").effect_class, "push")
+        ensure_claim(box_a.directory, box_a.clock)  # the claim moves back to root A while the push is STARTED
+        with self.subTest("confirm: the claim of root A does not record an outcome in root B"):
+            refused("push", push, "confirm", box_b.directory)
+            self.assertEqual(box_b.raw(job_b)["ledger"][effect_name("push", push)], "started")
+        with self.subTest("after: the claim of root A does not confirm a launch boundary of root B"):
+            refused("push", push, "after", box_b.directory)
+            self.assertEqual(box_b.raw(job_b)["ledger"][effect_name("push", push)], "started")
+        with self.subTest("before again, for another effect class: still refused"):
+            refused("launch", launch, "before", box_b.directory)
+        with self.subTest("positive control: the claim of root B confirms what it began"):
+            ensure_claim(box_b.directory, box_b.clock)
+            self.assertIsNone(effect_checkpoint(job_b, "push", push, "confirm"))
+            self.assertEqual(box_b.raw(job_b)["ledger"][effect_name("push", push)], "confirmed")
+        with self.subTest("a claim built for ANOTHER target at the same root is refused at each boundary"):
+            other_target = {"repository_id": FIXTURE_TARGET["repository_id"] + 1, "repository": "other-owner/other"}
+            _controller_claim.reset_claim()
+            shutil.rmtree(box_b.directory / "controller")
+            _controller_claim.initialize(box_b.directory, other_target)
+            _controller_claim.acquire(box_b.directory, other_target, "fixture-c1", clock=box_b.clock)
+            for phase in ("before", "confirm", "after"):
+                refused("launch", launch, phase, box_b.directory)
 
     # ---- Task 2 -------------------------------------------------------------
 
