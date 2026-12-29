@@ -52,9 +52,10 @@ from _proof import check_status, evidence_digest, usage_summary
 from _proof_cli import reported_credits
 from _worktree import (FAILURE_MARKER, FAILURE_MARKER_CONTENT, WorktreeError, commit_candidate,
                        snapshot_worktree, worktree_contents)
-from _validation_state import (PreDispatchRefused, ValidationError, open_directory, protected_capacity_subjects,
-                               require_unprotected_effect, require_unprotected_worktree, require_unretired_record,
-                               retired_issue_numbers, retired_job_numbers)
+from _validation_state import (MAX_RUN_BYTES, PreDispatchRefused, ValidationError, open_directory,
+                               protected_capacity_subjects, read_regular, require_unprotected_effect,
+                               require_unprotected_worktree, require_unretired_record, retired_issue_numbers,
+                               retired_job_numbers)
 
 REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
@@ -1162,12 +1163,41 @@ def close_intake_locks():
         _creation_lock = None
 
 
+def read_job_record(folder):
+    """The job.json object in `folder`, read with no symlink following and a size bound, or None when
+    there is no readable one."""
+    try:
+        with open_directory(folder) as directory:
+            job = json.loads(read_regular(directory, "job.json", MAX_RUN_BYTES))
+    except (OSError, ValueError, ValidationError):
+        return None
+    return job if isinstance(job, dict) else None
+
+
+def reconcile_interrupted_nomination(expected):
+    """Settle the nomination record of an interrupted intake, under the creation lock and before recover()
+    (which raises when the intent is missing). A job without the marker never reaches the store; a marked job
+    is refused unless the store can settle it."""
+    job = read_job_record(job_dir(expected["job"]))
+    if job is None:
+        job = read_job_record(JOBS / (STAGE_PREFIX + expected["action"]))
+    if job is not None and "nomination" not in job:
+        return
+    from _nomination_store import NominationStoreError, gate_store
+    try:
+        gate_store().reconcile(creation_lock=_creation_lock, issue=expected["issue"])
+    except NominationStoreError as exc:
+        if job is not None:
+            raise Refused("nomination record cannot be reconciled; inspect before recovery") from exc
+
+
 def recover_intake(expected):
     acquire_creation_lock()
     if os.path.lexists(job_dir(expected["job"])):
         require((job_dir(expected["job"]) / "job.json").is_file(),
                 "intake publication destination is incomplete")
         load(expected["job"])
+    reconcile_interrupted_nomination(expected)
     if not recover(JOBS, expected):
         return False
     job = load(expected["job"])

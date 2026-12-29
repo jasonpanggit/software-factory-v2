@@ -21,19 +21,22 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from nomination_fixtures import (FIXTURE_EPOCH, REPOSITORY, ROOT, FixtureClock, FixtureLimits, FakePermissionReader,
-                                 FakeProvider, CheckoutMixin, bound_job, creation_lock, fixture_allowlist_check,
-                                 fixture_nomination, install_spies, make_store, tree_digest, offline_effect_guard)
+                                 FakeProvider, CheckoutMixin, admit_under_lock, bound_job, creation_lock,
+                                 fixture_allowlist_check, fixture_nomination, install_spies, make_store, tree_digest,
+                                 offline_effect_guard)
 import _controller_claim
 import _effect_checkpoint
+import _intake_admission
+import _nominated_executor as executor
 import _nominated_runner
 import _nomination_store
 from _effect_checkpoint import bind_digest, effect_name
 from _effect_fence import AttemptRegistry, FenceError
 from _intake_admission import publication
 from _nominated_grant import STEPS
-from _nominated_runner import cancel_admission
+from _nominated_runner import cancel_admission, drive, execute, recover_admission
 from _nomination_authority import NominationAuthority
-from _nomination_store import (ADMITTED, ADMITTED_UNPUBLISHED, IGNORED_DUPLICATE, QUEUED, Limits,
+from _nomination_store import (ADMITTED, ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, IGNORED_DUPLICATE, QUEUED, Limits,
                                LimitsError, NominationBindingError, NominationStore, NominationStoreError,
                                nomination_binding)
 from _validation_state import ORDINARY, ValidationError, read_run
@@ -436,6 +439,115 @@ class NominationTracerTests(CheckoutMixin, unittest.TestCase):
                "active": action, "history": []}
         self.assertIsNone(_nominated_runner._interrupted_merge(run))
         self.assertIs(_nominated_runner._interrupted_merge({**run, "scenario": "success"}), action)  # control
+
+    def interrupted(self, nomination, patcher):
+        """Run the real create step with one injected interruption; return the run state path."""
+        with patcher:
+            outcomes, error = self.attempt(nomination, name="run1", issue_number=301, target=TARGET)
+        self.assertEqual(outcomes, [])
+        self.assertIn("create was not confirmed", str(error))
+        return self.directory / "run1.json"
+
+    def test_gap_o09_recover_admission_settles_the_nomination_record(self):
+        real_write_private = _intake_admission.write_private
+
+        def fail_before_intent(directory, name, content, **options):
+            if name.startswith(".intake-intent-"):
+                raise OSError("simulated interruption before intent")
+            return real_write_private(directory, name, content, **options)
+
+        cases = {
+            "after publication, before mark_published": (
+                lambda: patch.object(NominationStore, "mark_published", side_effect=OSError("simulated")),
+                "published"),
+            "before the rename": (
+                lambda: patch("_intake_admission._publish_exclusive", side_effect=OSError("simulated")),
+                "unpublished"),
+            "before the intent write": (
+                lambda: patch("_intake_admission.write_private", side_effect=fail_before_intent), None),
+            "before anything is staged": (
+                lambda: patch("_intake_admission.publish", side_effect=OSError("simulated")), None),
+        }
+        for label, (patcher, result) in cases.items():
+            with self.subTest(label):
+                store = self.checkout_with_gate()
+                nomination = fixture_nomination(5001, created_at=self.clock.now)
+                state = self.interrupted(nomination, patcher())
+                record = store.read_record(nomination.key)
+                self.assertEqual((record["disposition"], record["job_id"]), (ADMITTED_UNPUBLISHED, TARGET))
+                self.clock.advance(3)
+                if result is None:
+                    with self.assertRaisesRegex(ValidationError, "intake admission intent is missing"):
+                        recover_admission(state, self.root)
+                else:
+                    self.assertEqual(recover_admission(state, self.root)["intake_recovery"]["result"], result)
+                record = store.read_record(nomination.key)
+                if result == "published":
+                    self.assertEqual((record["disposition"], record["terminal_at"]), (ADMITTED, None))
+                    continue
+                self.assertEqual((record["disposition"], record["terminal_at"]), (CLOSED_UNPUBLISHED, self.clock.now))
+                self.assertFalse((self.jobs / TARGET).exists())
+                if result is None:
+                    fresh = fixture_nomination(5002, created_at=self.clock.now)
+                    outcomes, error = self.attempt(fresh, name="run2", issue_number=301, target=TARGET)
+                    self.assertEqual((outcomes, error), ([TARGET], None))
+
+    def test_gap_o09_legacy_and_unconfigured_recovery_is_unchanged(self):
+        refused_message = "nomination record cannot be reconciled; inspect before recovery"
+        rename_fails = lambda: patch("_intake_admission._publish_exclusive", side_effect=OSError("simulated"))
+
+        with self.subTest("a job without the marker never reaches the store"):
+            store = self.checkout_with_gate()
+            waiting = fixture_nomination(5001, created_at=self.clock.now)  # same issue, admitted-unpublished
+            admit_under_lock(store, self.lock_path, waiting)
+            state, _, provider, _ = self.configure_nominated_admission(name="plain")
+            drive(state, self.root, executor.perform, read_provider=provider)
+            with rename_fails(), self.assertRaisesRegex(ValidationError, "create was not confirmed"):
+                execute(state, self.root, self.approved(state, "create"), executor.perform, read_provider=provider)
+            calls, reconcile = [], NominationStore.reconcile
+
+            def spy(self_, **kwargs):
+                calls.append(kwargs)
+                return reconcile(self_, **kwargs)
+
+            before = tree_digest(store.directory)
+            with patch.object(NominationStore, "reconcile", spy):
+                self.assertEqual(recover_admission(state, self.root)["intake_recovery"]["result"], "unpublished")
+            self.assertEqual(calls, [])
+            self.assertEqual(tree_digest(store.directory), before)
+
+        def refused(state, store, nomination):
+            """Recovery is refused with the fixed message before recover() changes anything."""
+            before = (tree_digest(self.jobs), store.read_record(nomination.key), state.read_bytes())
+            with self.assertRaises(ValidationError) as caught:
+                recover_admission(state, self.root)
+            self.assertEqual(str(caught.exception.__cause__), refused_message)
+            self.assertEqual((tree_digest(self.jobs), store.read_record(nomination.key), state.read_bytes()), before)
+            self.assertEqual(before[1]["disposition"], ADMITTED_UNPUBLISHED)
+
+        with self.subTest("a marked job with no configured gate is refused"):
+            store = self.checkout_with_gate()
+            nomination = fixture_nomination(5001, created_at=self.clock.now)
+            state = self.interrupted(nomination, rename_fails())
+            _nomination_store.reset_gate()
+            refused(state, store, nomination)
+        with self.subTest("a marker-mismatched target is refused"):
+            store = self.checkout_with_gate()
+            nomination = fixture_nomination(5001, created_at=self.clock.now)
+            state = self.interrupted(
+                nomination, patch.object(NominationStore, "mark_published", side_effect=OSError("simulated")))
+            job_file = self.jobs / TARGET / "job.json"
+            job = json.loads(job_file.read_text())
+            job["nomination"]["digest"] = "f" * 64
+            job_file.write_text(json.dumps(job))
+            refused(state, store, nomination)
+        with self.subTest("no readable job.json and no gate: recover gives its existing answer"):
+            self.checkout_with_gate()
+            nomination = fixture_nomination(5001, created_at=self.clock.now)
+            state = self.interrupted(nomination, patch("_intake_admission.publish", side_effect=OSError("simulated")))
+            _nomination_store.reset_gate()
+            with self.assertRaisesRegex(ValidationError, "intake admission intent is missing"):
+                recover_admission(state, self.root)
 
     # ---- the tracer -------------------------------------------------------
 

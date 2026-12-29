@@ -858,12 +858,12 @@ class NominationStore:
             raise NominationStoreError("job exists but its nomination marker does not match")
         return True
 
-    def reconcile(self, *, creation_lock):
+    def reconcile(self, *, creation_lock, issue=None):
         """Run on store open under the creation-lock proof. Removes orphan temporary
         files (not done in the constructor, which cannot prove no writer is active),
-        then settles admitted-unpublished records: a matching job marker means
-        published; no job directory means closed-unpublished (consumed). It never
-        publishes and never creates a job."""
+        then settles admitted-unpublished records (of one issue when `issue` is given): a
+        matching job marker means published; no job directory means closed-unpublished
+        (consumed). It never publishes and never creates a job."""
         self._require_genesis()
         self._require_lock(creation_lock)
         with open_directory(self.directory) as directory:
@@ -876,7 +876,7 @@ class NominationStore:
             entries = self._entries(directory)
             now = self._now()
             for record in list(entries.values()):
-                if record["disposition"] != ADMITTED_UNPUBLISHED:
+                if record["disposition"] != ADMITTED_UNPUBLISHED or issue is not None and record["issue"] != issue:
                     continue
                 if self._job_marker_matches(record):
                     updated = {**record, "disposition": ADMITTED}
