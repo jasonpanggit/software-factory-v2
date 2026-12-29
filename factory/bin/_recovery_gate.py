@@ -20,7 +20,9 @@ absent. The blocker categories are a closed set (BLOCKERS), evaluated and report
   nothing is dispatched, the authority is paused again and the attempt stays counted (remediation A, F4).
   When the decision relied on no clearable pause, the record is read again just before the transition (then
   nothing is installed and the reservation is released) and just after it (then nothing is dispatched, the
-  authority is paused again and the attempt stays counted) (O-15);
+  authority is paused again and the attempt stays counted) (O-15). A decision that relied on a clearable
+  pause is bound to that record's generation: another generation found before the transition installs
+  nothing, and one found under the clearing lock is not cleared and dispatches nothing;
 - exclusion not established: the run lock is held by someone else or cannot be probed, or an attempt
   identity of a previous controller epoch is still unspent;
 - in-flight unconfirmed: an effect is started or unknown and no read-back was available to ask;
@@ -333,10 +335,20 @@ class RecoveryGate:
         return (isinstance(record, dict) and record["jobs"] == [job_id]
                 and not any(kind in STATE_KINDS for kind in record["kinds"]))
 
-    def _clear_shared_pause(self, job_id):
+    def _clear_shared_pause(self, job_id, generation=None):
         """Clear the shared pause under its lock, rechecking the FRESH record with the same predicate the
-        decision used (remediation C, C2). False when it cannot be cleared for any reason."""
-        return clear_shared_pause(self.state_root, lambda record: self._clearable(record, job_id))
+        decision used (remediation C, C2) and requiring the generation the decision evaluated (None: a record
+        without one). False when it cannot be cleared for any reason."""
+        return clear_shared_pause(self.state_root, lambda record: self._clearable(record, job_id)
+                                  and record.get("generation") == generation)
+
+    def _pause_changed(self, clear_shared, generation):
+        """Before the resume write: True when a shared pause exists that the decision did not evaluate. A
+        decision that relied on no clearable pause refuses any record; one that did refuses another generation."""
+        current = self._shared_pause()
+        if current is None:
+            return False
+        return not clear_shared or current == "unreadable" or current.get("generation") != generation
 
     # ---- evaluation and resume ----------------------------------------------------------------
 
@@ -389,12 +401,12 @@ class RecoveryGate:
         else:
             parts["epoch"] = claim["epoch"]
         shared = self._shared_pause()
-        clear_shared = False
+        clear_shared, generation = False, None
         if shared is not None:
             parts["shared"] = True
             clearable = shared != "unreadable" and self._clearable(shared, job_id)
             if clearable:
-                clear_shared = True
+                clear_shared, generation = True, shared.get("generation")
             else:
                 blockers.add("shared pause active")
                 available = available and shared != "unreadable"
@@ -462,9 +474,9 @@ class RecoveryGate:
                 # installed, dispatched or counted by this one (remediation C, C4).
                 return Decision(False, "recovery limit reached", False, self._read_counter(job_id)["attempts"],
                                 snapshot, None, False, self._unknown(state))
-            # O-15: a shared pause recorded after the decision stops the resume write. A clearable pause is left
-            # to _clear_shared_pause, which already rechecks the fresh record under its lock.
-            if not clear_shared and self._shared_pause() is not None:
+            # O-15: a shared pause recorded after the decision stops the resume write. A clearable pause the
+            # decision evaluated is left to _clear_shared_pause, but any later report changes its generation.
+            if self._pause_changed(clear_shared, generation):
                 self._release(job_id, snapshot, reservation[1])
                 parts["shared"] = True
                 snapshot = digest()
@@ -486,7 +498,7 @@ class RecoveryGate:
         counted, attempts = True, reservation[0]
         cleared = False
         if clear_shared:
-            cleared = self._clear_shared_pause(job_id)
+            cleared = self._clear_shared_pause(job_id, generation)
             if not cleared:
                 # The shared pause could not be cleared: nothing is dispatched (remediation A, F4). The attempt
                 # stays counted (the transition happened); the authority is paused again so the state stays

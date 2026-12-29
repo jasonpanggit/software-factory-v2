@@ -57,6 +57,10 @@ RECORD_KEYS = frozenset({"version", "repository_id", "repository", "controller_i
 # Optional genesis header (plan 08-06): written only when initialize is given the genesis id.
 RECORD_OPTIONAL_KEYS = frozenset({"genesis_id"})
 SHARED_PAUSE_KEYS = frozenset({"version", "kinds", "at", "jobs"})
+# Set to a new random value on every report, so a repeated identical report still changes the record and a
+# value never comes back after a clear. Optional: a record without it (no production writer exists) still pauses.
+SHARED_PAUSE_OPTIONAL_KEYS = frozenset({"generation"})
+GENERATION = re.compile(r"[a-f0-9]{32}")
 
 # Failure scopes (DR-08, AC-309). The two sets are closed and disjoint; a kind in neither is refused as
 # unclassified rather than guessed.
@@ -407,7 +411,11 @@ def classify(kind):
 
 
 def _valid_shared_pause(data):
-    return (isinstance(data, dict) and set(data) == SHARED_PAUSE_KEYS and data["version"] == 1
+    return (isinstance(data, dict)
+            and set(data) in (SHARED_PAUSE_KEYS, SHARED_PAUSE_KEYS | SHARED_PAUSE_OPTIONAL_KEYS)
+            and data["version"] == 1
+            and ("generation" not in data or isinstance(data["generation"], str)
+                 and GENERATION.fullmatch(data["generation"]) is not None)
             and isinstance(data["kinds"], list) and data["kinds"]
             and all(kind in SHARED_KINDS for kind in data["kinds"])
             and data["kinds"] == sorted(set(data["kinds"])) and _int(data["at"])
@@ -519,8 +527,8 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
     An unlisted kind is refused as unclassified before anything is touched.
 
     The shared pause record is updated under a lock and MERGED (concurrent reports never overwrite each
-    other's kinds), and it is written even when the active jobs cannot be enumerated (remediation A, F4): the
-    enumeration failure is reported after the pause exists."""
+    other's kinds), every report gives it a new `generation`, and it is written even when the active jobs cannot
+    be enumerated (remediation A, F4): the enumeration failure is reported after the pause exists."""
     scope = classify(kind)
     if not callable(clock) or not _int(clock()):
         raise ClaimError("invalid argument")
@@ -559,7 +567,8 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
                         existing = None  # an invalid record is replaced by a valid one: still paused
                     record = {"version": 1, "at": existing["at"] if existing else clock(),
                               "kinds": sorted({*(existing["kinds"] if existing else ()), kind}),
-                              "jobs": sorted({*(existing["jobs"] if existing else ()), *active})}
+                              "jobs": sorted({*(existing["jobs"] if existing else ()), *active}),
+                              "generation": secrets.token_hex(16)}
                     try:
                         write_private(directory, SHARED_PAUSE_NAME, _encode(record), replace=True)
                     except (OSError, ValidationError):

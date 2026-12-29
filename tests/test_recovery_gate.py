@@ -736,6 +736,72 @@ class RecoveryTestCase(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text())["kinds"], ["state divergence"])  # and survived
         self.assertFalse(_controller_claim.may_progress(box.directory, job, authority=box.authority))
 
+    # ---- review fix B2: the decision is bound to the pause record's generation ----------------------
+
+    def test_review_b2_a_repeated_report_after_the_decision_is_neither_dispatched_over_nor_erased(self):
+        """A repeated IDENTICAL shared failure (same kind, job and clock) after the decision changes the record's
+        generation: recovery dispatches nothing and keeps the record. contract only (fake executor); real
+        cmd_publish re-entry not changed (P8-D2)."""
+        for label, name, point, written in (("before the resume write", "b2-before", "_reserve", False),
+                                            ("before the clear", "b2-clear", "_clear_shared_pause", True)):
+            with self.subTest(label):
+                box, job, path = self.shared_failure(name)
+                first = json.loads(path.read_text())
+                original = getattr(box.gate, point)
+
+                def report():
+                    _controller_claim.report_failure(box.directory, "repository-safety signal",
+                                                     authority=box.authority, store=box.store, clock=box.clock)
+
+                def interleaved(*args, **kwargs):
+                    if point == "_reserve":
+                        result = original(*args, **kwargs)
+                        report()
+                        return result
+                    report()
+                    return original(*args, **kwargs)
+
+                with patch.object(box.gate, point, side_effect=interleaved):
+                    decision = self.resume(box, job, box.fresh(FIRST_COMMENT + 1))
+                self.assertEqual((decision.allowed, decision.blocker, decision.executed, decision.cleared_shared_pause),
+                                 (False, "shared pause active", False, False))
+                self.assertEqual((box.executor.calls, box.raw(job)["paused"]), ([], True))
+                record = json.loads(path.read_text())  # the second report survived
+                self.assertEqual([record[key] for key in ("kinds", "jobs", "at")],
+                                 [first[key] for key in ("kinds", "jobs", "at")])
+                self.assertNotEqual(record["generation"], first["generation"])
+                self.assertEqual((decision.counted, len(box.raw(job)["history"])), (written, int(written)))
+                decision = self.resume(box, job, box.fresh(FIRST_COMMENT + 2))  # a decision on the new record
+                self.assertEqual((decision.allowed, decision.cleared_shared_pause), (True, True))
+                self.assertFalse(path.exists())
+
+    def test_review_b2_the_generation_is_new_on_every_report_and_strictly_validated(self):
+        """The generation is unique per report, so it does not repeat after a clear. A malformed value is never
+        cleared. A record without the field (no production writer exists) keeps the earlier handling.
+        contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""
+        box, job, path = self.shared_failure("b2-values")
+        base = json.loads(path.read_text())
+        seen = [base["generation"]]
+        for _ in range(2):
+            path.unlink()  # a clear: a counter derived from the record would start again here
+            _controller_claim.report_failure(box.directory, "repository-safety signal", authority=box.authority,
+                                             store=box.store, clock=box.clock)
+            seen.append(json.loads(path.read_text())["generation"])
+        self.assertEqual(len(set(seen)), 3)
+        for value in (None, "", 1, True, "a" * 31, "a" * 33, "A" * 32, "g" * 32, ["a" * 32]):
+            with self.subTest(value=value):
+                path.write_text(json.dumps({**base, "generation": value}))
+                self.assertEqual(_controller_claim.shared_pause_record(box.directory), "unreadable")
+                self.assertFalse(_controller_claim.may_progress(box.directory, job, authority=box.authority))
+                self.assertFalse(_controller_claim.clear_shared_pause(box.directory, lambda record: True))
+                self.assertTrue(path.exists())
+        with self.subTest("a record without the field still pauses, and its job's recovery clears it"):
+            path.write_text(json.dumps({key: value for key, value in base.items() if key != "generation"}))
+            self.assertFalse(_controller_claim.may_progress(box.directory, job, authority=box.authority))
+            decision = self.resume(box, job, box.fresh(FIRST_COMMENT + 1))
+            self.assertEqual((decision.allowed, decision.cleared_shared_pause), (True, True))
+            self.assertFalse(path.exists())
+
     # ---- remediation C, C4(b): the attempt limit is rechecked and reserved atomically ------------
 
     def test_remediation_c4_the_attempt_limit_is_rechecked_when_the_attempt_is_reserved(self):

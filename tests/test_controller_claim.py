@@ -849,7 +849,9 @@ class ControllerClaimTests(CheckoutMixin, unittest.TestCase):
                 ids = sorted(job["id"] for job in jobs)
                 self.assertEqual(result, {"scope": "shared", "kind": kind, "paused": ids, "unreachable": []})
                 shared = json.loads((box.directory / "controller" / "shared-pause.json").read_text())
-                self.assertEqual(shared, {"version": 1, "at": self.clock.now, "kinds": [kind], "jobs": ids})
+                self.assertRegex(shared["generation"], r"^[a-f0-9]{32}$")
+                self.assertEqual(shared, {"version": 1, "at": self.clock.now, "kinds": [kind], "jobs": ids,
+                                          "generation": shared["generation"]})
                 self.assertEqual([box.authority.load(job)["paused"] for job in jobs], [True, True, True])
                 self.assertEqual(self.progress(box, jobs), [False, False, False])
                 self.assertFalse(box.authority_path(ended).exists())  # the terminal job was not touched
