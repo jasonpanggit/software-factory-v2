@@ -14,6 +14,8 @@ the network.
 import contextlib
 import copy
 import hashlib
+import http.client
+import io
 import json
 import os
 import re
@@ -21,6 +23,7 @@ import select
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,21 +31,24 @@ import time
 import unittest
 import uuid
 from datetime import datetime, timezone
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
 import test_nominated_integration as base  # a module import: discovery must not run its TestCase twice
 from _dashboard_proof import (_chromium, _DevTools, _observe, _route_bytes, capture_ui_snapshot,
-                              find_browser)
+                              find_browser, serve_snapshot)
 from _nominated_executor import perform
 from _nominated_grant import read_scope
 from _nominated_runner import (NOMINATION_READ_ONLY, drive, execute, needs_nomination_check,
                                require_nomination)
 from _nominated_validation import ACCEPTED_STEPS, controller_names
 from _validation_state import (ORDINARY, PreDispatchRefused, ValidationError, read_run, save_run)
+from nominated_validation import view
 
 REPOSITORY = "jasonpanggit/software-factory-v2-sandbox"
 REPOSITORY_ID = 990001
@@ -54,6 +60,9 @@ CREATED = "2026-12-29T08:00:00Z"
 CREATED_EPOCH = int(datetime(2026, 12, 29, 8, tzinfo=timezone.utc).timestamp())
 REFERENCE = f"nomination-comment-{COMMENT_ID}"
 JOB = "001-add-a-number"
+COMMENT_URL = f"https://github.com/{REPOSITORY}/issues/{ISSUE}#issuecomment-{COMMENT_ID}"
+MATCHED_LABEL = ("job record matched the nomination recorded at admission "
+                 "(as of this snapshot; GitHub not rechecked)")
 TITLE, BODY = "Add a number", "An offline fixture."
 REPO_ENDPOINT = f"repos/{REPOSITORY}"
 COMMENT_ENDPOINT = f"{REPO_ENDPOINT}/issues/comments/{COMMENT_ID}"
@@ -317,7 +326,8 @@ class NominationRunTests(unittest.TestCase):
         self.assertIsNotNone(browser, "a browser is required for this test")
         prefix = url.rsplit("/", 1)[0] + "/"
         allowed = frozenset(prefix + path for path in
-                            ("dashboard.html", "validation.json", "report.md", f"jobs/{job}/job.json"))
+                            ("dashboard.html", "validation.json", "report.md", f"jobs/{job}/job.json",
+                             f"jobs/{job}/round-1/checks.md", f"jobs/{job}/round-1/review-code.md"))
         deadline = time.monotonic() + 30
         with _chromium(browser, "/".join(url.split("/")[:3])) as (out, stream):
             cdp = _DevTools(out, stream, allowed)
@@ -327,6 +337,20 @@ class NominationRunTests(unittest.TestCase):
                               "({text: node.innerText, hrefs: [...node.querySelectorAll('a')].map(a => a.href)}))",
                 "returnByValue": True}, deadline, session)
         return answer["result"]["value"]
+
+    @contextlib.contextmanager
+    def view_command(self, state):
+        """The operator's real view command on the checkout copy; yields the URL it prints."""
+        process = subprocess.Popen(
+            [sys.executable, "-B", "tests/nominated_validation.py", "view", "--state", str(state)],
+            cwd=self.root, env=self.tool_env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        try:
+            self.assertTrue(select.select([process.stdout], [], [], 60)[0], "the view printed no URL")
+            yield json.loads(process.stdout.readline())["dashboard_url"]
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+            process.stdout.close()
 
     def test_comment_to_admitted_job_to_dashboard(self):
         self.copy_operator_files()
@@ -371,17 +395,8 @@ class NominationRunTests(unittest.TestCase):
         self.assertNotIn("nomination", job)
         self.assertFalse((self.root / "factory" / ".local-state").exists())
 
-        view = subprocess.Popen([sys.executable, "-B", "tests/nominated_validation.py", "view", "--state", str(state)],
-                                cwd=self.root, env=self.tool_env, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, text=True)
-        try:
-            self.assertTrue(select.select([view.stdout], [], [], 60)[0], "the view printed no URL")
-            url = json.loads(view.stdout.readline())["dashboard_url"]
+        with self.view_command(state) as url:
             rendered = self.render_nominator(url, JOB)
-        finally:
-            view.terminate()
-            view.wait(timeout=10)
-            view.stdout.close()
         self.assertEqual(len(rendered), 1)
         text = rendered[0]["text"]
         for expected in (LOGIN, str(AUTHOR_ID), "job record matched the nomination recorded at admission",
@@ -731,6 +746,285 @@ class NominationRunTests(unittest.TestCase):
         self.assertEqual(drive(state, self.root, executor, **options)["status"], "BLOCKED")
         self.assertEqual(executor.call_count, 1)
         self.assertEqual(self.gh_calls(), calls)
+
+    def admitted(self):
+        """admission, then the real create: the next action, route, is effectful and automatic."""
+        state, _, provider, _ = self.admission(name="admitted")
+        drive(state, self.root, perform, read_provider=provider)
+        execute(state, self.root, self.approved(state, "create"), perform, read_provider=provider)
+        return state, provider
+
+    def edit_json(self, path, change):
+        value = json.loads(path.read_text())
+        change(value)
+        path.write_text(json.dumps(value))
+
+    def alter_grant(self, state, change, *, rewrite_receipt=True):
+        grant_path = state.with_suffix(".grant.json")
+        self.edit_json(grant_path, change)
+        if rewrite_receipt:
+            self.write_receipt(state.with_suffix(".gate-b.json"), grant_path,
+                               json.loads(grant_path.read_text())["run_id"])
+
+    def alter_provenance(self, job_file):
+        self.edit_json(job_file, lambda job: job["intake"]["provenance"].update(author_login="someone-else"))
+
+    def fetch(self, port, path):
+        """One GET with the path sent exactly as given: http.client does not normalize it."""
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            connection.request("GET", path)
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    def tree(self):
+        """Every path under the test directory (checkout and state): size, mtime and SHA-256."""
+        found = {}
+        for path in sorted(self.directory.rglob("*")):
+            info = path.lstat()
+            digest = hashlib.sha256(path.read_bytes()).hexdigest() if stat.S_ISREG(info.st_mode) else None
+            found[str(path.relative_to(self.directory))] = (info.st_size, info.st_mtime_ns, digest)
+        return found
+
+    def test_removed_or_altered_binding_refuses(self):
+        state, provider = self.admitted()
+        job_file = self.root / "factory" / "jobs" / JOB / "job.json"
+        [intent] = (self.root / "factory" / "jobs").glob(".intake-intent-*.json")
+        files = (state.with_suffix(".grant.json"), state.with_suffix(".gate-b.json"), state, job_file, intent)
+        original = {path: path.read_bytes() for path in files}
+
+        def drop_block(grant):
+            del grant["nomination"]
+
+        def drop_block_and_reference(grant):
+            del grant["nomination"]
+            grant["intake_acceptance"]["reference"] = "maintainer-nomination"
+
+        def other_comment(grant):
+            grant["nomination"]["comment_id"] = COMMENT_ID + 1
+            grant["intake_acceptance"]["reference"] = f"nomination-comment-{COMMENT_ID + 1}"
+
+        def drop_job_provenance():
+            self.edit_json(job_file, lambda job: job["intake"].pop("provenance"))
+
+        def drop_job_and_intent_provenance():
+            drop_job_provenance()
+            self.edit_json(intent, lambda record: record["initial"]["intake"].pop("provenance"))
+
+        changed = "run grant or Gate B receipt changed"
+        cases = (
+            ("block deleted from the grant", "Gate B does not authorize this exact run grant",
+             lambda: self.alter_grant(state, drop_block, rewrite_receipt=False), []),
+            ("block deleted, receipt rewritten", "nomination binding is missing or altered",
+             lambda: self.alter_grant(state, drop_block), []),
+            ("block deleted, plain reference, receipt rewritten", changed,
+             lambda: self.alter_grant(state, drop_block_and_reference), []),
+            ("comment and reference altered, receipt rewritten", changed,
+             lambda: self.alter_grant(state, other_comment), []),
+            ("block stripped from the run state", changed,
+             lambda: self.edit_json(state, lambda run: run["grant"].pop("nomination")), []),
+            ("provenance removed from the job record", "intake publication binding changed",
+             drop_job_provenance, []),
+            # The publication check now agrees with the job record; only the re-check can refuse.
+            ("provenance removed from the job record and the intent",
+             "route did not start: nomination check refused: provenance unestablished; "
+             "transition not dispatched", drop_job_and_intent_provenance, ["route"]),
+        )
+        for label, message, tamper, expected_checks in cases:
+            with self.subTest(label):
+                executor = Mock(wraps=perform)
+                tamper()
+                try:
+                    with self.recheck() as checked:
+                        with self.assertRaisesRegex(ValidationError, re.escape(message)):
+                            drive(state, self.root, executor, read_provider=provider)
+                    executor.assert_not_called()
+                    self.assertEqual(checked, expected_checks)
+                    self.assertNotIn(("route", "confirmed"), [(step["operation"], step["outcome"])
+                                                              for step in read_run(state)["history"]])
+                finally:
+                    for path, content in original.items():
+                        path.write_bytes(content)
+        with self.subTest("control: the restored run dispatches route"):
+            executor = Mock(wraps=perform)
+            run = drive(state, self.root, executor, read_provider=provider)
+            self.assertEqual([call.args[2] for call in executor.call_args_list], ["route"])
+            self.assertEqual(run["pending"]["operation"], "advance-spec")
+
+    def test_changed_trusted_module_refuses(self):
+        state, provider = self.admitted()
+        drive(state, self.root, perform, read_provider=provider)
+        approval = self.approved(state, "advance-spec")
+        history = read_run(state)["history"]
+        executor = Mock()
+        for name in ("_nomination_provenance.py", "_nominated_comment.py"):
+            with self.subTest(name):
+                path = self.root / "factory" / "bin" / name
+                content = path.read_bytes()
+                path.write_bytes(content + b"\n")
+                try:
+                    with self.assertRaisesRegex(ValidationError,
+                                                "trusted factory, profile or provider inputs differ"):
+                        execute(state, self.root, approval, executor, read_provider=provider)
+                finally:
+                    path.write_bytes(content)
+                executor.assert_not_called()
+                self.assertEqual(read_run(state)["history"], history)
+        with self.subTest("control: the unaltered modules dispatch"):
+            execute(state, self.root, approval, executor, read_provider=provider)
+            executor.assert_called_once()
+
+    def test_dashboard_reads_without_writing(self):
+        state, _ = self.admitted()
+        run = read_run(state)
+        job_file = self.root / "factory" / "jobs" / JOB / "job.json"
+        fixed = {"dashboard.html", "validation.json", "report.md"}
+
+        def serve_and_view(expected):
+            with serve_snapshot(run, None) as (url, allowed):
+                prefix = url.rsplit("/", 1)[0] + "/"
+                self.assertEqual({address.removeprefix(prefix) for address in allowed}, expected)
+                for address in sorted(allowed):
+                    status, _ = self.fetch(urlsplit(address).port, urlsplit(address).path)
+                    self.assertEqual(status, 200, address)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                view(run, seconds=0)
+            self.assertIn("dashboard_url", output.getvalue())
+
+        before = self.tree()
+        self.assertIn(f"checkout/factory/jobs/{JOB}/job.json", before)
+        self.assertIn(state.name, before)
+        serve_and_view(fixed | {f"jobs/{JOB}/job.json"})
+        self.assertEqual(self.tree(), before)
+
+        job_file.rename(self.tools / "job.json")
+        before = self.tree()
+        serve_and_view(fixed)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse(job_file.exists())
+
+    def test_dashboard_serves_only_validated_data(self):
+        state, _ = self.admitted()
+        run = read_run(state)
+        job_file = self.root / "factory" / "jobs" / JOB / "job.json"
+        [intent] = (self.root / "factory" / "jobs").glob(".intake-intent-*.json")
+
+        def fabricate(job):
+            job["operator_note"] = "fabricated-extra-job-field"
+            job["intake"]["note"] = "fabricated-extra-intake-field"
+            job["nominator"] = {"admission_record": "verified", "actor_login": "verified-planted"}
+
+        self.edit_json(job_file, fabricate)
+        listeners = []
+
+        class Recorded(ThreadingHTTPServer):
+            def server_bind(self):
+                super().server_bind()
+                listeners.append(self.socket.getsockname()[0])
+
+        with patch("_dashboard_proof.ThreadingHTTPServer", Recorded), \
+                serve_snapshot(run, None) as (url, allowed):
+            self.assertEqual(listeners, ["127.0.0.1"])
+            port = urlsplit(url).port
+            prefix = urlsplit(url).path.rsplit("/", 1)[0] + "/"
+            bodies = {}
+            for address in sorted(allowed):
+                status, bodies[urlsplit(address).path.removeprefix(prefix)] = self.fetch(
+                    port, urlsplit(address).path)
+                self.assertEqual(status, 200, address)
+            served = b"".join(bodies.values()).decode()
+            for absent in ("fabricated-extra", "verified-planted", str(self.directory),
+                           str(self.directory / "allowlist.json"), str(state.with_suffix(".grant.json"))):
+                self.assertNotIn(absent, served)
+            nominator = json.loads(bodies[f"jobs/{JOB}/job.json"])["nominator"]
+            self.assertEqual(nominator["admission_record"], "matched")
+            self.assertNotIn("verified", json.dumps(nominator).lower())
+            [card] = self.render_nominator(url, JOB)
+            self.assertIn(MATCHED_LABEL, card["text"])
+            self.assertNotIn("verified", card["text"].lower())
+            for path in (
+                    prefix + "..", prefix + "../dashboard.html",
+                    prefix + f"jobs/{JOB}/../../../factory/config.json",
+                    prefix + "%2e%2e/%2e%2e/factory/config.json", prefix + f"..%2f..%2f{state.name}",
+                    prefix + f"jobs/{JOB}/./job.json", prefix + f"jobs/{JOB}/../{intent.name}",
+                    prefix + f"jobs/{intent.name}", prefix + "factory/config.json", prefix + "config.json",
+                    "/factory/config.json", prefix + state.name, str(state), prefix + str(state).lstrip("/")):
+                with self.subTest(path=path):
+                    self.assertEqual(self.fetch(port, path), (404, b""))
+
+        def refused():
+            with self.assertRaises(OSError):
+                with serve_snapshot(run, None):
+                    pass
+
+        with self.subTest("symlinked job record"):
+            moved = self.tools / "job.json"
+            job_file.rename(moved)
+            job_file.symlink_to(moved)
+            refused()
+            job_file.unlink()
+            moved.rename(job_file)
+        with self.subTest("symlinked job directory"):
+            folder, moved = job_file.parent, self.tools / "job-folder"
+            folder.rename(moved)
+            folder.symlink_to(moved)
+            refused()
+            folder.unlink()
+            moved.rename(folder)
+        with self.subTest("control: the restored job is served"):
+            with serve_snapshot(run, None) as (url, allowed):
+                self.assertIn(url.replace("dashboard.html", f"jobs/{JOB}/job.json"), allowed)
+
+    def rendered_card(self, state):
+        with self.view_command(state) as url:
+            [card] = self.render_nominator(url, JOB)
+        return card
+
+    def test_dashboard_label_before_final_checkpoint(self):
+        state, provider = self.admitted()
+        job_file = self.root / "factory" / "jobs" / JOB / "job.json"
+        first = self.rendered_card(state)
+        self.assertIn(MATCHED_LABEL, first["text"])
+        self.assertIn(f"{LOGIN} (id {AUTHOR_ID})", first["text"])
+        self.assertEqual(first["hrefs"], [COMMENT_URL])
+
+        content = job_file.read_bytes()
+        self.alter_provenance(job_file)
+        altered = self.rendered_card(state)
+        self.assertIn("job record does not match the nomination recorded at admission", altered["text"])
+        for absent in (LOGIN, "someone-else", str(AUTHOR_ID), str(COMMENT_ID)):
+            self.assertNotIn(absent, altered["text"])
+        self.assertEqual(altered["hrefs"], [])
+        job_file.write_bytes(content)
+
+        self.alter_grant(state, lambda grant: grant["nomination"].update(author_login="someone-else"))
+        self.assertEqual(self.rendered_card(state), first)
+        executor = Mock(wraps=perform)
+        with self.assertRaisesRegex(ValidationError, "run grant or Gate B receipt changed"):
+            drive(state, self.root, executor, read_provider=provider)
+        executor.assert_not_called()
+
+    def test_dashboard_label_after_final_checkpoint(self):
+        self.nominated_fixture()
+        state = self.directory / "admission.json"
+        run = read_run(state)
+        self.assertTrue(run["presentation"]["checkpoints"]["final"].get("ui_snapshot"))
+        stored = state.read_bytes()
+        self.alter_provenance(self.root / "factory" / "jobs" / JOB / "job.json")
+        self.alter_grant(state, lambda grant: grant["nomination"].update(author_login="someone-else"))
+
+        card = self.rendered_card(state)
+        self.assertIn(MATCHED_LABEL, card["text"])
+        self.assertIn(f"{LOGIN} (id {AUTHOR_ID})", card["text"])
+        self.assertEqual(card["hrefs"], [COMMENT_URL])
+        self.assertEqual(state.read_bytes(), stored)
+        # Control: a capture made now would differ, so the view served the stored one.
+        current = capture_ui_snapshot(self.root, run, "final")["jobs"][JOB]["job"]["nominator"]
+        self.assertEqual(current["admission_record"], "differs")
+        with self.assertRaisesRegex(ValidationError, "run grant or Gate B receipt changed"):
+            read_scope(state, run)
 
     def assert_bind_refused(self, grant_path, state, category, **options):
         """nominate exits 1 with the fixed category, leaves the draft as it was and creates nothing."""
