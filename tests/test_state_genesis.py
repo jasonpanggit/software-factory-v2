@@ -649,6 +649,7 @@ class GenesisTestCase(unittest.TestCase):
             "bind_job": lambda h: store.bind_job(to_bind.key, "701-job", creation_lock=h),
             "mark_published": lambda h: store.mark_published(to_publish.key, creation_lock=h),
             "mark_terminal": lambda h: store.mark_terminal(to_end.key, creation_lock=h),
+            "mark_job_terminal": lambda h: store.mark_job_terminal("702-job", creation_lock=h),
             "admit_resume": lambda h: store.admit_resume(fresh["admit_resume"], creation_lock=h),
             "check_resume": lambda h: store.check_resume(fresh["check_resume"], creation_lock=h),
             "record_resume": lambda h: store.record_resume(fresh["record_resume"], "713-job", creation_lock=h),

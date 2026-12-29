@@ -41,6 +41,8 @@ ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE = "ADMITTED", "QUEUED", "RESUME", "I
 ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID = "admitted-unpublished", "closed-unpublished", "INVALID"
 DISPOSITIONS = (ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE, ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID)
 NON_FINAL = (QUEUED, ADMITTED_UNPUBLISHED)
+# The job stages that are final for a job (the same set as job.TERMINAL; a test asserts they stay equal).
+TERMINAL_STAGES = ("merged", "rejected", "cancelled")
 TRANSITION = "authority transition"
 # A queued nomination that waited at least the long-wait threshold (plan 08-08): a fixed category and
 # the nomination key only (stable ids; never a body or a login).
@@ -612,6 +614,24 @@ class NominationStore:
                     or record["terminal_at"] is not None):
                 raise NominationStoreError("nomination record cannot be marked terminal")
             self._write(directory, {**record, "terminal_at": self._now()})
+
+    def mark_job_terminal(self, job_id, *, creation_lock):
+        """Start retention for every record of one terminal job (its admitted record and any resume
+        records). Non-final and already-marked records are left alone; returns the number marked. The caller
+        has confirmed that the job is terminal."""
+        self._require_genesis()
+        self._require_lock(creation_lock)
+        if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id)):
+            raise NominationStoreError("job id is invalid")
+        now = self._now()
+        marked = 0
+        with open_directory(self.directory) as directory:
+            for record in self._entries(directory).values():
+                if (record["job_id"] == job_id and not record["tombstone"] and record["terminal_at"] is None
+                        and record["disposition"] in (ADMITTED, RESUME)):
+                    self._write(directory, {**record, "terminal_at": now})
+                    marked += 1
+        return marked
 
     def admit_resume(self, nomination, *, creation_lock):
         """Record a RESUME entry. Only RESUME kinds may use the reserved headroom."""

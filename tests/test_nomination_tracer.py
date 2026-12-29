@@ -19,19 +19,24 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from nomination_fixtures import (FIXTURE_EPOCH, FixtureClock, FixtureLimits, FakeProvider, CheckoutMixin,
+from nomination_fixtures import (FIXTURE_EPOCH, REPOSITORY, FixtureClock, FixtureLimits, FakeProvider, CheckoutMixin,
                                  creation_lock, fixture_nomination, install_spies, make_store, tree_digest,
                                  offline_effect_guard)
+import _effect_checkpoint
 import _nomination_store
+from _intake_admission import publication
+from _nominated_runner import cancel_admission
 from _nomination_store import (ADMITTED, ADMITTED_UNPUBLISHED, IGNORED_DUPLICATE, QUEUED, Limits,
                                LimitsError, NominationBindingError, NominationStore, NominationStoreError,
                                nomination_binding)
-from _validation_state import ValidationError
+from _validation_state import ValidationError, read_run
 
 LEGACY_KEYS = {"id", "issue", "title", "issue_url", "pr", "pr_url", "branch", "worktree", "stage", "round",
                "round_limit", "intake", "agents", "model_policy", "gate", "reviews", "cost_usd", "started",
                "ended"}
 TARGET = "001-add-a-number"
+SECOND = "002-add-a-number"
+HEAD, BASE_SHA, INTENT = "b" * 40, "c" * 40, "d" * 64  # fabricated values for the merge fakes
 
 
 def legacy_issue(number):
@@ -76,6 +81,112 @@ class NominationTracerTests(CheckoutMixin, unittest.TestCase):
         except ValidationError as exc:
             error = exc
         return outcomes, error
+
+    def cancel_approval(self, state, job_id):
+        run = read_run(state)
+        action = next(item for item in run["history"] if item["operation"] == "create")
+        return {"approved": True, "run_id": run["id"], "job": job_id, "action_id": action["id"],
+                "action_digest": action["digest"], "reason": "Withdraw the offline nomination."}
+
+    def factory_merge(self, function, job_id=TARGET):
+        """Shape a published job as a lifecycle-valid started job at the approval stage, then drive `function`
+        (cmd_merge_nominated or cmd_record_verified_merge) itself. Remote calls, evidence checks and the effect
+        checkpoint are fakes; the durable saves are real. Fabricated values only."""
+        read_back = function == "cmd_record_verified_merge"
+        path = self.jobs / job_id / "job.json"
+        job = json.loads(path.read_text())
+        candidate = {"publication": "confirmed", "head": HEAD, "base": BASE_SHA}
+        if read_back:
+            candidate.update(merge="started", merge_intent=INTENT)
+        job["admission"] = {**job["admission"], "effect": "started", "started_by": "a" * 64}
+        job.update(stage="approve", pr=1, pr_url=f"https://github.com/{REPOSITORY}/pull/1", candidate=candidate,
+                   remote_gate="PASS")
+        path.write_text(json.dumps(job, indent=2) + "\n")
+        (self.jobs / job_id / "decision.md").write_text(f"APPROVE\nCOMMIT: {HEAD}\n")
+        self.assertEqual(publication(self.jobs, job)["effect"], "started")  # the shape is lifecycle-valid
+
+        def gh_json(*args):
+            if args[:2] == ("issue", "view"):
+                return {"number": job["issue"], "state": "OPEN"}
+            if "isDraft" in args:
+                return {"isDraft": False}
+            return {"state": "MERGED", "headRefOid": HEAD, "baseRefName": "main"}
+
+        def passed(job):
+            job["reviews"] = {"code": "PASS"}
+            return job
+
+        namespace = runpy.run_path(str(self.root / "factory" / "bin" / "job"))
+        namespace[function].__globals__.update(
+            origin_repository=lambda job: REPOSITORY, gh=lambda *args: "operator\n", gh_json=gh_json, sync=passed,
+            check_nominated_approver_evidence=lambda *args: None, check_reviews_done=lambda job: None,
+            check_nominated_remote=lambda job: None)
+        receipt = ({"repository": REPOSITORY, "job": job_id, "pr": 1, "head": HEAD, "base": "main",
+                    "base_sha": BASE_SHA, "branch": job["branch"], "intent": INTENT, "method": "merge",
+                    "state": "MERGED", "on_base": True, "parents": [BASE_SHA, HEAD],
+                    "request_attribution": "unknown", "commit": "e" * 40} if read_back else
+                   {"merge": True, "ready": True, "issue": job["issue"], "pr": 1, "branch": job["branch"],
+                    "head": HEAD, "repository": REPOSITORY, "operator": "operator"})
+        receipt_path = self.directory / f"{function}.json"
+        receipt_path.write_text(json.dumps(receipt))
+        try:
+            with patch.object(_effect_checkpoint, "effect_checkpoint", lambda *args: None), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                namespace[function](namespace["load"](job_id), str(receipt_path))
+        finally:
+            namespace["close_intake_locks"]()
+
+    # ---- Phase 08.1: the local lifecycle of a finished nomination-bound job -----
+
+    def test_gap_o01_o02_fresh_nomination_after_a_terminal_job_creates_a_second_job(self):
+        self.make_checkout()
+        store = self.configure_gate(self.clock)
+        first = fixture_nomination(5001)
+        outcomes, error = self.attempt(first, name="run1", issue_number=301, target=TARGET)
+        self.assertEqual((outcomes, error), ([TARGET], None))
+        state = self.directory / "run1.json"
+        self.clock.advance(7)
+        result = cancel_admission(state, self.root, self.cancel_approval(state, TARGET))
+        self.assertEqual(result["status"], "CANCELLED")
+        job_file = self.jobs / TARGET / "job.json"
+        cancelled = job_file.read_bytes()
+        self.assertEqual(json.loads(cancelled)["stage"], "cancelled")
+        self.assertEqual(publication(self.jobs, json.loads(cancelled))["effect"], "cancelled")  # acknowledged
+        with self.subTest("retention starts at the cancellation"):
+            self.assertEqual(store.read_record(first.key)["terminal_at"], FIXTURE_EPOCH + 7)
+        with self.subTest("a fresh comment creates a second job"):
+            second = fixture_nomination(5002)
+            outcomes, error = self.attempt(second, name="run2", issue_number=301, target=SECOND)
+            self.assertIsNone(error)
+            self.assertEqual(outcomes, [SECOND])
+            job = json.loads((self.jobs / SECOND / "job.json").read_text())
+            self.assertEqual(job["nomination"], {"key": second.key, "digest": second.digest})
+            self.assertEqual(job_file.read_bytes(), cancelled)
+            record = store.read_record(second.key)
+            self.assertEqual((record["disposition"], record["job_id"]), (ADMITTED, SECOND))
+
+    def test_gap_o02_a_factory_merge_starts_retention_through_the_durable_save(self):
+        for function in ("cmd_merge_nominated", "cmd_record_verified_merge"):
+            with self.subTest(function):
+                self.make_checkout()
+                _nomination_store.reset_gate()
+                store = self.configure_gate(self.clock)
+                nomination = fixture_nomination(5001, created_at=self.clock.now)
+                outcomes, error = self.attempt(nomination, name="run1", issue_number=301, target=TARGET)
+                self.assertEqual((outcomes, error), ([TARGET], None))
+                self.assertIsNone(store.read_record(nomination.key)["terminal_at"])
+                self.clock.advance(7)
+                self.factory_merge(function)
+                merged = json.loads((self.jobs / TARGET / "job.json").read_text())
+                self.assertEqual((merged["stage"], merged["candidate"]["merge"]), ("merged", "confirmed"))
+                self.assertEqual(store.read_record(nomination.key)["terminal_at"], self.clock.now)
+                if function == "cmd_merge_nominated":
+                    second = fixture_nomination(5002, created_at=self.clock.now)
+                    outcomes, error = self.attempt(second, name="run2", issue_number=301, target=SECOND)
+                    self.assertIsNone(error)
+                    self.assertEqual(outcomes, [SECOND])
+                    self.assertEqual(json.loads((self.jobs / SECOND / "job.json").read_text())["nomination"],
+                                     {"key": second.key, "digest": second.digest})
 
     # ---- the tracer -------------------------------------------------------
 
