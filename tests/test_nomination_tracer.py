@@ -5,6 +5,7 @@ this path is reachable only through tests/nomination_fixtures.py. It proves the
 contract against fakes; it is NOT a usable production nomination path (P8-D1).
 """
 
+import ast
 import contextlib
 import dataclasses
 import io
@@ -19,17 +20,23 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from nomination_fixtures import (FIXTURE_EPOCH, REPOSITORY, FixtureClock, FixtureLimits, FakeProvider, CheckoutMixin,
-                                 creation_lock, fixture_nomination, install_spies, make_store, tree_digest,
-                                 offline_effect_guard)
+from nomination_fixtures import (FIXTURE_EPOCH, REPOSITORY, ROOT, FixtureClock, FixtureLimits, FakePermissionReader,
+                                 FakeProvider, CheckoutMixin, bound_job, creation_lock, fixture_allowlist_check,
+                                 fixture_nomination, install_spies, make_store, tree_digest, offline_effect_guard)
+import _controller_claim
 import _effect_checkpoint
+import _nominated_runner
 import _nomination_store
+from _effect_checkpoint import bind_digest, effect_name
+from _effect_fence import AttemptRegistry, FenceError
 from _intake_admission import publication
+from _nominated_grant import STEPS
 from _nominated_runner import cancel_admission
+from _nomination_authority import NominationAuthority
 from _nomination_store import (ADMITTED, ADMITTED_UNPUBLISHED, IGNORED_DUPLICATE, QUEUED, Limits,
                                LimitsError, NominationBindingError, NominationStore, NominationStoreError,
                                nomination_binding)
-from _validation_state import ValidationError, read_run
+from _validation_state import ORDINARY, ValidationError, read_run
 
 LEGACY_KEYS = {"id", "issue", "title", "issue_url", "pr", "pr_url", "branch", "worktree", "stage", "round",
                "round_limit", "intake", "agents", "model_policy", "gate", "reviews", "cost_usd", "started",
@@ -187,6 +194,248 @@ class NominationTracerTests(CheckoutMixin, unittest.TestCase):
                     self.assertEqual(outcomes, [SECOND])
                     self.assertEqual(json.loads((self.jobs / SECOND / "job.json").read_text())["nomination"],
                                      {"key": second.key, "digest": second.digest})
+
+    def checkout_with_gate(self):
+        """A fresh checkout with its own configured store (one per independent case)."""
+        self.make_checkout()
+        _nomination_store.reset_gate()
+        return self.configure_gate(self.clock)
+
+    def refused_legacy_create(self, number):
+        with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+            self.legacy_create(number)
+        self.assertIn(f"issue #{number} already has job", errors.getvalue())
+
+    def job_folders(self):
+        return sorted(path.name for path in self.jobs.iterdir() if not path.name.startswith("."))
+
+    def test_gap_o01_existing_job_refusal_is_kept(self):
+        """Every existing-job refusal that stays after Phase 08.1. The `job retry` case is a WEAKER PIN: it shows
+        that retry of an admitted job is refused at the controller binding. It does not exercise cmd_retry's own
+        guard or the cmd_create retry_of exemption with a marked job, because no legal admitted state reaches them."""
+        calls = install_spies(self)
+
+        def ignored(nomination, store):
+            """The nomination is recorded IGNORED_DUPLICATE: no second job, no holds, no publish."""
+            calls.update(publish=0, holds=0)
+            before = (self.job_folders(), tree_digest(self.jobs))
+            outcomes, error = self.attempt(nomination, name=f"dup{nomination.comment_id}", issue_number=301,
+                                           target=SECOND)
+            self.assertEqual(outcomes, [IGNORED_DUPLICATE])
+            self.assertIsInstance(error, ValidationError)
+            self.assertEqual((calls["publish"], calls["holds"]), (0, 0))
+            self.assertEqual((self.job_folders(), tree_digest(self.jobs)), before)
+            self.assertEqual(store.read_record(nomination.key)["disposition"], IGNORED_DUPLICATE)
+
+        def marked_job():
+            nomination = fixture_nomination(5001, created_at=self.clock.now)
+            outcomes, error = self.attempt(nomination, name="run1", issue_number=301, target=TARGET)
+            self.assertEqual((outcomes, error), ([TARGET], None))
+            return nomination
+
+        with self.subTest("legacy create refuses a same-issue legacy job, active or finished"):
+            self.checkout_with_gate()
+            self.assertEqual(self.legacy_create(401), "001-legacy-fixture")
+            self.refused_legacy_create(401)
+            job_file = self.jobs / "001-legacy-fixture" / "job.json"
+            job_file.write_text(json.dumps({**json.loads(job_file.read_text()), "stage": "merged"}))
+            self.refused_legacy_create(401)
+            self.assertEqual(self.job_folders(), ["001-legacy-fixture"])
+        with self.subTest("legacy create refuses a finished nomination-bound job"):
+            self.checkout_with_gate()
+            marked_job()
+            state = self.directory / "run1.json"
+            cancel_admission(state, self.root, self.cancel_approval(state, TARGET))
+            self.refused_legacy_create(301)
+            self.assertEqual(self.job_folders(), [TARGET])
+        with self.subTest("a nomination against an active job"):
+            store = self.checkout_with_gate()
+            marked_job()
+            ignored(fixture_nomination(5002), store)
+        with self.subTest("a nomination against a finished job without the marker"):
+            store = self.checkout_with_gate()
+            self.assertEqual(self.legacy_create(301), "001-legacy-fixture")
+            job_file = self.jobs / "001-legacy-fixture" / "job.json"
+            job_file.write_text(json.dumps({**json.loads(job_file.read_text()), "stage": "merged"}))
+            ignored(fixture_nomination(5001), store)
+        with self.subTest("a nomination against an unacknowledged cancellation, then the exact retry"):
+            store = self.checkout_with_gate()
+            first = marked_job()
+            state = self.directory / "run1.json"
+            approval = self.cancel_approval(state, TARGET)
+            folder = self.jobs / TARGET
+            directory = folder.stat()
+            sync = os.fsync
+
+            def fail_after_cancel_replace(fd):
+                metadata = os.fstat(fd)
+                if ((metadata.st_dev, metadata.st_ino) == (directory.st_dev, directory.st_ino)
+                        and json.loads((folder / "job.json").read_text())["stage"] == "cancelled"):
+                    raise OSError("simulated cancellation directory sync failure")
+                sync(fd)
+
+            with patch.object(os, "fsync", side_effect=fail_after_cancel_replace):
+                with self.assertRaisesRegex(ValidationError, "local intake job operation refused"):
+                    cancel_admission(state, self.root, approval)
+            self.assertEqual(json.loads((folder / "job.json").read_text())["stage"], "cancelled")
+            ignored(fixture_nomination(5002), store)
+            self.assertIsNone(store.read_record(first.key)["terminal_at"])
+            self.assertEqual(cancel_admission(state, self.root, approval)["status"], "CANCELLED")
+            self.assertEqual(store.read_record(first.key)["terminal_at"], self.clock.now)
+            outcomes, error = self.attempt(fixture_nomination(5003), name="run3", issue_number=301, target=SECOND)
+            self.assertEqual((outcomes, error), ([SECOND], None))
+        with self.subTest("job retry on an admitted job is refused at the controller binding (WEAKER PIN)"):
+            self.checkout_with_gate()
+            marked_job()
+            job_file = self.jobs / TARGET / "job.json"
+            before = (job_file.read_bytes(), self.job_folders(), tree_digest(self.jobs))
+            self.assertEqual(json.loads(before[0])["stage"], "accepted")
+            namespace = runpy.run_path(str(self.root / "factory" / "bin" / "job"))
+            try:
+                with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+                    namespace["main"](["retry", TARGET])
+            finally:
+                namespace["close_intake_locks"]()
+            self.assertIn("guarded child action binding is unavailable", errors.getvalue())
+            self.assertEqual((job_file.read_bytes(), self.job_folders(), tree_digest(self.jobs)), before)
+
+    def test_gap_o02_retention_starts_only_after_a_durable_terminal_save(self):
+        deferred = "job: nomination retention start is deferred to the next admission\n"
+
+        def admitted():
+            store = self.checkout_with_gate()
+            nomination = fixture_nomination(5001, created_at=self.clock.now)
+            outcomes, error = self.attempt(nomination, name="run1", issue_number=301, target=TARGET)
+            self.assertEqual((outcomes, error), ([TARGET], None))
+            return store, nomination
+
+        with self.subTest("non-terminal saves start no retention"):
+            store, nomination = admitted()
+            job_file = self.jobs / TARGET / "job.json"
+            job = json.loads(job_file.read_text())
+            namespace = runpy.run_path(str(self.root / "factory" / "bin" / "job"))
+            with patch.object(NominationStore, "mark_job_terminal") as mark:
+                # "needs-human" is a synthetic save: it is not a legal stage for an admitted job.
+                for stage, effect in (("accepted", "not-started"), ("approve", "started"),
+                                      ("needs-human", "started")):
+                    job.update(stage=stage, admission={**job["admission"], "effect": effect})
+                    namespace["save"](job)
+                    self.assertEqual(json.loads(job_file.read_text())["stage"], stage)
+                    self.assertIsNone(store.read_record(nomination.key)["terminal_at"])
+            mark.assert_not_called()
+        with self.subTest("a durable save that fails marks nothing"):
+            store, nomination = admitted()
+            replace = os.replace
+
+            def failing(source, target, **kwargs):
+                if target == "job.json":
+                    raise OSError("simulated job state replace failure")
+                return replace(source, target, **kwargs)
+
+            with patch.object(os, "replace", failing):
+                with self.assertRaisesRegex(Exception, "cannot persist operation confirmation"):
+                    self.factory_merge("cmd_record_verified_merge")
+            self.assertEqual(json.loads((self.jobs / TARGET / "job.json").read_text())["stage"], "approve")
+            self.assertIsNone(store.read_record(nomination.key)["terminal_at"])
+        with self.subTest("a failed mark leaves the job completed; a later admission marks it"):
+            store, nomination = admitted()
+            with patch.object(NominationStore, "mark_job_terminal", side_effect=OSError("simulated")), \
+                    contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.factory_merge("cmd_record_verified_merge")
+            self.assertEqual(json.loads((self.jobs / TARGET / "job.json").read_text())["stage"], "merged")
+            self.assertEqual(errors.getvalue(), deferred)
+            self.assertIsNone(store.read_record(nomination.key)["terminal_at"])
+            self.clock.advance(11)
+            other = fixture_nomination(5002, issue=302, created_at=self.clock.now)
+            outcomes, error = self.attempt(other, name="run2", issue_number=302, target=SECOND)
+            self.assertEqual((outcomes, error), ([SECOND], None))
+            self.assertEqual(store.read_record(nomination.key)["terminal_at"], self.clock.now)
+        with self.subTest("a job without the marker never reaches the store"):
+            self.checkout_with_gate()
+            legacy = {"id": "001-legacy-fixture", "stage": "merged", "issue": 401, "pipeline": "nominated"}
+            (self.jobs / legacy["id"]).mkdir(parents=True)
+            namespace = runpy.run_path(str(self.root / "factory" / "bin" / "job"))
+            with patch.object(_nomination_store, "gate_store") as gate, \
+                    patch.object(NominationStore, "mark_job_terminal") as mark, \
+                    contextlib.redirect_stderr(io.StringIO()) as errors:
+                namespace["save_durable"](dict(legacy), "confirmation")
+                namespace["settle_nomination"](dict(legacy))
+            gate.assert_not_called()
+            mark.assert_not_called()
+            self.assertEqual(errors.getvalue(), "")
+        with self.subTest("only the reviewed functions set a terminal stage"):
+            path = ROOT / "factory" / "bin" / "job"
+            terminal = runpy.run_path(str(path))["TERMINAL"]
+            found = set()
+            for function in (n for n in ast.walk(ast.parse(path.read_text())) if isinstance(n, ast.FunctionDef)):
+                for node in ast.walk(function):
+                    values = []
+                    if isinstance(node, ast.Assign):
+                        values = [node.value for target in node.targets if isinstance(target, ast.Subscript)
+                                  and isinstance(target.slice, ast.Constant) and target.slice.value == "stage"]
+                    elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                          and node.func.attr == "update"):
+                        values = [keyword.value for keyword in node.keywords if keyword.arg == "stage"]
+                    elif isinstance(node, ast.Dict):
+                        values = [value for key, value in zip(node.keys, node.values)
+                                  if isinstance(key, ast.Constant) and key.value == "stage"]
+                    if any(not (isinstance(value, ast.Constant) and value.value not in terminal) for value in values):
+                        found.add(function.name)
+            self.assertEqual(found, {"advance", "cancel_intake", "cmd_merge_nominated", "cmd_record_verified_merge"})
+
+    def test_gap_o02_a_pruned_record_fails_closed_for_later_ledger_writes(self):
+        """Pins intended behaviour (O-21); Phase 08.1 changes no retention code for it."""
+        store = self.plain_store()
+        provider = FakeProvider()
+        nomination = fixture_nomination(5001, provider=provider)
+        job = bound_job(store, self.lock_path, nomination)
+        self.addCleanup(_controller_claim.reset_claim)
+        authority = NominationAuthority(store, provider, FakePermissionReader("write"), fixture_allowlist_check)
+        recorded = {"merge_pr": 12, "head": HEAD, "merge_method": "merge"}
+        effect = effect_name("merge", bind_digest("merge", job["id"], {
+            "pr": 12, "head": HEAD, "repository": "o/r", "method": "merge"}))
+        authority.begin_effect(job, effect, revision=authority.load(job)["revision"])
+        registry = AttemptRegistry(self.directory, genesis_id=store.verified_genesis_id())
+        identity = registry.issue(job, "launch-a")
+        # Positive control, before pruning: the ledger writes work and create the observation and quarantine files.
+        _nominated_runner._record_merge_ledger(job, "o/r", recorded, False)
+        self.assertEqual(registry.submit_result(job, "not-issued", {"n": 1}, authority=authority,
+                                                clock=self.clock)["status"], "quarantined")
+        with creation_lock(self.lock_path) as handle:
+            self.assertEqual(store.mark_job_terminal(job["id"], creation_lock=handle), 1)
+
+        def maintain():
+            with creation_lock(self.lock_path) as handle:
+                store.maintain(creation_lock=handle)
+
+        self.clock.advance(FixtureLimits.retention_seconds + 1)
+        maintain()
+        self.assertTrue(store.read_record(nomination.key)["tombstone"])
+        self.assertEqual(nomination_binding(job)["disposition"], ADMITTED)  # a tombstone still binds
+        self.clock.advance(FixtureLimits.window_seconds + FixtureLimits.skew_margin_seconds
+                           - FixtureLimits.retention_seconds)
+        maintain()
+        self.assertIsNone(store.read_record(nomination.key))
+        with self.assertRaises(NominationBindingError) as unbound:
+            nomination_binding(job)
+        self.assertEqual(unbound.exception.category, "record unavailable")
+        names = [f"a-{job['id']}.json"], [f"o-{job['id']}.json", f"q-{job['id']}.json"]
+        for folder, expected in zip(("authority", "fence"), names):
+            for name in expected:
+                self.assertTrue((self.directory / folder / name).is_file())
+        before = [tree_digest(self.directory / folder) for folder in ("authority", "fence")]
+        with self.assertRaises(ValidationError) as refused:
+            _nominated_runner._record_merge_ledger(job, "o/r", recorded, True)
+        self.assertIn("do not replay", str(refused.exception))
+        with self.assertRaises(FenceError):
+            registry.submit_result(job, identity, {"n": 2}, authority=authority, clock=self.clock)
+        self.assertEqual([tree_digest(self.directory / folder) for folder in ("authority", "fence")], before)
+        # Late-merge recovery is not reachable today for a nomination-bound job: it runs for "success" runs only.
+        action = {"operation": "merge", "authority": {"grant": "a" * 64}}
+        run = {"scenario": ORDINARY, "cursor": STEPS["success"].index("merge"), "status": "RUNNING",
+               "active": action, "history": []}
+        self.assertIsNone(_nominated_runner._interrupted_merge(run))
+        self.assertIs(_nominated_runner._interrupted_merge({**run, "scenario": "success"}), action)  # control
 
     # ---- the tracer -------------------------------------------------------
 

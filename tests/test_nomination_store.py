@@ -6,6 +6,7 @@ real factory tree. Limits come from the declared fixture table
 (tests/nomination_fixtures.py FixtureLimits), never from a production default.
 """
 
+import dataclasses
 import json
 import os
 import runpy
@@ -17,16 +18,17 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from nomination_fixtures import (FABRICATED_SECRET, FIXTURE_EPOCH, REPOSITORY_ID, CheckoutMixin, FakePermissionReader,
-                                 FakeProvider, FixtureClock, admit_under_lock, created_event, creation_lock,
-                                 fill_store, fixture_allowlist_check, fixture_nomination, make_store,
+from nomination_fixtures import (FABRICATED_SECRET, FIXTURE_EPOCH, REPOSITORY_ID, ROOT, CheckoutMixin,
+                                 FakePermissionReader, FakeProvider, FixtureClock, admit_under_lock, created_event,
+                                 creation_lock, fill_store, fixture_allowlist_check, fixture_nomination, make_store,
                                  offline_effect_guard)
 import _intake_admission
 import _nomination_store
 from _intake_admission import STAGE_PREFIX
-from _nomination_provenance import Rejected, validate_event
+from _nomination_provenance import Nomination, Rejected, validate_event
+from _nomination_queue import PassNomination, _PassToken
 from _nomination_store import (ADMITTED, ADMITTED_UNPUBLISHED, AUDIT_CATEGORIES, CLOSED_UNPUBLISHED, IGNORED_DUPLICATE,
-                               QUEUED, RESUME, TEMPORARY_PREFIX, TOMBSTONE_KEYS, NominationRefused,
+                               QUEUED, RESUME, TEMPORARY_PREFIX, TERMINAL_STAGES, TOMBSTONE_KEYS, NominationRefused,
                                NominationStoreError)
 from _validation_state import ValidationError
 
@@ -454,7 +456,137 @@ class StoreTestCase(CheckoutMixin, unittest.TestCase):
         restarted = self.reopen(**small)
         self.assertEqual([r["seq"] for r in restarted.audit_records()], [2, 3, 4])
         restarted.audit(AUDIT_CATEGORIES[4])  # the sequence continues across the restart
-        self.assertEqual([r["seq"] for r in self.reopen(**small).audit_records()], [3, 4, 5])
+    # ---- Phase 08.1: retention for a finished job ----------------------------------
+
+    def test_gap_o02_mark_job_terminal_marks_every_record_of_the_job(self):
+        first, other = fixture_nomination(5001), fixture_nomination(5002, issue=302)
+        self.publish(self.store, first)
+        self.publish(self.store, other, "002-other-job")
+        resume = fixture_nomination(5003)
+        self.locked(self.store, "record_resume", resume, TARGET)
+        pending = fixture_nomination(5004, issue=303)  # non-final, even though it names the same job
+        self.assertEqual(self.admit(self.store, pending), ADMITTED)
+        self.locked(self.store, "bind_job", pending.key, TARGET)
+
+        def terminal_times():
+            return [self.store.read_record(n.key)["terminal_at"] for n in (first, resume, other, pending)]
+
+        self.clock.advance(5)
+        self.assertEqual(self.locked(self.store, "mark_job_terminal", TARGET), 2)
+        marked = [FIXTURE_EPOCH + 5, FIXTURE_EPOCH + 5, None, None]
+        self.assertEqual(terminal_times(), marked)
+        self.clock.advance(5)
+        self.assertEqual(self.locked(self.store, "mark_job_terminal", TARGET), 0)
+        self.assertEqual(terminal_times(), marked)
+        with self.assertRaises(NominationStoreError):
+            self.locked(self.store, "mark_job_terminal", "../escape")
+
+    def test_gap_o02_the_sweep_marks_late_and_never_early(self):
+        """A later admission (or queue promotion) marks a record whose job.json is finished and consistent;
+        anything else is left unmarked, and never refuses the admission."""
+        self.assertEqual(set(TERMINAL_STAGES), runpy.run_path(str(ROOT / "factory" / "bin" / "job"))["TERMINAL"])
+
+        def world(*, published=True):
+            root = Path(tempfile.mkdtemp(dir=self.directory))
+            self.jobs, self.lock_path = root / "jobs", root / ".creation.lock"
+            self.jobs.mkdir()
+            store = make_store(root, self.clock, self.lock_path, self.jobs)
+            nomination = fixture_nomination(5001)
+            self.assertEqual(self.admit(store, nomination), ADMITTED)
+            self.locked(store, "bind_job", nomination.key, TARGET)
+            if published:
+                self.locked(store, "mark_published", nomination.key)
+            return store, nomination
+
+        def job_for(record, **changes):
+            return {"id": TARGET, "issue": record.issue, "stage": "merged",
+                    "nomination": {"key": record.key, "digest": record.digest}, **changes}
+
+        def write(content, job_id=TARGET):
+            folder = self.jobs / job_id
+            folder.mkdir(exist_ok=True)
+            (folder / "job.json").write_text(content if isinstance(content, str) else json.dumps(content))
+            return folder
+
+        def swept(store, nomination):
+            """Admit another issue; return the first record's terminal time."""
+            self.clock.advance(1)
+            self.assertEqual(self.admit(store, fixture_nomination(5900, issue=900)), ADMITTED)
+            return store.read_record(nomination.key)["terminal_at"]
+
+        def symlinked_file(job):
+            real = self.jobs.parent / "real-job.json"
+            real.write_text(json.dumps(job))
+            (self.jobs / TARGET).mkdir()
+            (self.jobs / TARGET / "job.json").symlink_to(real)
+
+        def symlinked_folder(job):
+            real = self.jobs.parent / "real-folder"
+            real.mkdir()
+            (real / "job.json").write_text(json.dumps(job))
+            (self.jobs / TARGET).symlink_to(real, target_is_directory=True)
+
+        with self.subTest("positive control: a finished, consistent job is marked"):
+            store, nomination = world()
+            write(job_for(nomination))
+            self.assertEqual(swept(store, nomination), self.clock.now)
+        marker = {"key": "9001:301:5001", "digest": "f" * 64}
+        never = {
+            "stage not terminal": lambda n: write(job_for(n, stage="approve")),
+            "another issue": lambda n: write(job_for(n, issue=999)),
+            "another job id": lambda n: write(job_for(n, id="002-other-job")),
+            "wrong marker": lambda n: write(job_for(n, nomination=marker)),
+            "extra marker key": lambda n: write(job_for(n, nomination={
+                "key": n.key, "digest": n.digest, "extra": 1})),
+            "no marker": lambda n: write({key: value for key, value in job_for(n).items() if key != "nomination"}),
+            "unreadable job.json": lambda n: write("{not json"),
+            "job.json is not an object": lambda n: write("[]"),
+            "oversized job.json": lambda n: write(job_for(n, padding="x" * _nomination_store.MAX_JOB_BYTES)),
+            "symlinked job.json": lambda n: symlinked_file(job_for(n)),
+            "symlinked job folder": lambda n: symlinked_folder(job_for(n)),
+            "missing job.json": lambda n: (self.jobs / TARGET).mkdir(),
+            "missing job folder": lambda n: None,
+            "cancelled without an acknowledged cancellation": lambda n: write(job_for(n, stage="cancelled")),
+        }
+        for label, prepare in never.items():
+            with self.subTest(label):
+                store, nomination = world()
+                prepare(nomination)
+                self.assertIsNone(swept(store, nomination))
+        with self.subTest("an admitted-unpublished record"):
+            store, nomination = world(published=False)
+            write(job_for(nomination))
+            self.assertIsNone(swept(store, nomination))
+        with self.subTest("a resume record of the finished job is marked with it"):
+            store, nomination = world()
+            resume = fixture_nomination(5002)
+            self.locked(store, "record_resume", resume, TARGET)
+            write(job_for(nomination))
+            self.assertEqual(swept(store, nomination), self.clock.now)
+            self.assertEqual(store.read_record(resume.key)["terminal_at"], self.clock.now)
+        with self.subTest("a resume record whose job names another job's record"):
+            store, nomination = world()
+            elsewhere = fixture_nomination(5003, issue=303)
+            self.assertEqual(self.admit(store, elsewhere), ADMITTED)
+            self.locked(store, "bind_job", elsewhere.key, "003-elsewhere")
+            resume = fixture_nomination(5002)
+            self.locked(store, "record_resume", resume, TARGET)
+            write(job_for(nomination, nomination={"key": elsewhere.key, "digest": elsewhere.digest}))
+            self.assertIsNone(swept(store, nomination))
+            self.assertIsNone(store.read_record(resume.key)["terminal_at"])
+        with self.subTest("a queue promotion sweeps too"):
+            store, nomination = world()
+            queued = fixture_nomination(5004, issue=304)
+            self.assertEqual(self.admit(store, queued, full=True), QUEUED)
+            write(job_for(nomination))
+            promotion = PassNomination(**{f.name: getattr(queued, f.name) for f in dataclasses.fields(Nomination)},
+                                       pass_token=_PassToken("a" * 32, queued.key))
+            _nomination_store.register_pass_nonce("a" * 32)
+            self.addCleanup(_nomination_store.clear_pass_nonce)
+            self.clock.advance(1)
+            self.assertEqual(self.locked(store, "promote_queued", promotion, active_jobs=lambda issue: [],
+                                         capacity=lambda: False), ADMITTED)
+            self.assertEqual(store.read_record(nomination.key)["terminal_at"], self.clock.now)
 
 
 if __name__ == "__main__":

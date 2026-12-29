@@ -20,6 +20,7 @@ import re
 import stat
 from pathlib import Path
 
+from _intake_admission import publication
 from _nomination_provenance import CATEGORIES, bound_digest
 from _validation_state import GENESIS_ID, ValidationError, open_directory, read_regular, write_private
 
@@ -568,7 +569,7 @@ class NominationStore:
         now = self._now()
         self._check_window(nomination, now)
         with open_directory(self.directory) as directory:
-            entries = self._maintain(directory, self._entries(directory), now)
+            entries = self._maintain(directory, self._sweep(directory, self._entries(directory), now), now)
             if nomination.key in entries:
                 return IGNORED_DUPLICATE
             same_issue = any(e["repository_id"] == nomination.repository_id and e["issue"] == nomination.issue
@@ -710,7 +711,7 @@ class NominationStore:
         self._require_lock(creation_lock)
         now = self._now()
         with open_directory(self.directory) as directory:
-            record = self._entries(directory).get(nomination.key)
+            record = self._sweep(directory, self._entries(directory), now).get(nomination.key)
             if (record is None or record["tombstone"] or record["disposition"] != QUEUED
                     or record["digest"] != nomination.digest):
                 raise NominationStoreError("nomination record is not queued")
@@ -760,6 +761,39 @@ class NominationStore:
                 os.close(lock)
 
     # ---- expiry, pruning and reconcile ---------------------------------------
+
+    def _sweep(self, directory, entries, now):
+        """Start retention for records whose job is confirmed finished but were never marked (a mark missed by
+        `job`). Anything that cannot be read or does not match is skipped: retention starts late, never early."""
+        for key, record in list(entries.items()):
+            if (record["tombstone"] or record["terminal_at"] is not None or record["job_id"] is None
+                    or record["disposition"] not in (ADMITTED, RESUME) or not self._job_finished(record, entries)):
+                continue
+            entries[key] = {**record, "terminal_at": now}
+            self._write(directory, entries[key])
+        return entries
+
+    def _job_finished(self, record, entries):
+        """True only when job.json (read with no symlink following, regular and bounded) has this record's job
+        id and issue, a terminal stage and a consistent marker: an ADMITTED record's own key and digest; for a
+        RESUME record a marker that names a record of the same job. A cancellation must be acknowledged."""
+        try:
+            with open_directory(self.jobs_dir) as jobs:
+                folder = os.open(record["job_id"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=jobs)
+                try:
+                    job = json.loads(read_regular(folder, "job.json", MAX_JOB_BYTES))
+                finally:
+                    os.close(folder)
+            marker = job["nomination"]
+            original = record if record["disposition"] == ADMITTED else entries.get(marker["key"])
+            if not (job["id"] == record["job_id"] and job["issue"] == record["issue"]
+                    and job["stage"] in TERMINAL_STAGES and original is not None
+                    and original["job_id"] == record["job_id"]
+                    and marker == {"key": original["key"], "digest": original["digest"]}):
+                return False
+            return job["stage"] != "cancelled" or publication(self.jobs_dir, job)["effect"] == "cancelled"
+        except (OSError, ValueError, KeyError, TypeError, ValidationError):
+            return False
 
     def _maintain(self, directory, entries, now):
         """Expire terminal full records into minimal tombstones after retention,
