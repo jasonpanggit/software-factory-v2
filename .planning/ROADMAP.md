@@ -37,7 +37,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 7: Design & Readiness** - Complete 2026-12-28: reviewable v0.3 design, Spec Kit specification and tasks, and a readiness proposal; maintainer accepted P-01 to P-07; P-08 (allowlist identity) open. No implementation or live activity.
 - [~] **Phase 8: Offline Intake and Controller-Safety Slice** - EXECUTED WITH OPEN ITEMS 2026-12-28 (not verified; two independent code reviews returned REVISE; see 08-OPEN-ITEMS.md). Offline, fixture-based implementation and verification of the local slice of durable nomination and single-controller safety; requires explicit Gate A after plan review.
 - [~] **Phase 08.1: Nomination Lifecycle and Controller-Safety Gap Closure** - EXECUTED, NOT VERIFIED (2026-12-29, Gate A). Closes eight Phase 8 open items (O-01, O-02, O-07, O-09, O-14, O-15, O-16, O-18), each only within the limits in 08-OPEN-ITEMS.md, offline against fakes. INTAKE-01 and HOST-02 stay unmet.
-- [ ] **Phase 08.2: Operator-Run Nomination Path and Dashboard View** - PLANNED (reduced slice), awaiting Gate A. One operator command binds one issue's `/factory run` comment into the existing grant and job, the runner re-checks it before each effectful action, and the dashboard shows nominator, comment and "pause protection: unavailable". Offline against fakes; INTAKE-01 and HOST-02 stay unmet.
+- [ ] **Phase 08.2: Operator-Run Nomination Path and Dashboard View** - IN EXECUTION (reduced slice; Gate A granted 2026-12-29; plan 1 of 2 executed, not verified). One operator command binds one issue's `/factory run` comment into the existing grant and job, the runner re-checks it before each effectful action, and the dashboard shows nominator, comment and "pause protection: unavailable". Offline against fakes; INTAKE-01 and HOST-02 stay unmet.
 - [ ] **Phase 9: Optional Controlled Live Proof** - Conditional. One separately authorized live scenario under an exact Gate B; otherwise recorded BLOCKED, SKIP, or UNKNOWN.
 
 ## v0.1 — Local Factory Proof (Phase Details)
@@ -255,7 +255,7 @@ Plans:
 
 Plans:
 **Wave 1**
-- [ ] 08.2-01-PLAN.md — Tracer: comment to admitted job to dashboard against a fake gh, then fail-closed binding cases
+- [x] 08.2-01-PLAN.md — Tracer: comment to admitted job to dashboard against a fake gh, then fail-closed binding cases
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 08.2-02-PLAN.md — Re-check of effectful actions, post-merge, tamper and pin cases, dashboard read path, runbook and open-items record
@@ -290,5 +290,5 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 7. Design & Readiness (v0.3) | 3/3 | Complete: design documents written and independently reviewed; P-01 to P-07 accepted by the maintainer, P-08 open; no product code, no gate granted | 2026-12-28 |
 | 8. Offline Intake and Controller-Safety Slice (v0.3) | 8/8 | Executed with open items 2026-12-28 (not verified): 809 tests OK (661 baseline + 148 Phase 8), legacy tests byte-identical, two independent reviews returned REVISE, 19 open items in 08-OPEN-ITEMS.md; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
 | 08.1. Nomination Lifecycle and Controller-Safety Gap Closure (v0.3) | 3/3 | Executed, not verified (2026-12-29, offline against fakes): 827 tests OK; see the "Phase 08.1 status" section of 08-OPEN-ITEMS.md; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
-| 08.2. Operator-Run Nomination Path and Dashboard View (v0.3) | 0/2 | Planned (reduced slice); awaiting a new Gate A; Gate B not granted | - |
+| 08.2. Operator-Run Nomination Path and Dashboard View (v0.3) | 1/2 | In execution (reduced slice): 08.2-01 executed 2026-12-29, offline against fakes, 841 tests OK, not reviewed; 08.2-02 not started; Gate A granted, Gate B not granted | - |
 | 9. Optional Controlled Live Proof (v0.3) | 0/0 | Not started; conditional on a separate Gate B | - |
