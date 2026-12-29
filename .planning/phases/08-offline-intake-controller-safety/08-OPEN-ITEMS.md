@@ -275,3 +275,108 @@ not for the offline suite. Recommendations are advice for the maintainer, not de
 
 Every item above names its evidence; the items derived from the reviews are marked as relayed and the probes I
 did not re-run are marked as such. O-20 to O-22 were added on 2026-12-29 during 8.1 planning.
+
+## Phase 08.1 status (recorded 2026-12-29, after plans 08.1-01 to 08.1-03)
+
+How far "closed" goes: every result below is offline, against fakes, on one macOS host, from local commits on
+`planning/v0.3-milestone`. Phase 08.1 is executed and NOT verified: no verification run and no independent code
+review of its changes is recorded, and no CI run on these commits is recorded. INTAKE-01 and HOST-02 stay unmet.
+Gate B is neither granted nor implied. By search, no code in `factory/bin` or `scripts/` calls `configure_gate` or
+constructs a `NominationStore`, so the nomination-store behavior below runs only where something configures a gate
+(today, the offline tests).
+
+Gates seen on the final code (`c72fa64`): full suite `Ran 827 tests`, `OK`, `ran 827 skipped 0` (824 after plan 02);
+the 31 test files of `0c96594` byte-identical; changed files under `factory/` and `tests/` since `4334ed5` all on
+the three plans' lists.
+
+**The terminal-state limit.** An admitted job can become terminal only as merged by the factory or cancelled before
+work starts. A started job that fails, or whose PR a person merges on GitHub, never becomes terminal and keeps
+blocking the issue (O-22). So does an interrupted `merge-nominated`.
+
+### O-01: closed for those two terminal outcomes only
+
+- Commits: `63ca07a`, `bdfafeb`.
+- Tests: `test_gap_o01_o02_fresh_nomination_after_a_terminal_job_creates_a_second_job`,
+  `test_gap_o01_existing_job_refusal_is_kept`.
+- Remains: a terminal job without the nomination marker still refuses a new nomination (`IGNORED_DUPLICATE`,
+  MD-1). The second-job claim does not hold for an issue blocked under O-20 or O-22. After a second job exists,
+  `job` commands given an issue number refuse with "multiple jobs for issue"; use the job id. The retry refusal is
+  only a weak pin: it is refused at the controller binding, so `cmd_retry`'s own guard is not exercised.
+
+### O-02: closed for those two terminal outcomes only
+
+- Commits: `63ca07a`, `bdfafeb`.
+- Tests: `test_gap_o02_a_factory_merge_starts_retention_through_the_durable_save`,
+  `test_gap_o02_retention_starts_only_after_a_durable_terminal_save`,
+  `test_gap_o02_mark_job_terminal_marks_every_record_of_the_job`,
+  `test_gap_o02_the_sweep_marks_late_and_never_early`,
+  `test_gap_o02_a_pruned_record_fails_closed_for_later_ledger_writes`.
+- Remains: retention can start late, never early in the tested cases. On the merge path it waits for the next
+  admission when no gate is configured in the process (a separate `job merge-nominated` process has none). A job
+  folder deleted by hand is never marked. A pruned record makes later ledger writes fail closed (O-21).
+
+### O-07: closed within a structural limit (not proof)
+
+- Commit: `c72fa64` (test code only; no production file changed).
+- Tests: `test_gap_o07_a_swallowed_checkpoint_refusal_is_reported`,
+  `test_gap_o07_an_unreachable_confirmation_is_reported`,
+  `test_gap_o07_a_repeated_stable_condition_is_accepted`, and the real-tree loop in
+  `test_remediation_w_d_checkpoint_must_be_on_the_unconditional_path` (a swallowing `try`, `with suppress` and an
+  early return before each confirmation, in memory, for all five registered gates).
+- Remains: the guard reads one function body by call name. It does not follow helpers or prove control flow.
+  Probed 2026-12-29, all ACCEPTED: a confirmation skipped by a conditional return; a return under `if True:`
+  between effect and confirmation; a repeated condition whose value a helper or an alias changes; a custom context
+  manager that discards the refusal.
+
+### O-09: closed on the intake recovery path
+
+- Commit: `1c55702` (`recover_intake` in `factory/bin/job` reconciles the record before `recover()`; the recovery
+  gate module does not).
+- Tests: `test_gap_o09_recover_admission_settles_the_nomination_record`,
+  `test_gap_o09_legacy_and_unconfigured_recovery_is_unchanged`.
+- Remains: a refused creation is not reconciled (O-20). A marker-less job never reaches the store. The message
+  "nomination record cannot be reconciled" does not reach the caller: `with_job_intake` replaces it with its
+  general refusal.
+
+### O-14: closed as a recheck; a check-then-write window remains
+
+- Commit: `22f7c16`.
+- Test: `test_gap_o14_a_pause_recorded_after_the_first_check_blocks_every_admission_write`.
+- Remains: a pause recorded between the recheck and the atomic replace is not seen (MD-3: no lock is held across
+  the two). Retention sweep, expiry and audit writes are not rechecked.
+
+### O-15: closed in the recovery gate; a check-then-write window remains
+
+- Commit: `890c8b5`.
+- Tests: `test_gap_o15_a_pause_recorded_around_the_resume_write_dispatches_nothing`,
+  `test_gap_o15_the_resume_write_path_has_only_the_gate_as_caller`.
+- Remains: a pause recorded after the gate's second read is not seen by the gate (the effect checkpoint still
+  refuses effects). The store's resume methods do not check the pause themselves; the caller scan is by name.
+
+### O-16: closed where the claim binding is passed
+
+- Commit: `15154b0`.
+- Tests: `test_gap_o16_reconcile_refuses_a_claim_for_another_root_or_target`,
+  `test_gap_o16_registry_epoch_use_refuses_a_claim_for_another_root_or_target`.
+- Remains: a registry built without `claim_binding` checks the root only. `spend`, `spend_epoch` and the read
+  methods use no claim and are unchanged. A future production store must pass `claim_target`, or `reconcile`
+  refuses.
+
+### O-18: closed
+
+- Commit: `890c8b5`.
+- Test: `test_gap_o18_a_counted_blocked_poll_never_passes_the_limit`.
+- Remains: shown by one deterministic interleaving of two polls in one process, not by a multi-process run.
+
+### Not fixed
+
+- O-20, O-21 and O-22 were found during 8.1 planning and are not fixed.
+- O-03, O-04, O-05, O-06, O-08, O-10, O-11, O-12, O-13, O-17, O-19, O-20, O-21 and O-22 stay OPEN and their
+  entries above are unchanged.
+
+### What Gate A for Phase 08.1 decided (maintainer, 2026-12-29, `.planning/STATE.md`)
+
+- MD-1 accepted: a finished legacy (unmarked) job is not reopened by a nomination (`IGNORED_DUPLICATE`).
+- MD-2 accepted: the shared-pause recheck is added in the recovery gate.
+- MD-3 accepted: O-14 is a recheck only; no lock is held across the write and the window remains.
+- MD-4 accepted: O-20 is left open. O-20 and O-22 are accepted as known limits of 8.1.

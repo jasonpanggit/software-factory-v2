@@ -226,13 +226,13 @@ Plans:
 
 Plans:
 **Wave 1**
-- [ ] 08.1-01-PLAN.md — Nomination job lifecycle: terminal retention, fresh same-issue nomination, intake reconciliation (O-01, O-02, O-09)
+- [x] 08.1-01-PLAN.md — Nomination job lifecycle: terminal retention, fresh same-issue nomination, intake reconciliation (O-01, O-02, O-09)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 08.1-02-PLAN.md — Shared pause at the write, claim binding in the fence, attempt cap (O-14, O-15, O-16, O-18)
+- [x] 08.1-02-PLAN.md — Shared pause at the write, claim binding in the fence, attempt cap (O-14, O-15, O-16, O-18)
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 08.1-03-PLAN.md — Call-site guard shapes and the close-out record (O-07)
+- [x] 08.1-03-PLAN.md — Call-site guard shapes and the close-out record (O-07)
 
 ### Phase 9: Optional Controlled Live Proof
 **Goal**: If separately authorized, one live scenario demonstrates the nomination and controller behavior on the real target; otherwise the result is recorded accurately as not run.
@@ -260,5 +260,5 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 6. Optional Controlled Live Proof | 2/2 | Passed (qualified) 2026-12-28: one operator-nominated live attempt (issue 31, same-Mac runner, hooks intact) completed PASS and was independently re-reviewed; verification `passed` (5/5, truth 3 qualified). HOST-01, HOST-02 and INTAKE-01 remain unaccepted | 2026-12-28 |
 | 7. Design & Readiness (v0.3) | 3/3 | Complete: design documents written and independently reviewed; P-01 to P-07 accepted by the maintainer, P-08 open; no product code, no gate granted | 2026-12-28 |
 | 8. Offline Intake and Controller-Safety Slice (v0.3) | 8/8 | Executed with open items 2026-12-28 (not verified): 809 tests OK (661 baseline + 148 Phase 8), legacy tests byte-identical, two independent reviews returned REVISE, 19 open items in 08-OPEN-ITEMS.md; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
-| 08.1. Nomination Lifecycle and Controller-Safety Gap Closure (v0.3) | 0/3 | Planned; awaiting plan review, maintainer decisions and a new Gate A | - |
+| 08.1. Nomination Lifecycle and Controller-Safety Gap Closure (v0.3) | 3/3 | Executed, not verified (2026-12-29, offline against fakes): 827 tests OK; see the "Phase 08.1 status" section of 08-OPEN-ITEMS.md; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
 | 9. Optional Controlled Live Proof (v0.3) | 0/0 | Not started; conditional on a separate Gate B | - |
