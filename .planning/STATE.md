@@ -24,10 +24,10 @@ See: .planning/PROJECT.md (updated 2026-12-21)
 
 ## Current Position
 
-Phase: 8 of 9 executed with open items (not verified); Phase 9 not started
-Plan: 8/8 for Phase 8, plus remediation rounds A, B and C
-Status: Phase 8 executed; awaiting maintainer direction on the 19 open items (08-OPEN-ITEMS.md) and on Phase 9 / Gate B
-Last activity: 2026-12-28 — Phase 8 executed under Gate A (offline local slice, local commits only, not pushed): 809 tests OK (661 baseline + 148 new), legacy tests byte-identical, two independent code reviews returned REVISE, remediation A/B/C applied, 19 open items recorded. INTAKE-01 and HOST-02 remain unmet. Gate B not granted.
+Phase: 8 and 8.1 executed, not verified; Phase 9 not started
+Plan: 8/8 for Phase 8 (plus remediation A, B, C), 3/3 for Phase 8.1
+Status: Phase 8.1 executed; open items remain in 08-OPEN-ITEMS.md; Phase 9 / Gate B await maintainer direction
+Last activity: 2026-12-29 — Phase 8.1 executed under its own Gate A (offline, local commits): 827 tests OK, legacy tests byte-identical. INTAKE-01 and HOST-02 remain unmet. Gate B not granted. Draft PR #3 holds the pre-8.1 state; 8.1 commits are not pushed.
 
 ## Gate A — Phase 8.1 (granted 2026-12-29 by the maintainer)
 

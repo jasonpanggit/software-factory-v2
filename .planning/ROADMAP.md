@@ -36,7 +36,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 7: Design & Readiness** - Complete 2026-12-28: reviewable v0.3 design, Spec Kit specification and tasks, and a readiness proposal; maintainer accepted P-01 to P-07; P-08 (allowlist identity) open. No implementation or live activity.
 - [~] **Phase 8: Offline Intake and Controller-Safety Slice** - EXECUTED WITH OPEN ITEMS 2026-12-28 (not verified; two independent code reviews returned REVISE; see 08-OPEN-ITEMS.md). Offline, fixture-based implementation and verification of the local slice of durable nomination and single-controller safety; requires explicit Gate A after plan review.
-- [ ] **Phase 08.1: Nomination Lifecycle and Controller-Safety Gap Closure** - PLANNED. Closes eight Phase 8 open items (O-01, O-02, O-07, O-09, O-14, O-15, O-16, O-18) offline against fakes; requires a NEW explicit Gate A after plan review. INTAKE-01 and HOST-02 stay unmet.
+- [~] **Phase 08.1: Nomination Lifecycle and Controller-Safety Gap Closure** - EXECUTED, NOT VERIFIED (2026-12-29, Gate A). Closes eight Phase 8 open items (O-01, O-02, O-07, O-09, O-14, O-15, O-16, O-18), each only within the limits in 08-OPEN-ITEMS.md, offline against fakes. INTAKE-01 and HOST-02 stay unmet.
 - [ ] **Phase 9: Optional Controlled Live Proof** - Conditional. One separately authorized live scenario under an exact Gate B; otherwise recorded BLOCKED, SKIP, or UNKNOWN.
 
 ## v0.1 — Local Factory Proof (Phase Details)
@@ -221,8 +221,8 @@ Plans:
   5. The call-site guard reports a swallowed checkpoint refusal and an unreachable confirmation, and accepts a repeated identical condition.
   6. The full offline suite passes with the exact expected test count and no skips.
 **Out of scope (stay open)**: O-03, O-04, O-05, O-06, O-08, O-10, O-11, O-12, O-13, O-17 (CI evidence recorded only), O-19, and O-20, O-21, O-22 (found during 8.1 planning); Phase 9; Gate B; HOST-01; any cross-host claim.
-**Proposed maintainer decisions (await Gate A)**: MD-1 a legacy terminal job still blocks (IGNORED_DUPLICATE); MD-2 add the recovery-gate pause recheck; MD-3 recheck only for O-14; MD-4 leave the refusal window open as O-20.
-**Plans**: 3 plans, strictly ordered, not yet executed
+**Maintainer decisions (accepted with Gate A, 2026-12-29)**: MD-1 a legacy terminal job still blocks (IGNORED_DUPLICATE); MD-2 add the recovery-gate pause recheck; MD-3 recheck only for O-14; MD-4 leave the refusal window open as O-20.
+**Plans**: 3 plans, strictly ordered, all executed
 
 Plans:
 **Wave 1**
