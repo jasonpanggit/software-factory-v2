@@ -198,6 +198,39 @@ class NominationTracerTests(CheckoutMixin, unittest.TestCase):
                     self.assertEqual(json.loads((self.jobs / SECOND / "job.json").read_text())["nomination"],
                                      {"key": second.key, "digest": second.digest})
 
+    def test_review_b1_a_terminal_state_not_confirmed_durable_finishes_nothing(self):
+        """The directory sync AFTER os.replace fails: job.json already reads "merged", but nothing may treat the
+        job as finished until a sync of the file and its directory succeeds."""
+        store = self.checkout_with_gate()
+        nomination = fixture_nomination(5001, created_at=self.clock.now)
+        outcomes, error = self.attempt(nomination, name="run1", issue_number=301, target=TARGET)
+        self.assertEqual((outcomes, error), ([TARGET], None))
+        folder = self.jobs / TARGET
+        directory = folder.stat()
+        sync = os.fsync
+
+        def fail_after_replace(fd):
+            metadata = os.fstat(fd)
+            if ((metadata.st_dev, metadata.st_ino) == (directory.st_dev, directory.st_ino)
+                    and json.loads((folder / "job.json").read_text())["stage"] == "merged"):
+                raise OSError("simulated directory sync failure after the replace")
+            sync(fd)
+
+        self.clock.advance(7)
+        with patch.object(os, "fsync", side_effect=fail_after_replace):
+            with self.assertRaisesRegex(Exception, "cannot persist operation confirmation"):
+                self.factory_merge("cmd_record_verified_merge")
+            self.assertEqual(json.loads((folder / "job.json").read_text())["stage"], "merged")  # visible
+            second = fixture_nomination(5002, created_at=self.clock.now)
+            outcomes, _ = self.attempt(second, name="run2", issue_number=301, target=SECOND)
+            self.assertIsNone(store.read_record(nomination.key)["terminal_at"])  # no retention
+            self.assertEqual((outcomes, self.job_folders()), ([IGNORED_DUPLICATE], [TARGET]))  # no second job
+        self.clock.advance(3)
+        third = fixture_nomination(5003, created_at=self.clock.now)
+        outcomes, error = self.attempt(third, name="run3", issue_number=301, target=SECOND)
+        self.assertEqual((outcomes, error), ([SECOND], None))  # a later successful sync confirms the state
+        self.assertEqual(store.read_record(nomination.key)["terminal_at"], self.clock.now)
+
     def checkout_with_gate(self):
         """A fresh checkout with its own configured store (one per independent case)."""
         self.make_checkout()

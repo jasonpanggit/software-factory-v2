@@ -163,6 +163,30 @@ def _int(value):
     return type(value) is int and value > 0
 
 
+def read_durable_job(jobs_dir, job_id):
+    """job.json of one job, read only after a sync of the file and of its directory succeeded, with no symlink
+    following and a size bound. A save whose directory sync failed after the replace leaves a visible job.json
+    that nothing may treat as finished until this succeeds. Raises OSError, ValueError or ValidationError."""
+    with open_directory(jobs_dir) as jobs:
+        folder = os.open(job_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=jobs)
+        try:
+            fd = os.open("job.json", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=folder)
+            try:
+                synced = os.fstat(fd)
+                os.fsync(fd)
+                os.fsync(folder)
+                job = json.loads(read_regular(folder, "job.json", MAX_JOB_BYTES))
+                current = os.stat("job.json", dir_fd=folder, follow_symlinks=False)
+                if (synced.st_dev, synced.st_ino, synced.st_size, synced.st_mtime_ns) != (
+                        current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns):
+                    raise OSError("job state changed while it was confirmed")
+            finally:
+                os.close(fd)
+        finally:
+            os.close(folder)
+    return job
+
+
 def _valid_record(record, name):
     if not isinstance(record, dict) or record.get("tombstone") not in (True, False):
         return False
@@ -787,16 +811,11 @@ class NominationStore:
         return entries
 
     def _job_finished(self, record, entries):
-        """True only when job.json (read with no symlink following, regular and bounded) has this record's job
+        """True only when job.json (confirmed durable: read_durable_job) has this record's job
         id and issue, a terminal stage and a consistent marker: an ADMITTED record's own key and digest; for a
         RESUME record a marker that names a record of the same job. A cancellation must be acknowledged."""
         try:
-            with open_directory(self.jobs_dir) as jobs:
-                folder = os.open(record["job_id"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=jobs)
-                try:
-                    job = json.loads(read_regular(folder, "job.json", MAX_JOB_BYTES))
-                finally:
-                    os.close(folder)
+            job = read_durable_job(self.jobs_dir, record["job_id"])
             marker = job["nomination"]
             original = record if record["disposition"] == ADMITTED else entries.get(marker["key"])
             if not (job["id"] == record["job_id"] and job["issue"] == record["issue"]

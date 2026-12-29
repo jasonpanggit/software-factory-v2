@@ -973,14 +973,16 @@ def creation_issue(number, nominated):
 def blocks_new_nomination(job):
     """True unless this job is finished AND nomination-bound, so a later nomination for its issue may create
     another job. A finished job without the marker still blocks (MD-1), and so does a cancellation that is
-    not acknowledged. Decided from the job's own files: a pruned nomination record must not block forever."""
+    not acknowledged, and a terminal state that cannot be confirmed durable. Decided from the job's own files:
+    a pruned nomination record must not block forever."""
     marker = job.get("nomination")
     if not (job.get("stage") in TERMINAL and isinstance(marker, dict) and set(marker) == {"key", "digest"}):
         return True
-    if job["stage"] != "cancelled":
-        return False
+    from _nomination_store import read_durable_job  # marked jobs only; legacy jobs never reach this
     try:
-        return publication(JOBS, job)["effect"] != "cancelled"
+        if read_durable_job(JOBS, job["id"]) != job:
+            return True
+        return job["stage"] == "cancelled" and publication(JOBS, job)["effect"] != "cancelled"
     except (ValidationError, OSError, ValueError, KeyError, TypeError):
         return True
 

@@ -588,6 +588,36 @@ class StoreTestCase(CheckoutMixin, unittest.TestCase):
                                          capacity=lambda: False), ADMITTED)
             self.assertEqual(store.read_record(nomination.key)["terminal_at"], self.clock.now)
 
+    def test_review_b1_the_sweep_needs_the_job_file_and_its_directory_to_sync(self):
+        """A visible terminal job.json is not finished while a sync of the file or of its directory fails."""
+        nomination = fixture_nomination(5001)
+        self.publish(self.store, nomination)
+        folder = self.jobs / TARGET
+        folder.mkdir(parents=True)
+        (folder / "job.json").write_text(json.dumps(
+            {"id": TARGET, "issue": nomination.issue, "stage": "merged",
+             "nomination": {"key": nomination.key, "digest": nomination.digest}}))
+        sync = os.fsync
+
+        def terminal_after_another_admission(comment, issue):
+            self.clock.advance(1)
+            self.assertEqual(self.admit(self.store, fixture_nomination(comment, issue=issue)), ADMITTED)
+            return self.store.read_record(nomination.key)["terminal_at"]
+
+        for label, path, comment in (("the job file", folder / "job.json", 5901), ("its directory", folder, 5902)):
+            with self.subTest(label):
+                broken = path.stat()
+
+                def failing(fd):
+                    metadata = os.fstat(fd)
+                    if (metadata.st_dev, metadata.st_ino) == (broken.st_dev, broken.st_ino):
+                        raise OSError("simulated sync failure")
+                    sync(fd)
+
+                with patch.object(os, "fsync", side_effect=failing):
+                    self.assertIsNone(terminal_after_another_admission(comment, comment - 5000))
+        self.assertEqual(terminal_after_another_admission(5903, 903), self.clock.now)  # positive control
+
 
 if __name__ == "__main__":
     unittest.main()
