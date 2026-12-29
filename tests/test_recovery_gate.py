@@ -946,6 +946,145 @@ class RecoveryTestCase(unittest.TestCase):
                 self.assertEqual(len(box.store.entries()), 6)
             admit.assert_not_called()  # resume never requests new-work capacity
 
+    # ---- gap closure 08.1: the capped poll counter (O-18) and the resume write recheck (O-15) ---------
+
+    def test_gap_o18_a_counted_blocked_poll_never_passes_the_limit(self):
+        """O-18: two blocked polls both pass the limit check on the same counter. The second one runs completely
+        inside the first one's read-back and takes the last attempt; the first is then not counted.
+        contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""
+        for label, limit, counted, total in (("one attempt left", 1, False, 1),
+                                             ("positive control: two attempts left, both polls count", 2, True, 2)):
+            with self.subTest(label):
+                box, job = self.setup_job(f"o18-{limit}", limit=limit)
+                self.unknown_effect(box, job)
+                self.pause(box, job)
+                run_second = box.directory / "run-second.json"  # its own run state, so its own run lock
+                save_run(run_second, new_run("o/r", "op", 1, "gpt-5", "main", {"name": "ci", "app_id": 1}))
+                event, nested = box.fresh(FIRST_COMMENT + 1), []
+
+                def interleaving(effect):
+                    nested.append(box.gate.evaluate(job, run_second, event=event, read_back=ReadBack("absent")))
+                    return "absent"
+
+                outer = box.gate.evaluate(job, box.run_path, read_back=interleaving)
+                second = nested[0]
+                self.assertEqual((second.blocker, second.counted, second.attempts),
+                                 ("escaped effect not terminal", True, 1))
+                self.assertNotEqual(outer.snapshot, second.snapshot)
+                self.assertEqual((outer.blocker, outer.counted, outer.attempts),
+                                 ("escaped effect not terminal", counted, total))
+                counter = box.gate.attempts(job)
+                self.assertEqual(counter["attempts"], total)
+                self.assertEqual(counter["last_poll"], outer.snapshot)  # the last-poll marker still moves
+
+    def test_gap_o15_a_pause_recorded_around_the_resume_write_dispatches_nothing(self):
+        """O-15: a shared pause recorded after the recovery decision, before, during or after the resume write,
+        dispatches nothing. contract only (fake executor); real cmd_publish re-entry not changed (P8-D2)."""
+
+        def report(box):
+            _controller_claim.report_failure(box.directory, "repository-safety signal", authority=box.authority,
+                                             store=box.store, clock=box.clock)
+
+        def paused_job(name):
+            box, job = self.setup_job(name)
+            self.pause(box, job)
+            return box, job, box.fresh(FIRST_COMMENT + 1)
+
+        with self.subTest("after the decision and before the resume write"):
+            box, job, event = paused_job("o15-before")
+            original = box.gate._reserve
+
+            def reserve(*args):
+                reservation = original(*args)
+                report(box)
+                return reservation
+
+            written = (tree_digest(box.directory / "authority"), tree_digest(box.directory / "nominations"))
+            with patch.object(box.gate, "_reserve", side_effect=reserve):
+                decision = self.resume(box, job, event)
+            self.assertEqual((decision.allowed, decision.blocker, decision.executed, decision.counted),
+                             (False, "shared pause active", False, False))
+            self.assertEqual(box.executor.calls, [])
+            self.assertEqual((tree_digest(box.directory / "authority"), tree_digest(box.directory / "nominations")),
+                             written)  # no transition and no consumed nomination
+            self.assertEqual((decision.attempts, box.gate.attempts(job)["attempts"]), (0, 0))  # released
+
+        for label, name, during in (("during the resume write", "o15-during", True),
+                                    ("after the resume write and before dispatch", "o15-after", False)):
+            with self.subTest(label):
+                box, job, event = paused_job(name)
+                original = box.authority.supersede_and_install
+
+                def write(*args, **kwargs):
+                    if during:
+                        report(box)  # the job is still paused here, so the report cannot pause it again
+                    original(*args, **kwargs)
+                    if not during:
+                        report(box)
+
+                with patch.object(box.authority, "supersede_and_install", side_effect=write):
+                    decision = self.resume(box, job, event)
+                self.assertEqual((decision.allowed, decision.blocker, decision.executed, decision.counted),
+                                 (False, "shared pause active", False, True))
+                self.assertEqual(box.executor.calls, [])
+                state = box.raw(job)
+                self.assertEqual((state["paused"], state["active"]["comment_id"], len(state["history"])),
+                                 (True, FIRST_COMMENT + 1, 1))
+                self.assertEqual(box.gate.attempts(job)["attempts"], 1)  # the transition happened: counted
+                self.assertTrue((box.directory / "controller" / "shared-pause.json").exists())
+
+        with self.subTest("positive control: with no pause the resume writes and dispatches"):
+            box, job, event = paused_job("o15-control")
+            decision = self.resume(box, job, event)
+            self.assertEqual((decision.allowed, decision.executed, box.executor.calls), (True, True, ["launch"]))
+        with self.subTest("positive control: a clearable pause present at the decision still resumes"):
+            box, job, event = paused_job("o15-clearable")
+            report(box)
+            decision = self.resume(box, job, event)
+            self.assertEqual((decision.allowed, decision.executed, decision.cleared_shared_pause), (True, True, True))
+
+    def test_gap_o15_the_resume_write_path_has_only_the_gate_as_caller(self):
+        """O-15: the recheck lives in the gate because the gate is the only production caller of the resume write
+        path. A new caller of any link fails here. A static scan by name: a call through another name is not seen."""
+        links = ("check_resume", "record_resume", "admit_resume", "_apply", "supersede_and_install", "recover",
+                 "_install")
+
+        def callers(sources):
+            found = {link: set() for link in links}
+
+            def visit(module, node, function):
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.Call):
+                        name = getattr(child.func, "attr", getattr(child.func, "id", None))
+                        # NominationAuthority.recover takes creation_lock; _intake_admission.recover does not.
+                        if name in found and (name != "recover"
+                                              or any(word.arg == "creation_lock" for word in child.keywords)):
+                            found[name].add(f"{module}:{function}")
+                    visit(module, child, child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                          else function)
+
+            for module, source in sources.items():
+                visit(module, ast.parse(source), "<module>")
+            return found
+
+        sources = {path.stem: path.read_text() for path in (ROOT / "factory" / "bin").iterdir()
+                   if path.is_file() and path.suffix in ("", ".py")}
+        self.assertLessEqual({"job", "_recovery_gate", "_nomination_authority", "_intake_admission"}, set(sources))
+        expected = {"check_resume": {"_nomination_authority:supersede_and_install"},
+                    "record_resume": {"_nomination_authority:_apply"},
+                    "admit_resume": set(),
+                    "_apply": {"_nomination_authority:supersede_and_install", "_nomination_authority:recover"},
+                    "supersede_and_install": {"_recovery_gate:_install"},
+                    "recover": set(),
+                    "_install": {"_recovery_gate:_inner"}}
+        self.assertEqual(callers(sources), expected)
+        with self.subTest("positive controls: an added caller of each link is reported"):
+            for link in links:
+                added = f"def sneak(thing):\n    thing.{link}(creation_lock=None)\n"
+                self.assertIn("synthetic:sneak", callers({**sources, "synthetic": added})[link], link)
+        with self.subTest("the unrelated recover without a creation lock is not counted"):
+            self.assertEqual(callers({"other": "def f():\n    recover(JOBS, expected)\n"})["recover"], set())
+
     def test_reconcile_interrupted_merge_records_ledger_for_nominated_job(self):
         """The runner's read-back wiring, at the unit level (a full run needs a real subprocess fixture)."""
         box, job = self.setup_job()

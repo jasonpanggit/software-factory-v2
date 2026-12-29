@@ -17,7 +17,10 @@ absent. The blocker categories are a closed set (BLOCKERS), evaluated and report
 - shared pause active: a shared pause record exists (it is cleared only by a successful resume, and
   only when it names this one job and no state-loss kind). It is a barrier at admission AND at each effect
   boundary (the checkpoint refuses while any shared pause exists). If the clear fails after the transition,
-  nothing is dispatched, the authority is paused again and the attempt stays counted (remediation A, F4);
+  nothing is dispatched, the authority is paused again and the attempt stays counted (remediation A, F4).
+  When the decision relied on no clearable pause, the record is read again just before the transition (then
+  nothing is installed and the reservation is released) and just after it (then nothing is dispatched, the
+  authority is paused again and the attempt stays counted) (O-15);
 - exclusion not established: the run lock is held by someone else or cannot be probed, or an attempt
   identity of a previous controller epoch is still unspent;
 - in-flight unconfirmed: an effect is started or unknown and no read-back was available to ask;
@@ -44,7 +47,8 @@ Counted attempts. An evaluation counts toward the per-job limit only when (a) it
 available (ledger readable, every read-back determinate, claim held, run lock determinate) AND its
 evidence snapshot digest differs from the snapshot of the last counted evaluation. Repeated blocked
 polls with the same snapshot, and any evaluation with an unavailable read or without the claim, record
-a last-poll marker and are not counted. The counter persists per job in its own file.
+a last-poll marker and are not counted. A blocked poll is also not counted once the limit is reached,
+judged under the counter lock (O-18). The counter persists per job in its own file.
 
 Durable accounting (remediation A, F7): an attempt that proceeds to dispatch is RESERVED in the counter before the new
 authority is installed (record, then act), so a crash between the two leaves it counted; only a clean refusal of
@@ -226,9 +230,11 @@ class RecoveryGate:
 
     def _record(self, job_id, snapshot, *, dispatch, available):
         """Persist one evaluation. Returns (counted, attempts). A dispatch always counts; a blocked
-        evaluation counts only when every read was available and the snapshot is a new one."""
+        evaluation counts only when every read was available, the snapshot is a new one and, judged under the
+        counter lock, an attempt is still left: concurrent polls never pass the limit (O-18)."""
         def change(data):
-            counted = dispatch or (available and snapshot != data["last_counted"])
+            counted = dispatch or (available and snapshot != data["last_counted"]
+                                   and data["attempts"] < self.attempt_limit)
             data["last_poll"] = snapshot
             if counted:
                 data["attempts"] += 1
@@ -456,6 +462,15 @@ class RecoveryGate:
                 # installed, dispatched or counted by this one (remediation C, C4).
                 return Decision(False, "recovery limit reached", False, self._read_counter(job_id)["attempts"],
                                 snapshot, None, False, self._unknown(state))
+            # O-15: a shared pause recorded after the decision stops the resume write. A clearable pause is left
+            # to _clear_shared_pause, which already rechecks the fresh record under its lock.
+            if not clear_shared and self._shared_pause() is not None:
+                self._release(job_id, snapshot, reservation[1])
+                parts["shared"] = True
+                snapshot = digest()
+                _, attempts = self._record(job_id, snapshot, dispatch=False, available=False)  # last poll only
+                return Decision(False, "shared pause active", False, attempts, snapshot, None, False,
+                                self._unknown(state))
             decision_blocker = self._install(job, state, event, dispatch[0], parts)
             if decision_blocker is not None:
                 self._release(job_id, snapshot, reservation[1])
@@ -480,6 +495,13 @@ class RecoveryGate:
                 self._repause(job)
                 return Decision(False, "shared pause active", True, attempts, snapshot, None, False,
                                 self._unknown(self._load(job) or state))
+        elif self._shared_pause() is not None:
+            # O-15: recorded during or after the resume write. Nothing is dispatched, the authority is paused
+            # again and the attempt stays counted (the transition happened). A pause recorded after this read
+            # is stopped by the effect checkpoint.
+            self._repause(job)
+            return Decision(False, "shared pause active", True, attempts, snapshot, None, False,
+                            self._unknown(self._load(job) or state))
         after = self._load(job) or state
         point = resume_point(after["ledger"])
         if point is not None:
