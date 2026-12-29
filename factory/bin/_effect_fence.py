@@ -45,7 +45,8 @@ from pathlib import Path
 
 from _controller_claim import ClaimError, may_progress, require_held
 from _nomination_authority import STARTED, UNKNOWN, AuthorityError
-from _nomination_store import JOB_ID, NominationBindingError, NominationStoreError, nomination_binding
+from _nomination_store import (CLAIM_NOT_BOUND, JOB_ID, NominationBindingError, NominationStoreError,
+                               nomination_binding)
 from _validation_state import GENESIS_ID, ValidationError, open_directory, read_regular, write_private
 
 EVIDENCE_KINDS = ("revision", "timeout", "lease", "heartbeat", "fence", "same-host-exclusion")
@@ -61,7 +62,7 @@ OUTCOME_FOR = {"completed": "confirmed", "refused": "refused", "absent": "unknow
 # Fixed categories a FenceError can carry (nothing else, never free text).
 CATEGORIES = ("invalid argument", "claim not held", "authority unreadable", "nothing to reconcile",
               "observation unreadable", "registry unreadable", "registry full", "quarantine full",
-              "unknown identity", "spent identity")
+              "unknown identity", "spent identity", CLAIM_NOT_BOUND)
 QUARANTINE_REASONS = ("unknown identity", "spent identity", "claim not held", "previous epoch", "after pause")
 IDENTITY = re.compile(r"[a-f0-9]{64}")
 SHA256 = IDENTITY
@@ -260,12 +261,17 @@ def reconcile(authority, job, effect, read_back, *, clock):
     observation is recorded and is NOT terminal: an effect absent at one instant may still land);
     unavailable (or any other answer) -> UNKNOWN. Nothing is replayed or cancelled, no attempt
     identity is issued, and an effect that is neither started nor unknown is refused. The claim
-    must be held (this writes the ledger). The observation is recorded first, so a failure to
+    must be held (this writes the ledger) and must be for the authority store's state root and
+    target (O-16). The observation is recorded first, so a failure to
     record it changes no ledger entry. Returns {effect, observed, status}."""
     try:
-        require_held()
+        claim = require_held()
     except ClaimError:
         raise FenceError("claim not held") from None
+    try:
+        authority.store.verify_claim_binding(claim)
+    except NominationStoreError:
+        raise FenceError(CLAIM_NOT_BOUND) from None
     if not (isinstance(effect, str) and EFFECT.fullmatch(effect) and callable(read_back) and callable(clock)):
         raise FenceError("invalid argument")
     now = clock()
@@ -358,9 +364,13 @@ class AttemptRegistry:
     """Attempt identities of the effects of nomination-bound jobs, in this module's OWN files
     (`<state root>/fence/i-<job>.json`, quarantine `q-<job>.json`), never in a digest-bound action
     or run dict. An identity is issued under the held claim and carries its controller epoch.
-    issue is the only way an identity comes to exist; reconcile never calls it."""
+    issue is the only way an identity comes to exist; reconcile never calls it.
 
-    def __init__(self, state_root, random_source=None, genesis_id=None):
+    issue and submit_result use a claim's epoch only when the claim is for this registry's state
+    root and, when `claim_binding` is given (the store's verify_claim_binding), for that store's
+    target (O-16). A registry built WITHOUT a binding checks the root only."""
+
+    def __init__(self, state_root, random_source=None, genesis_id=None, claim_binding=None):
         if genesis_id is not None and not (isinstance(genesis_id, str) and GENESIS_ID.fullmatch(genesis_id)):
             raise FenceError("invalid argument")
         self.state_root = Path(os.path.abspath(state_root))
@@ -368,6 +378,7 @@ class AttemptRegistry:
         # The local state genesis id this registry belongs to (plan 08-06), or None for the legacy
         # shape. New registry files carry it; an existing file must carry exactly the same value.
         self.genesis_id = genesis_id
+        self.claim_binding = claim_binding
 
     # ---- plumbing --------------------------------------------------------------
 
@@ -382,12 +393,27 @@ class AttemptRegistry:
             raise FenceError("invalid argument")
         return job_id, _sha256(binding["key"])
 
-    @staticmethod
-    def _epoch():
+    def _require_root(self, claim):
+        root = getattr(claim, "state_root", None)
+        if not (isinstance(root, str) and root and os.path.realpath(root) == os.path.realpath(self.state_root)):
+            raise FenceError(CLAIM_NOT_BOUND)
+
+    def _require_binding(self, claim):
+        if self.claim_binding is None:
+            return
         try:
-            return require_held()["epoch"]
+            self.claim_binding(claim)
+        except NominationStoreError:
+            raise FenceError(CLAIM_NOT_BOUND) from None
+
+    def _epoch(self):
+        try:
+            claim = require_held()
         except ClaimError:
             raise FenceError("claim not held") from None
+        self._require_root(claim)
+        self._require_binding(claim)
+        return claim["epoch"]
 
     @contextmanager
     def _locked(self, job_id):
@@ -532,14 +558,18 @@ class AttemptRegistry:
         """Accept a result for the ACTIVE identity of the CURRENT epoch exactly once; quarantine any
         other. Quarantined means: retained in this module's quarantine file, and nothing else is
         written. Reasons: unknown identity, spent identity, claim not held, previous epoch, after pause.
-        An accepted result spends the identity; advancing any authoritative state is the caller's act."""
+        An accepted result spends the identity; advancing any authoritative state is the caller's act.
+        A claim for another state root or target counts as no claim (the reason set stays closed)."""
         job_id, _ = self._bound(job)
         if not callable(clock) or not _int(clock()):
             raise FenceError("invalid argument")
         now = clock()
         try:
-            epoch = require_held()["epoch"]
-        except ClaimError:
+            claim = require_held()
+            self._require_root(claim)
+            self._require_binding(claim)
+            epoch = claim["epoch"]
+        except (ClaimError, FenceError):
             epoch = None
         with self._locked(job_id) as handle:
             data = self._registry(handle, job_id)

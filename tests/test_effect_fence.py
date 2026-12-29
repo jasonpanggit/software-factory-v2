@@ -11,6 +11,7 @@ not terminal.
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -18,8 +19,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from nomination_fixtures import (FIXTURE_TARGET, FakeFence, FixtureClock, fixture_allowlist_check, genesis_id_of,
-                                 offline_effect_guard, tree_digest)
+from nomination_fixtures import (FIXTURE_TARGET, FakeFence, FixtureClock, ensure_claim, fixture_allowlist_check,
+                                 genesis_id_of, offline_effect_guard, tree_digest)
 from test_nomination_invalidation import Sandbox
 import _controller_claim
 import _effect_checkpoint
@@ -31,6 +32,7 @@ from _effect_fence import (AGE_KINDS, DENIAL_CATEGORIES, EXCLUSION_KINDS, QUARAN
                            FenceError, TransferEvidence, _identity_for, age_evidence, authorize_transfer,
                            observations, reconcile, revision_evidence, same_host_evidence, transfer_authorizer)
 from _nomination_authority import CONFIRMED, REFUSED, STARTED, UNKNOWN, AuthorityError
+from _nomination_store import CLAIM_NOT_BOUND
 from _validation_state import new_run, propose
 
 SECOND = "fixture-controller-2"
@@ -519,6 +521,83 @@ class FenceTestCase(unittest.TestCase):
             self.assertEqual(set(job["nomination"]), {"key", "digest"})
             for names in key_sets:
                 self.assertNotIn("attempt_identity", names)
+
+    # ---- gap closure 08.1: the claim's root and target bind fence use (O-16) ------------------
+
+    def claim_for_another_target(self, box):
+        """The claim at THIS root, built for another target (as the C4 checkpoint test builds it)."""
+        other = {"repository_id": FIXTURE_TARGET["repository_id"] + 1, "repository": "other-owner/other"}
+        _controller_claim.reset_claim()
+        shutil.rmtree(box.directory / "controller")
+        _controller_claim.initialize(box.directory, other)
+        _controller_claim.acquire(box.directory, other, "fixture-c1", clock=box.clock)
+
+    def claim_for_another_root(self, box):
+        other = self.directory / f"{box.directory.name}-other-root"
+        other.mkdir()
+        ensure_claim(other, box.clock)
+
+    def claim_for_this_root(self, box):
+        _controller_claim.reset_claim()
+        shutil.rmtree(box.directory / "controller")
+        ensure_claim(box.directory, box.clock)
+
+    def test_gap_o16_reconcile_refuses_a_claim_for_another_root_or_target(self):
+        """O-16: reconcile writes the ledger and an observation only under a claim for the authority store's
+        root and target. A refusal asks nothing and writes nothing."""
+        box, job = self.box_and_job("o16-reconcile")
+        for effect in ("push-root", "push-target", "push-own"):
+            self.begin(box, job, effect)
+        read_back = ScriptedReadBack(default="completed")
+
+        for label, move_claim, effect in (("another state root", self.claim_for_another_root, "push-root"),
+                                          ("another target", self.claim_for_another_target, "push-target")):
+            with self.subTest(label):
+                move_claim(box)
+                before = tree_digest(box.directory)
+                with self.assertRaises(FenceError) as caught:
+                    reconcile(box.authority, job, effect, read_back, clock=box.clock)
+                self.assertEqual(caught.exception.category, CLAIM_NOT_BOUND)
+                self.assertEqual(tree_digest(box.directory), before)  # ledger and observations unchanged
+                self.assertEqual(read_back.asked, [])
+        with self.subTest("positive control: the claim of this root and target reconciles"):
+            self.claim_for_this_root(box)
+            self.assertEqual(reconcile(box.authority, job, "push-own", read_back, clock=box.clock),
+                             {"effect": "push-own", "observed": "completed", "status": CONFIRMED})
+
+    def test_gap_o16_registry_epoch_use_refuses_a_claim_for_another_root_or_target(self):
+        """O-16: issue and submit_result use the claim's epoch only for a claim at the registry's root and, when
+        the registry is bound to a store, for that store's target. The two checks are exercised apart because
+        the store binding compares the root too and would hide a missing root check."""
+        for label, name, bound, move_claim in (
+                ("unbound registry, claim for another root", "o16-unbound", False, self.claim_for_another_root),
+                ("bound registry, claim for another target", "o16-bound", True, self.claim_for_another_target)):
+            with self.subTest(label):
+                box, job = self.box_and_job(name)
+                binding = {"claim_binding": box.store.verify_claim_binding} if bound else {}
+                registry = AttemptRegistry(box.directory, **binding)
+                identity = registry.issue(job, "push-a")  # positive control: the right claim issues
+                epoch = require_held()["epoch"]
+                move_claim(box)
+                self.assertEqual(require_held()["epoch"], epoch)  # a foreign claim of the SAME epoch
+                with self.subTest(label, use="issue"):
+                    before = tree_digest(box.directory)
+                    with self.assertRaises(FenceError) as caught:
+                        registry.issue(job, "push-b")
+                    self.assertEqual(caught.exception.category, CLAIM_NOT_BOUND)
+                    self.assertEqual(tree_digest(box.directory), before)  # no identity, no counter step
+                with self.subTest(label, use="submit_result"):
+                    before = (self.authoritative(box), self.registry_path(box, job).read_bytes())
+                    result = registry.submit_result(job, identity, {"value": "fixture"}, authority=box.authority,
+                                                    clock=box.clock)
+                    self.assertEqual(result, {"status": "quarantined", "reason": "claim not held"})
+                    self.assertEqual((self.authoritative(box), self.registry_path(box, job).read_bytes()), before)
+                with self.subTest(label, use="positive control: the right claim issues and accepts"):
+                    self.claim_for_this_root(box)
+                    fresh = registry.issue(job, "push-c")
+                    self.assertEqual(registry.submit_result(job, fresh, {"value": "fixture"},
+                                                            authority=box.authority, clock=box.clock),
+                                     {"status": "accepted", "identity": fresh})
 
 
 if __name__ == "__main__":

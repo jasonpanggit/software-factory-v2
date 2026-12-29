@@ -160,7 +160,8 @@ class _Context:
         registry it creates is stamped like the store, and an existing stamped one is read, not rejected. Built
         per call because the store's header may be stamped after configuration; a lost or mismatching genesis
         raises NominationStoreError, which the checkpoint reports as a refusal."""
-        return AttemptRegistry(self._root, genesis_id=self.store.verified_genesis_id())
+        return AttemptRegistry(self._root, genesis_id=self.store.verified_genesis_id(),
+                               claim_binding=self.store.verify_claim_binding)
 
 
 _CONTEXT = None
