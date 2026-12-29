@@ -35,7 +35,8 @@ import _nomination_store
 from _controller_claim import (JOB_LOCAL_KINDS, SHARED_KINDS, ClaimError, classify, may_progress, report_failure,
                                request_resume)
 from _effect_checkpoint import CheckpointRefused, bind_digest, effect_checkpoint, effect_name
-from _nomination_store import ADMITTED, QUEUED, NominationDeferred, NominationStoreError
+from _nomination_store import (ADMITTED, IGNORED_DUPLICATE, QUEUED, NominationDeferred, NominationPaused,
+                               NominationStoreError)
 from _validation_state import ValidationError
 
 TARGET_JOB = "001-add-a-number"
@@ -980,6 +981,83 @@ class ControllerClaimTests(CheckoutMixin, unittest.TestCase):
                 self.assertEqual(store.promote_queued(_pass_nomination(record, token_nonce), creation_lock=handle,
                                                       active_jobs=lambda issue: [], capacity=lambda: False),
                                  ADMITTED)
+
+    # ---- gap closure 08.1: every admission write rechecks the claim and the pause (O-14) -------
+
+    def test_gap_o14_a_pause_recorded_after_the_first_check_blocks_every_admission_write(self):
+        """O-14: the claim check runs again immediately before each of the four admission and promotion writes, so
+        a shared pause or a lost claim that appears after the first check writes no record and no audit entry.
+        A pause recorded between that recheck and the atomic replace is still not seen (MD-3)."""
+        from _nomination_queue import _pass_nomination
+        nonce = "o14-nonce-" + "0" * 32
+        self.addCleanup(_nomination_store.clear_pass_nonce)
+
+        def pause(box, store):
+            report_failure(box.directory, "repository-safety signal", authority=box.authority, store=store,
+                           clock=box.clock)
+
+        def release(box, store):
+            _controller_claim.reset_claim()
+
+        # (write, is it a queue promotion, the callable that injects, active_jobs answer, outcome, disposition)
+        writes = (("admit duplicate", False, "active_jobs", ["001-other-job"], IGNORED_DUPLICATE,
+                   IGNORED_DUPLICATE),
+                  ("admit admission", False, "capacity", [], ADMITTED, "admitted-unpublished"),
+                  ("promote duplicate", True, "active_jobs", ["001-other-job"], IGNORED_DUPLICATE,
+                   IGNORED_DUPLICATE),
+                  ("promote promotion", True, "capacity", [], ADMITTED, "admitted-unpublished"))
+        injections = (("no injection", None, None), ("shared pause", pause, NominationPaused),
+                      ("claim released", release, NominationDeferred))
+
+        for number, (write, promotion, where, active, outcome, disposition) in enumerate(writes):
+            for index, (label, inject, refusal) in enumerate(injections):
+                with self.subTest(write=write, injection=label):
+                    box = Sandbox(self, f"o14-{number}-{index}")
+                    store = make_store(box.directory, box.clock, box.lock_path, box.jobs,
+                                       claim_check=_controller_claim.require_held, tombstone_ceiling=30,
+                                       resume_headroom=2)
+                    ensure_claim(box.directory, box.clock)
+                    nomination = fixture_nomination(5930, issue=930, created_at=box.clock.now,
+                                                    provider=box.provider)
+                    fired = []
+
+                    def fire(callable_name):
+                        if inject is not None and callable_name == where:
+                            fired.append(callable_name)
+                            inject(box, store)
+
+                    def active_jobs(issue):
+                        fire("active_jobs")
+                        return list(active)
+
+                    def capacity():
+                        fire("capacity")
+                        return False
+
+                    with creation_lock(box.lock_path) as handle:
+                        if promotion:
+                            self.assertEqual(store.admit(nomination, creation_lock=handle,
+                                                         active_jobs=lambda issue: [], capacity=lambda: True), QUEUED)
+                            _nomination_store.register_pass_nonce(nonce)
+                            call, argument = store.promote_queued, _pass_nomination(
+                                store.read_record(nomination.key), nonce)
+                        else:
+                            call, argument = store.admit, nomination
+                        before = tree_digest(box.directory / "nominations")
+                        record = store.read_record(nomination.key)
+                        audit = store.audit_records()
+                        if inject is None:  # positive control: the write itself succeeds
+                            self.assertEqual(call(argument, creation_lock=handle, active_jobs=active_jobs,
+                                                  capacity=capacity), outcome)
+                            self.assertEqual(store.read_record(nomination.key)["disposition"], disposition)
+                            continue
+                        with self.assertRaises(NominationStoreError) as caught:
+                            call(argument, creation_lock=handle, active_jobs=active_jobs, capacity=capacity)
+                    self.assertIs(type(caught.exception), refusal)
+                    self.assertEqual(fired, [where])  # the first check had passed: the injection really ran
+                    self.assertEqual(store.read_record(nomination.key), record)  # none, or still QUEUED
+                    self.assertEqual(store.audit_records(), audit)
+                    self.assertEqual(tree_digest(box.directory / "nominations"), before)
 
     def test_remediation_c1_the_pause_record_is_written_when_enumeration_raises_a_filesystem_error(self):
         """C1: an uncaught OSError while enumerating the active jobs (or a lost store directory) must not

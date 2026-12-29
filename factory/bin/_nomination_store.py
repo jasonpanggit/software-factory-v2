@@ -562,6 +562,11 @@ class NominationStore:
         IGNORED_DUPLICATE for an active job is decided before capacity is consulted,
         so no holds call occurs on it. Returns ADMITTED, QUEUED or IGNORED_DUPLICATE;
         refusals raise NominationRefused after one audit record.
+
+        The claim check runs again immediately before each of the two writes, so a shared
+        pause or a lost claim that appeared after the first check writes nothing. This is a
+        recheck only: a pause recorded between it and the atomic replace is not seen here
+        (the effect checkpoint still refuses effects).
         """
         self._require_claim(claim_check, configured_concurrency)
         self._require_genesis()
@@ -575,11 +580,13 @@ class NominationStore:
             same_issue = any(e["repository_id"] == nomination.repository_id and e["issue"] == nomination.issue
                              and e["disposition"] in NON_FINAL for e in entries.values())
             if same_issue or active_jobs(nomination.issue):
+                self._require_claim(claim_check, configured_concurrency)
                 self._write_new(directory, entries, nomination, IGNORED_DUPLICATE)
                 return IGNORED_DUPLICATE
             full = capacity()
             if type(full) is not bool:
                 raise NominationStoreError("capacity answer must be a boolean")
+            self._require_claim(claim_check, configured_concurrency)
             self._write_new(directory, entries, nomination, QUEUED if full else ADMITTED_UNPUBLISHED)
             return QUEUED if full else ADMITTED
 
@@ -703,7 +710,11 @@ class NominationStore:
         genesis and lock checks are the same as admit's. No admission window applies (the window is judged at
         receipt, not at queue time). Returns ADMITTED (the record is now admitted-unpublished and the caller
         goes on to bind and publish), QUEUED (capacity is still full: the record is unchanged and unconsumed)
-        or IGNORED_DUPLICATE (the issue gained an active job meanwhile: the record is consumed)."""
+        or IGNORED_DUPLICATE (the issue gained an active job meanwhile: the record is consumed).
+
+        As in admit, the claim check runs again immediately before each of the two writes. This is a recheck
+        only: a pause recorded between it and the atomic replace is not seen here (the effect checkpoint
+        still refuses effects)."""
         if not _pass_token_valid(getattr(nomination, "pass_token", None), getattr(nomination, "key", None)):
             raise NominationStoreError("nomination pass token is not valid")
         self._require_claim(claim_check, configured_concurrency)
@@ -716,6 +727,7 @@ class NominationStore:
                     or record["digest"] != nomination.digest):
                 raise NominationStoreError("nomination record is not queued")
             if active_jobs(record["issue"]):
+                self._require_claim(claim_check, configured_concurrency)
                 self._write(directory, {**record, "disposition": IGNORED_DUPLICATE, "terminal_at": now})
                 return IGNORED_DUPLICATE
             full = capacity()
@@ -723,6 +735,7 @@ class NominationStore:
                 raise NominationStoreError("capacity answer must be a boolean")
             if full:
                 return QUEUED
+            self._require_claim(claim_check, configured_concurrency)
             self._write(directory, {**record, "disposition": ADMITTED_UNPUBLISHED})
             return ADMITTED
 
