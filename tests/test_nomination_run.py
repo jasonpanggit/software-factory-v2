@@ -635,6 +635,12 @@ class NominationRunTests(unittest.TestCase):
         api = "https://api.github.com/repos"
         with self.subTest("wrong repository id"):
             refused("comment mismatch", changed(REPO_ENDPOINT, id=REPOSITORY_ID + 1))
+        with self.subTest("another creation time than the bound one"):
+            later = "2026-12-29T09:00:00Z"
+            refused("comment mismatch", changed(COMMENT_ENDPOINT, created_at=later, updated_at=later))
+        with self.subTest("another author than the bound one"):
+            refused("actor mismatch",
+                    changed(COMMENT_ENDPOINT, user={"login": LOGIN, "id": AUTHOR_ID + 1}))
         with self.subTest("comment response with another id"):
             refused("re-fetch unavailable", changed(COMMENT_ENDPOINT, id=COMMENT_ID + 1))
         with self.subTest("issue_url naming another issue"):
