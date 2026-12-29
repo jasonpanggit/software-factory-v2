@@ -977,6 +977,21 @@ class NominationRunTests(unittest.TestCase):
             with serve_snapshot(run, None) as (url, allowed):
                 self.assertIn(url.replace("dashboard.html", f"jobs/{JOB}/job.json"), allowed)
 
+    def test_dashboard_keeps_publication_and_merge_progress(self):
+        state, _ = self.admitted()
+        run = read_run(state)
+        job_file = self.root / "factory" / "jobs" / JOB / "job.json"
+        head = "a" * 40
+        for progress in ({"publication": "not-started"}, {"publication": "push-started"},
+                         {"publication": "pr-started"},
+                         {"publication": "confirmed", "merge": "ready-started"},
+                         {"publication": "confirmed", "merge": "started"}):
+            with self.subTest(**progress):
+                self.edit_json(job_file, lambda job: job.update(candidate={"head": head, **progress}))
+                routes, _ = _route_bytes(run, None)
+                served = json.loads(routes[f"jobs/{JOB}/job.json"][1])
+                self.assertEqual(served["candidate"], {"head": head, **progress})
+
     def rendered_card(self, state):
         with self.view_command(state) as url:
             [card] = self.render_nominator(url, JOB)

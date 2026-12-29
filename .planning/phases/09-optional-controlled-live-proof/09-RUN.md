@@ -57,12 +57,15 @@ form; the session wrote the receipt and approval files and ran the commands.
 **Needed outside the factory:** `GIT_EXEC_PATH` kept in the controller's environment; a `gh` credential helper set
 in the runner checkout's local git config (the push test failed without it); the sandbox `factory/checks.sh`.
 
-**Dashboard defects seen** (display only, not fixed)
+**Dashboard defects seen**
 
-- Before publication the view drops the `not-started` publication value, so a normally paused job shows "outcome
-  unconfirmed", "Publication: undefined" and "Invalid operation state".
-- The credit total lags the latest role until a later step.
-- The "Validation report" link is hard to read, the outcome badge overflows, and the page did not load its data in
-  the app's browser panel.
+- Fixed afterwards: before publication the view dropped the `not-started` publication value, so a normally paused
+  job showed "outcome unconfirmed" and "Invalid operation state". It also dropped the in-progress merge values, so
+  an interrupted merge would have read "not attempted". The report link and the card overflow are fixed too.
+- Open: the credit total lags the latest role until a later step.
+- Open: an unrecognized merge value is still dropped without a warning. No current writer produces one.
+- Open: the page did not load its data in the app's browser panel.
+- By design: a stored checkpoint view is served only with the dashboard file that produced it, so view an old run
+  from its own checkout.
 
 This is live evidence for the reduced slice only. INTAKE-01 and HOST-02 remain unmet.

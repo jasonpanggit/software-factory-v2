@@ -105,8 +105,9 @@ def _safe_job(source, run, job_id):
         fields["candidate"] = {}
         if matches(HEAD, candidate.get("head")):
             fields["candidate"]["head"] = candidate["head"]
-        for key, allowed in (("publication", ("confirmed",)),
-                             ("merge", ("confirmed", "not attempted"))):
+        # In-progress values are kept: dropping one hides an interrupted push or merge.
+        for key, allowed in (("publication", ("not-started", "push-started", "pr-started", "confirmed")),
+                             ("merge", ("ready-started", "started", "confirmed", "not attempted"))):
             if candidate.get(key) in allowed:
                 fields["candidate"][key] = candidate[key]
     reviews = source.get("reviews")
