@@ -75,6 +75,19 @@ class NominationConsumed(NominationStoreError):
     """The nomination identity already holds an entry, so it cannot be used again."""
 
 
+CLAIM_NOT_BOUND = "claim not bound to this store"
+
+
+class NominationClaimMismatch(NominationStoreError):
+    """The claim check passed, but the claim it proved was not built for THIS store's state root and target
+    (remediation B, G5). Nothing was written and nothing was audited; only the fixed category is carried."""
+
+    category = CLAIM_NOT_BOUND
+
+    def __init__(self):
+        super().__init__("nomination refused: claim not bound to this store")
+
+
 class NominationRefused(Exception):
     """A request was refused and audited; only a fixed category is carried."""
 
@@ -182,11 +195,16 @@ class NominationStore:
     """The durable nomination, tombstone and audit store for one factory checkout."""
 
     def __init__(self, directory, limits, clock, lock_path, jobs_dir, *, claim_check=None,
-                 configured_concurrency=None, genesis_check=None):
+                 configured_concurrency=None, genesis_check=None, claim_target=None):
         if not isinstance(limits, Limits):
             raise NominationStoreError("finite limits are required")
         if not callable(clock):
             raise NominationStoreError("an injected clock is required")
+        if claim_target is not None and not (
+                isinstance(claim_target, dict) and set(claim_target) == {"repository_id", "repository"}
+                and _int(claim_target["repository_id"]) and isinstance(claim_target["repository"], str)
+                and claim_target["repository"]):
+            raise NominationStoreError("claim target is invalid")
         self.directory = Path(directory)
         self.limits = limits
         self._clock = clock
@@ -196,6 +214,11 @@ class NominationStore:
         # module (it ranks below it): the check is a callable handed in.
         self._claim_check = claim_check
         self._configured_concurrency = configured_concurrency
+        # Remediation B, G5: the target this store's claim must be built for. The claim ROOT is this
+        # store's own state root (the directory that holds nominations/ beside controller/). A store
+        # without a target accepts only a claim check that proves no claim (a test double); a verified claim
+        # it cannot compare with a target is refused (fail closed).
+        self._claim_target = None if claim_target is None else dict(claim_target)
         # Optional (plan 08-06): a callable returning the VERIFIED local state genesis id or raising.
         # When given, every nomination-bound write path refuses unless it passes AND this store's
         # header carries the same id. Absent means legacy behaviour, unchanged. The store never
@@ -463,10 +486,29 @@ class NominationStore:
             raise NominationDeferred from None
         if held is False:
             raise NominationDeferred
+        self._require_claim_binding(held)
         configured = (configured_concurrency if configured_concurrency is not None
                       else self._configured_concurrency)
         if type(configured) is not int or configured != self.limits.concurrency:
             raise NominationStoreError("nomination concurrency limit does not match the configured concurrency")
+
+    def _require_claim_binding(self, held):
+        """The claim the check proved must be built for THIS store: its state root is this store's root and
+        its record names this store's target (remediation B, G5). A result that carries a claim (a record)
+        is judged here; a store with no target refuses it (fail closed: it cannot compare). A result that
+        carries no claim at all (None, True: the store-level test double, never what `job` passes) is not a
+        claim and is left to the caller's check, as before; see the 08-REMEDIATION-B limitation."""
+        claimed = isinstance(held, dict) or hasattr(held, "state_root")
+        if not claimed:
+            return
+        if self._claim_target is None:
+            raise NominationClaimMismatch  # a verified claim cannot be compared with an unknown target
+        root = getattr(held, "state_root", None)
+        if not (isinstance(held, dict) and isinstance(root, str) and root
+                and os.path.realpath(root) == os.path.realpath(self.directory.parent)
+                and held.get("repository_id") == self._claim_target["repository_id"]
+                and held.get("repository") == self._claim_target["repository"]):
+            raise NominationClaimMismatch
 
     def admit(self, nomination, *, creation_lock, active_jobs, capacity, claim_check=None,
               configured_concurrency=None):

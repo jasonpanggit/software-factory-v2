@@ -24,7 +24,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from nomination_fixtures import (FIXTURE_TARGET, ROOT, CheckoutMixin, FixtureClock, FixtureLimits,
                                  MODULE_RANKS, bound_job, creation_lock, ensure_claim, fixture_allowlist_check,
-                                 fixture_authorizer, fixture_nomination, import_direction_violations,
+                                 fixture_authorizer, fixture_nomination, genesis_id_of, import_direction_violations,
                                  imported_modules, install_spies, make_store, offline_effect_guard,
                                  offline_violations, tree_digest)
 from test_nomination_invalidation import Sandbox
@@ -34,7 +34,7 @@ import _nomination_store
 from _controller_claim import (JOB_LOCAL_KINDS, SHARED_KINDS, ClaimError, classify, may_progress, report_failure,
                                request_resume)
 from _effect_checkpoint import CheckpointRefused, bind_digest, effect_checkpoint
-from _nomination_store import ADMITTED, QUEUED, NominationDeferred
+from _nomination_store import ADMITTED, QUEUED, NominationDeferred, NominationStoreError
 from _validation_state import ValidationError
 
 TARGET_JOB = "001-add-a-number"
@@ -513,6 +513,134 @@ class ControllerClaimTests(CheckoutMixin, unittest.TestCase):
         with self.subTest("a legacy create needs no claim"):
             _controller_claim.reset_claim()
             self.assertEqual(self.legacy_create(401), "002-legacy-fixture")
+
+    # ---- remediation B, G5: the claim is bound to the store's root and target ---------
+
+    def test_remediation_g5_store_refuses_a_claim_for_another_root_or_target(self):
+        box = Sandbox(self, "g5-store")
+        store = make_store(box.directory, box.clock, box.lock_path, box.jobs,
+                           claim_check=_controller_claim.require_held)
+        other_root = self.fresh_root("g5-other-root")
+        other_target = {"repository_id": FIXTURE_TARGET["repository_id"] + 1, "repository": "other-owner/other-repo"}
+        bound_category = "claim not bound to this store"
+
+        def attempt(candidate_store, nomination, **kwargs):
+            with creation_lock(box.lock_path) as handle:
+                return candidate_store.admit(nomination, creation_lock=handle, active_jobs=lambda issue: [],
+                                             capacity=lambda: False, **kwargs)
+
+        def refused(candidate_store, nomination, directory, **kwargs):
+            before = tree_digest(directory)
+            with self.assertRaises(NominationStoreError) as caught:
+                attempt(candidate_store, nomination, **kwargs)
+            self.assertEqual(getattr(caught.exception, "category", None), bound_category)
+            self.assertNotIsInstance(caught.exception, NominationDeferred)
+            self.assertEqual(tree_digest(directory), before)  # no record, no audit entry, nothing written
+
+        with self.subTest("positive control: the claim of THIS root and target admits"):
+            ensure_claim(box.directory, box.clock)
+            self.assertEqual(attempt(store, fixture_nomination(5910, issue=910, created_at=box.clock.now)), ADMITTED)
+        with self.subTest("a claim held for ANOTHER state root (same target) is refused, writing nothing"):
+            _controller_claim.reset_claim()
+            ensure_claim(other_root, box.clock)
+            self.assertEqual(_controller_claim.held_state_root(), os.path.abspath(other_root))
+            refused(store, fixture_nomination(5911, issue=911, created_at=box.clock.now), box.directory)
+        with self.subTest("a claim built for ANOTHER target at this root is refused, writing nothing"):
+            other_box = Sandbox(self, "g5-store-other-target")
+            other_store = make_store(other_box.directory, other_box.clock, other_box.lock_path, other_box.jobs,
+                                     claim_check=_controller_claim.require_held)
+            _controller_claim.reset_claim()
+            _controller_claim.initialize(other_box.directory, other_target,
+                                         genesis_id=genesis_id_of(other_box.directory))
+            _controller_claim.acquire(other_box.directory, other_target, "fixture-controller-1", clock=box.clock)
+            self.assertEqual(_controller_claim.held_state_root(), os.path.abspath(other_box.directory))
+            with creation_lock(other_box.lock_path) as handle:
+                before = tree_digest(other_box.directory)
+                with self.assertRaises(NominationStoreError) as caught:
+                    other_store.admit(fixture_nomination(5912, issue=912, created_at=box.clock.now),
+                                      creation_lock=handle, active_jobs=lambda issue: [], capacity=lambda: False)
+                self.assertEqual(getattr(caught.exception, "category", None), bound_category)
+                self.assertEqual(tree_digest(other_box.directory), before)
+        with self.subTest("a bound store refuses a check result that claims a root or target it was not built for"):
+            _controller_claim.reset_claim()
+            ensure_claim(box.directory, box.clock)
+            record = _controller_claim.require_held()
+
+            class Claimed(dict):
+                state_root = os.path.abspath(other_root)
+
+            class ClaimedHere(dict):
+                state_root = os.path.abspath(box.directory)
+
+            for label, check in (("a bare record without a root", lambda: dict(record)),
+                                 ("a record naming another root", lambda: Claimed(record)),
+                                 ("a record naming another target", lambda: ClaimedHere(
+                                     {**record, "repository_id": record["repository_id"] + 1})),
+                                 ("a record naming another repository", lambda: ClaimedHere(
+                                     {**record, "repository": "other-owner/other-repo"}))):
+                with self.subTest(label):
+                    refused(store, fixture_nomination(5913, issue=913, created_at=box.clock.now), box.directory,
+                            claim_check=check, configured_concurrency=FixtureLimits.concurrency)
+            with self.subTest("an unbound store refuses any verified claim (it cannot compare)"):
+                unbound = _nomination_store.NominationStore(
+                    Path(box.directory) / "nominations", FixtureLimits.limits(), box.clock, box.lock_path,
+                    box.jobs, claim_check=_controller_claim.require_held,
+                    configured_concurrency=FixtureLimits.concurrency)
+                refused(unbound, fixture_nomination(5915, issue=915, created_at=box.clock.now), box.directory)
+        with self.subTest("positive control again: the right claim still admits afterwards"):
+            self.assertEqual(attempt(store, fixture_nomination(5914, issue=914, created_at=box.clock.now)), ADMITTED)
+
+    def test_remediation_g5_require_held_validates_the_descriptor_it_holds(self):
+        def held_on(name):
+            _controller_claim.reset_claim()
+            root = self.fresh_root(name)
+            _controller_claim.initialize(root, FIXTURE_TARGET)
+            return root, _controller_claim.acquire(root, FIXTURE_TARGET, "fixture-c1", clock=self.clock)
+
+        with self.subTest("positive control: the untouched claim verifies"):
+            _root, taken = held_on("g5-control")
+            self.assertEqual(_controller_claim.require_held(), taken)
+        with self.subTest("the held descriptor was replaced by a descriptor of another file"):
+            root, _taken = held_on("g5-dup")
+            held_fd = _controller_claim._HELD["fd"]
+            other = os.open(root / "other.file", os.O_RDWR | os.O_CREAT, 0o600)
+            os.dup2(other, held_fd)
+            os.close(other)
+            self.refused_claim("claim lost", _controller_claim.require_held)
+        with self.subTest("the held descriptor number now names another file while a duplicate keeps the lock"):
+            root, _taken = held_on("g5-dup-alive")
+            held_fd = _controller_claim._HELD["fd"]
+            duplicate = os.dup(held_fd)  # the same open file description: the advisory lock stays held
+            self.addCleanup(os.close, duplicate)
+            other = os.open(root / "other.file", os.O_RDWR | os.O_CREAT, 0o600)
+            os.dup2(other, held_fd)
+            os.close(other)
+            self.refused_claim("claim lost", _controller_claim.require_held)
+        with self.subTest("the held descriptor was closed behind the claim's back"):
+            root, _taken = held_on("g5-closed")
+            os.close(_controller_claim._HELD["fd"])
+            try:
+                self.refused_claim("claim lost", _controller_claim.require_held)
+            finally:
+                _controller_claim._HELD = None  # never close a number that may have been reused
+        with self.subTest("the advisory lock was released on the held descriptor"):
+            root, _taken = held_on("g5-unlocked")
+            fcntl.flock(_controller_claim._HELD["fd"], fcntl.LOCK_UN)
+            self.refused_claim("claim lost", _controller_claim.require_held)
+        with self.subTest("the lock file was unlinked while held"):
+            root, _taken = held_on("g5-unlinked")
+            (root / "controller" / "claim.lock").unlink()
+            self.refused_claim("claim lost", _controller_claim.require_held)
+        with self.subTest("the recorded identity was forged to match another root's lock file"):
+            root, taken = held_on("g5-forged")
+            second = self.fresh_root("g5-forged-second")
+            _controller_claim.initialize(second, FIXTURE_TARGET)
+            (second / "controller" / "claim.json").write_text(json.dumps({**taken}))
+            (second / "controller" / "claim.json").chmod(0o600)
+            lock = (second / "controller" / "claim.lock").stat()
+            _controller_claim._HELD["state_root"] = os.path.abspath(second)
+            _controller_claim._HELD["identity"] = (lock.st_dev, lock.st_ino)
+            self.refused_claim("claim lost", _controller_claim.require_held)
 
     # ---- Task 2 -------------------------------------------------------------
 

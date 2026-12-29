@@ -345,6 +345,9 @@ def make_store(directory, clock, lock_path, jobs_dir, *, claim_check=_KEEP, conf
     store = NominationStore(Path(directory) / "nominations", FixtureLimits.limits(**overrides), clock,
                             lock_path, jobs_dir, claim_check=claim_check,
                             configured_concurrency=configured_concurrency,
+                            # G5: every fixture store is bound to the fixture target (the production
+                            # constructor is always given the target the claim was acquired for).
+                            claim_target=FIXTURE_TARGET,
                             genesis_check=(lambda: _state_genesis.verify(directory, FIXTURE_TARGET)["genesis_id"])
                             if genesis else None)
     if genesis:

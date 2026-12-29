@@ -305,16 +305,59 @@ def require_held():
     try:
         with _Directory(held["state_root"]) as directory:
             record = _read_record(directory, held["target"])
-            current = os.stat(LOCK_NAME, dir_fd=directory, follow_symlinks=False)
+            try:
+                current = os.stat(LOCK_NAME, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                raise ClaimError("claim lost") from None  # the lock file was unlinked under the holder
+            _verify_held_descriptor(held, directory, current)
     except FileNotFoundError:
         raise ClaimError("record unreadable") from None
     except OSError:
         raise ClaimError("record unreadable") from None
-    if (current.st_dev, current.st_ino) != held["identity"]:
-        raise ClaimError("claim lost")
     if record["epoch"] != held["epoch"] or record["controller_id"] != held["controller_id"]:
         raise ClaimError("claim lost")
-    return dict(record)
+    return _VerifiedClaim(record, held["state_root"])
+
+
+class _VerifiedClaim(dict):
+    """The record `require_held` verified, equal to the plain record, plus the state root the claim was
+    verified for (remediation B, G5). The store compares that root and the record's target with its own
+    binding, so a claim for another root or target never admits."""
+
+    def __init__(self, record, state_root):
+        super().__init__(record)
+        self.state_root = state_root
+
+
+def _verify_held_descriptor(held, directory, current):
+    """The descriptor this process holds must still BE the claim lock file of this root (remediation B,
+    G5): open, a regular file, still linked, the same device and inode as the lock file at the path (and as
+    recorded at acquisition), and still carrying the advisory lock. A closed or reused descriptor, a lock
+    file that was replaced or unlinked, and a released lock are all a lost claim."""
+    try:
+        descriptor = os.fstat(held["fd"])
+    except OSError:
+        raise ClaimError("claim lost") from None
+    identity = (descriptor.st_dev, descriptor.st_ino)
+    if not (stat.S_ISREG(descriptor.st_mode) and descriptor.st_nlink > 0 and stat.S_ISREG(current.st_mode)
+            and identity == (current.st_dev, current.st_ino) == held["identity"]):
+        raise ClaimError("claim lost")
+    try:
+        probe = os.open(LOCK_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError:
+        raise ClaimError("claim lost") from None
+    try:
+        if (os.fstat(probe).st_dev, os.fstat(probe).st_ino) != identity:
+            raise ClaimError("claim lost")
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # the lock is held by the descriptor this process keeps: as it must be
+        except OSError:
+            raise ClaimError("claim lost") from None
+        raise ClaimError("claim lost")  # the probe could take it, so the held descriptor no longer holds it
+    finally:
+        os.close(probe)  # closing the probe also drops a lock it just took
 
 
 # ---- failure scopes, the shared pause and may_progress (DR-08, AC-309) --------
