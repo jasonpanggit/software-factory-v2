@@ -56,11 +56,44 @@ LOCAL_RISK_EFFECTS = ("credential-access", "command-execution", "data-write-or-t
 # intake. It is bound to this issue and the four admitted roles only.
 ACCEPTED_HOOK_ISSUE = 31
 ACCEPTED_HOOK_LAUNCHES = ("spec-writer", "builder", "reviewer-code", "approver")
+# A nomination bound by factory/bin/nominate: the exact block keys, the values copied to the job
+# record (all but the allowlist path) and the acceptance reference that ties the operator's decision
+# to the comment.
+NOMINATION_KEYS = ("repository_id", "issue", "comment_id", "author_id", "author_login", "created_at",
+                   "allowlist")
+NOMINATION_PROVENANCE = NOMINATION_KEYS[:-1]
+NOMINATION_REFERENCE = "nomination-comment-"
+LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}")
 _CREATE_ATTEMPT = ContextVar("nominated_create_attempt", default=None)
 
 
 def pinned_inputs(context):
     return {key: context[key] for key in INPUT_KEYS}
+
+
+def nomination_provenance(block):
+    return {key: block[key] for key in NOMINATION_PROVENANCE}
+
+
+def _nomination_block(grant, admission):
+    """A strictly validated copy of grant["nomination"], or None for a grant that has none.
+
+    An admission grant whose reference names a nomination comment must carry the block, so removing
+    the block on its own is refused."""
+    if "nomination" not in grant:
+        require(not admission or not accepted_intake(grant)["reference"].startswith(NOMINATION_REFERENCE),
+                "nomination binding is missing or altered")
+        return None
+    block = grant["nomination"]
+    require(admission and isinstance(block, dict) and set(block) == set(NOMINATION_KEYS)
+            and all(type(block[key]) is int and block[key] > 0
+                    for key in ("repository_id", "issue", "comment_id", "author_id", "created_at"))
+            and isinstance(block["author_login"], str) and LOGIN.fullmatch(block["author_login"])
+            and isinstance(block["allowlist"], str) and os.path.isabs(block["allowlist"])
+            and block["issue"] == grant.get("issue")
+            and accepted_intake(grant)["reference"] == f"{NOMINATION_REFERENCE}{block['comment_id']}",
+            "nomination binding is missing or altered")
+    return dict(block)
 
 
 def _file_hash(path):
@@ -335,10 +368,13 @@ def load_scope(path, run, grant_path, receipt_path, risk_path=None):
             and isinstance(provider, dict) and provider.get("name") == "github-copilot"
             and isinstance(provider.get("hook_files"), dict),
             "trusted input or provider pins are missing")
+    nomination = _nomination_block(grant, admission)
     binding = {"path": str(paths[1]), "receipt": str(paths[2]), "digest": digest,
                "receipt_digest": receipt_digest}
     if admission:
         binding.update(admission_revision=REVISION, target_job=grant["target_job"])
+    if nomination is not None:
+        binding["nomination"] = nomination
     if admission and grant.get("hook_mode") == ACCEPTED_HOOKS:
         binding.update(hook_mode=ACCEPTED_HOOKS, risk_receipt=str(risk_file), risk_digest=risk_digest)
     if ordinary and grant.get("hook_mode") == "local-risk":

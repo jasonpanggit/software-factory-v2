@@ -1136,6 +1136,11 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
         job["admission"] = {"identity": expected, "effect": "not-started", "reason": None, "started_by": None}
         job["intake"] = {key: acceptance[key] for key in ("decision", "risk", "surfaces")}
         job["intake"].update(source="maintainer", reference=acceptance["reference"])
+        if "nomination" in grant:
+            from _nominated_grant import nomination_provenance  # nomination path only
+
+            # Part of the intent's initial binding, so publication() refuses a later change.
+            job["intake"]["provenance"] = nomination_provenance(grant["nomination"])
         job["updated"] = now()
         if nomination is not None:
             job["nomination"] = nomination_bind(nomination, job_id)

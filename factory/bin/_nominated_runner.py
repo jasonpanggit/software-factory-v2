@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -14,12 +15,14 @@ from pathlib import Path
 
 from _dashboard_proof import capture_ui_snapshot, dashboard_asset, observe_checkpoint
 from _effect_checkpoint import effect_checkpoint
-from _intake_admission import (accepted_intake, active_action, check_action, identity as intake_identity, staged_run)
+from _intake_admission import (REVISION, accepted_intake, active_action, check_action, identity as intake_identity,
+                               staged_run)
 from _nominated_evidence import ConfirmedMismatch
 from _nominated_git_guard import action_binding, scope as git_guard_scope
-from _nominated_grant import (PROTECTED, STEPS, capabilities, check_candidate, check_context, check_role_budget,
-                              check_preflight, check_slot, checks_only, covers, fresh_create_scope,
-                              provider_context, read_scope, reject_spent_create_attempt,
+from _nominated_grant import (NOMINATION_REFERENCE, PROTECTED, STEPS, capabilities, check_candidate, check_context,
+                              check_role_budget, check_preflight, check_slot, checks_only, covers,
+                              fresh_create_scope, nomination_provenance, pinned_inputs, provider_context, read_scope,
+                              reject_spent_create_attempt, _nomination_block, _private_object,
                               _selected_source_paths)
 from _nominated_remote import read_interrupted_merge, sample_pending_check
 from _nominated_usage import report_usage
@@ -31,11 +34,122 @@ from _validation_report import (checkpoint_action, checkpoint_verdict, checkpoin
                                 persist_screenshot, refresh_report, verdicts)
 from _validation_state import (ACCEPTED_HOOKS, DECISION_REF, HOOK_MODES, ORDINARY, RUN_ID, PreDispatchRefused,
                                ValidationError, begin, finish,
-                               locked_run, matching_model_binding, open_directory, protected_checkout, propose, read_run,
-                               read_regular, require, require_unprotected_run, save_run, write_private)
+                               locked_run, matching_model_binding, new_run, open_directory, protected_checkout,
+                               propose, read_run, read_regular, require, require_unprotected_run, save_run,
+                               write_private)
 from _worktree import WorktreeError, git, names, text
 
 PROOF_ERRORS = (OSError, ValueError, ValidationError, subprocess.TimeoutExpired, HTTPException)
+# The operations that change nothing a nomination could authorize (classified in plan 08.2-02). Every
+# other operation, including any added later, re-checks the nomination first. Listed literally so that a
+# later addition to ORDINARY_READBACK does not become exempt by itself.
+NOMINATION_READ_ONLY = frozenset({"preflight", "advance-gate", "remote-check", "advance-approve",
+                                  "verify-ordinary"})
+# Fields the operator does not write in a draft; bind_nomination adds them and never overwrites one.
+NOMINATION_COMPUTED = ("nomination", "inputs", "provider", "issue_digest")
+
+
+def needs_nomination_check(operation):
+    return operation not in NOMINATION_READ_ONLY
+
+
+def _validate_nomination(source, repository_id, issue, comment_id, actor_id, allowlist, checkout):
+    """Run the existing provenance validation over GET-only reads and the allowlist."""
+    from _nominated_comment import allowlisted
+    from _nomination_provenance import validate_event
+
+    event = {"event": "issue_comment", "action": "created", "comment_id": comment_id,
+             "repository_id": repository_id, "issue_number": issue, "actor_id": actor_id}
+    return validate_event(event, source, source,
+                          lambda author: allowlisted(allowlist, checkout, author),
+                          {"repository_id": repository_id, "issue_number": issue})
+
+
+def bind_nomination(grant_path, comment_id, allowlist):
+    """Validate one /factory run comment and bind it into the operator's draft grant.
+
+    Adds nomination, inputs, provider and issue_digest and rewrites the draft once. A refusal writes
+    nothing. It creates no run, state, job, receipt or approval."""
+    category = "provenance unestablished"
+    try:
+        from _nominated_comment import Source
+        from _nomination_provenance import Rejected
+
+        try:
+            root = Path(__file__).resolve().parents[2]
+            path = Path(os.path.abspath(grant_path))
+            draft, _ = _private_object(path, unique=True)
+            require(type(comment_id) is int and comment_id > 0
+                    and draft.get("checkout") == str(root) and not path.resolve().is_relative_to(root)
+                    and draft.get("mode") == ORDINARY
+                    and type(draft.get("version")) is int and draft["version"] == REVISION
+                    and type(draft.get("issue")) is int and draft["issue"] > 0
+                    and not any(key in draft for key in (*NOMINATION_COMPUTED, "hook_mode"))
+                    and accepted_intake(draft)["reference"] == f"{NOMINATION_REFERENCE}{comment_id}",
+                    "draft grant is invalid")
+            source = Source(draft.get("repository"))
+            try:
+                repository_id = source.repository_id()
+                author = source.get_comment(repository_id, comment_id)["author_id"]
+            except Exception:
+                raise Rejected("re-fetch unavailable") from None
+            # There is no delivery payload, so the claimed actor is the fetched author.
+            found = _validate_nomination(source, repository_id, draft["issue"], comment_id, author,
+                                         allowlist, root)
+            block = {"repository_id": found.repository_id, "issue": found.issue, "comment_id": found.comment_id,
+                     "author_id": found.author_id, "author_login": source.login, "created_at": found.created_at,
+                     "allowlist": allowlist}
+            title, body = source.issue["title"], source.issue["body"]
+            require(all(isinstance(value, str) and value.strip() for value in (title, body)),
+                    "nominated issue text is unavailable")
+            provider = provider_context(root, [])
+            run = new_run(draft.get("repository"), draft.get("operator"), draft["issue"],
+                          draft["model_policy"] if "model_policy" in draft else draft.get("model"),
+                          draft.get("base"), draft.get("check"), mode=ORDINARY)
+            run.update(checkout=str(root), version=3,
+                       grant={"admission_revision": REVISION, "nomination": dict(block)})
+            bound = {**draft, "nomination": block, "inputs": pinned_inputs(context(root, run, "preflight")),
+                     "provider": provider, "issue_digest": evidence_digest({"title": title, "body": body})}
+            _nomination_block(bound, True)
+            content = (json.dumps(bound, indent=2) + "\n").encode()
+            require(len(content) <= 65536, "bound grant is too large")
+            with open_directory(path.parent) as directory:
+                write_private(directory, path.name, content)
+        except Rejected as exc:
+            category = exc.category
+            raise
+    except Exception:
+        raise ValidationError(f"nomination refused: {category}") from None
+    return {"nomination": block, "issue_digest": bound["issue_digest"],
+            "grant_sha256": hashlib.sha256(content).hexdigest()}
+
+
+def require_nomination(root, run, grant):
+    """Re-fetch a bound nomination and refuse unless it still matches the grant and the job record."""
+    if grant is None or "nomination" not in grant:
+        return
+    category = "provenance unestablished"
+    try:
+        from _nominated_comment import Source
+        from _nomination_provenance import Rejected
+
+        try:
+            block = grant["nomination"]
+            found = _validate_nomination(Source(run["repository"]), block["repository_id"], block["issue"],
+                                         block["comment_id"], block["author_id"], block["allowlist"], root)
+            if ((found.repository_id, found.issue, found.comment_id, found.author_id, found.created_at)
+                    != tuple(block[key] for key in
+                             ("repository_id", "issue", "comment_id", "author_id", "created_at"))):
+                raise Rejected("comment mismatch")
+            job = current_job(root, run)
+            if job is not None and (json.dumps(job["intake"].get("provenance"), sort_keys=True)
+                                    != json.dumps(nomination_provenance(block), sort_keys=True)):
+                raise Rejected("provenance unestablished")
+        except Rejected as exc:
+            category = exc.category
+            raise
+    except Exception:
+        raise PreDispatchRefused(f"nomination check refused: {category}; transition not dispatched") from None
 
 
 class UncertainAction(ValidationError):
@@ -560,6 +674,8 @@ def _run_action(path, root, run, approval, operation_executor, read_context, obs
             except ValidationError as exc:
                 reject_spent_create_attempt(path, run)
                 raise PreDispatchRefused("create authority durability guard refused") from exc
+        if needs_nomination_check(expected):
+            require_nomination(root, run, grant)
         operation_executor(root, run, expected, approval)
         executor_returned = True
         if grant is not None and expected == "preflight":

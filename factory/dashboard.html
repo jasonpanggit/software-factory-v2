@@ -131,11 +131,12 @@
     background: color-mix(in srgb, var(--changes) 16%, transparent);
   }
   .chip.bad { border: 1px solid var(--human); color: var(--human); }
-  .hint {
+  .hint, .nominator {
     margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line);
     font-family: var(--mono); font-size: 10.5px; color: var(--muted); line-height: 1.6;
     overflow-wrap: anywhere;
   }
+  .nominator a { color: var(--active); }
 
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
   @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
@@ -403,6 +404,26 @@ function links(job) {
   return out.join('')
 }
 
+// Snapshot mode only. "matched" compares the job record with the nomination stored at admission; the
+// view itself rechecks nothing on GitHub.
+function nominator(job) {
+  const who = job.nominator
+  if (!who || !scoped) return ''
+  const lines = []
+  if (who.admission_record === 'matched') {
+    const comment = `comment ${esc(who.comment_id)}`
+    const url = typeof who.comment_url === 'string' &&
+      /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/[1-9]\d*#issuecomment-[1-9]\d*$/
+        .test(who.comment_url) ? who.comment_url : null
+    lines.push(`Nominator: ${esc(who.actor_login)} (id ${esc(who.actor_id)})`, link(url, comment),
+      'job record matched the nomination recorded at admission (as of this snapshot; GitHub not rechecked)')
+  } else {
+    lines.push('job record does not match the nomination recorded at admission')
+  }
+  lines.push('pause protection: unavailable')
+  return `<div class="nominator">${lines.join('<br>')}</div>`
+}
+
 function card(job, rounds, currentGate = null) {
   const pub = job.candidate?.publication
   const merge = job.candidate?.merge
@@ -442,6 +463,7 @@ function card(job, rounds, currentGate = null) {
       </div>
       <p class="feature">${esc(job.title)}</p>
       <div class="links">${links(job)}</div>
+      ${nominator(job)}
       ${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : ''}
       <div class="meta">${meta}</div>
       ${job.pipeline === 'single-issue' || job.pipeline === 'nominated'
