@@ -30,6 +30,22 @@ Status: 08.2-01 and 08.2-02 executed offline under Gate A; 08.2 code reviewed (s
 Last activity: 2026-12-29 — 08.2-02 executed (offline, local commits ec80ef5, 2b30100, ceca255): 854 tests OK, legacy tests byte-identical, no factory code changed, runbook written and NOT executed live, nothing pushed. Two intermittent test failures are unexplained (08.2-02-SUMMARY.md). Later that day the code was pushed, CI passed, and a review was recorded (08.2-REVIEW.md). INTAKE-01 and HOST-02 remain unmet.
 Previous activity: 2026-12-29 — Phase 8.1 executed under its own Gate A, then one approved review-fix round (offline, local commits): 835 tests OK, legacy tests byte-identical. The re-check says the three fixes are partial (O-23 to O-25 open; O-24 rated a blocker before production use). INTAKE-01 and HOST-02 remain unmet. Gate B not granted. Draft PR #3 holds the pre-8.1 state; 8.1 commits are not pushed.
 
+## Gate B — Phase 9, second sandbox run (granted 2026-12-29 by the maintainer)
+
+Maintainer decision: "Grant a second run, and commit and push the records". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** one new run from a new runner checkout, reusing sandbox issue #33 and its comment; an environment test (git, push checks, gh account, Copilot CLI) before `init`; otherwise the same limits, per-step approvals, one-attempt stop rule and exclusions as the first Gate B below; committing the records and pushing them to draft PR #3.
+
+## Gate B — Phase 9, one sandbox run (granted 2026-12-29 by the maintainer)
+
+Maintainer decision: "Grant Gate B for one sandbox run as described". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** one supervised run in `jasonpanggit/software-factory-v2-sandbox` only; one synthetic issue and one `/factory run` comment; the job's branch and PR; its merge only on a separate approval; four role launches with `gpt-6-luna`, no new launch once recorded use reaches 70 AI credits; a sandbox PR adding factory files only if needed (it was not: a local runner checkout carries them). The session writes the grant, receipt and approval files from the maintainer's form answers and runs the commands.
+
+**Not permitted:** a second attempt or retry; factory code changes; merging PR #3; other repositories; sandbox settings changes.
+
+**Stop:** any block, unexpected sandbox state or hooks in the runner checkout ends the run.
+
 ## Gate A — Phase 8.2 (granted 2026-12-29 by the maintainer)
 
 Maintainer decision: "Approve: commit the plans and grant Gate A for Phase 8.2". This is a receipt of the operator's decision, not proof of identity.
@@ -332,7 +348,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 Last offline verification: 2026-12-29 (08.2-02, 854 tests OK)
 Last session: 2026-12-29T12:30:00Z
-Stopped at: 08.2 review recorded (08.2-REVIEW.md). Next is a read-only local readiness check and a Gate B proposal for the maintainer; no live action is authorized.
+Stopped at: Phase 9 attempt 1 BLOCKED at advance-spec (09-RUN.md). The Gate B below is used; a second attempt needs a new one.
 Evidence: [08.2-02 summary](phases/08.2-operator-run-nomination-path-and-dashboard-view/08.2-02-SUMMARY.md)
 Resume file: None
 
