@@ -35,7 +35,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 ## v0.3 — Durable Intake and Controller Safety
 
 - [x] **Phase 7: Design & Readiness** - Complete 2026-12-28: reviewable v0.3 design, Spec Kit specification and tasks, and a readiness proposal; maintainer accepted P-01 to P-07; P-08 (allowlist identity) open. No implementation or live activity.
-- [ ] **Phase 8: Offline Intake and Controller-Safety Slice** - Offline, fixture-based implementation and verification of the local slice of durable nomination and single-controller safety; requires explicit Gate A after plan review.
+- [~] **Phase 8: Offline Intake and Controller-Safety Slice** - EXECUTED WITH OPEN ITEMS 2026-12-28 (not verified; two independent code reviews returned REVISE; see 08-OPEN-ITEMS.md). Offline, fixture-based implementation and verification of the local slice of durable nomination and single-controller safety; requires explicit Gate A after plan review.
 - [ ] **Phase 9: Optional Controlled Live Proof** - Conditional. One separately authorized live scenario under an exact Gate B; otherwise recorded BLOCKED, SKIP, or UNKNOWN.
 
 ## v0.1 — Local Factory Proof (Phase Details)
@@ -191,17 +191,17 @@ Plans:
   2. A competing controller defers without dispatching model work or changing job, PR, check, or merge state; an ambiguous effect is never blindly replayed.
   3. Stale revisions, late writes, and divergence are quarantined or refused, and a failed job does not stop unrelated jobs.
   4. The existing offline suite (661 tests) and v0.1/v0.2 behavior still pass; local fakes are reported as offline evidence and not as proof of GitHub or Actions guarantees.
-**Plans**: 0/8 plans executed — planned; not executable before explicit Gate A
+**Plans**: 8/8 plans executed under Gate A (2026-12-28), plus remediation rounds A, B and C; verification not run — executed with open items (08-OPEN-ITEMS.md, 19 items)
 
 Plans:
-- [ ] 08-01-PLAN.md — Baseline, then tracer (nomination through durable record, dedup, provenance re-fetch, the real publish and holds path with fixtures only), the durable-record, tombstone and audit contract (T301), and structural guards (wave 1)
-- [ ] 08-02-PLAN.md — Provenance and eligibility matrix, active-nomination invalidation and the atomic authority transition (T302; wave 2)
-- [ ] 08-03-PLAN.md — Shared per-effect checkpoint with call-site coverage guard (T303; wave 3)
-- [ ] 08-04-PLAN.md — Target-wide controller claim, concurrency bound, failure scope and shared pause (T304; wave 4)
-- [ ] 08-05-PLAN.md — Fence contract, ambiguous-effect handling, unique attempt identities and quarantine (T305; wave 5)
-- [ ] 08-06-PLAN.md — Explicit sole state genesis, loss detection and local divergence pause (T306; wave 6)
-- [ ] 08-07-PLAN.md — Recovery gating and resume contract against a fake executor, recovery-attempt bound, retry budget as an unwired standalone API (T307, T308; wave 7)
-- [ ] 08-08-PLAN.md — Wake-up-only bounded queue pass with resume bypass, per-scenario report and exact-count full-suite regression (T309, T310; wave 8)
+- [x] 08-01-PLAN.md — Baseline, then tracer (nomination through durable record, dedup, provenance re-fetch, the real publish and holds path with fixtures only), the durable-record, tombstone and audit contract (T301), and structural guards (wave 1)
+- [x] 08-02-PLAN.md — Provenance and eligibility matrix, active-nomination invalidation and the atomic authority transition (T302; wave 2)
+- [x] 08-03-PLAN.md — Shared per-effect checkpoint with call-site coverage guard (T303; wave 3)
+- [x] 08-04-PLAN.md — Target-wide controller claim, concurrency bound, failure scope and shared pause (T304; wave 4)
+- [x] 08-05-PLAN.md — Fence contract, ambiguous-effect handling, unique attempt identities and quarantine (T305; wave 5)
+- [x] 08-06-PLAN.md — Explicit sole state genesis, loss detection and local divergence pause (T306; wave 6)
+- [x] 08-07-PLAN.md — Recovery gating and resume contract against a fake executor, recovery-attempt bound, retry budget as an unwired standalone API (T307, T308; wave 7)
+- [x] 08-08-PLAN.md — Wake-up-only bounded queue pass with resume bypass, per-scenario report and exact-count full-suite regression (T309, T310; wave 8)
 
 **UI hint**: yes
 
@@ -230,5 +230,5 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 5. Offline Fixture Slice | 2/2 | Offline verification passed (6/6); UAT accepted (6/6). Legacy regression remains UNKNOWN/unrun and deferred to Phase 06; no live acceptance. | 2026-12-23 |
 | 6. Optional Controlled Live Proof | 2/2 | Passed (qualified) 2026-12-28: one operator-nominated live attempt (issue 31, same-Mac runner, hooks intact) completed PASS and was independently re-reviewed; verification `passed` (5/5, truth 3 qualified). HOST-01, HOST-02 and INTAKE-01 remain unaccepted | 2026-12-28 |
 | 7. Design & Readiness (v0.3) | 3/3 | Complete: design documents written and independently reviewed; P-01 to P-07 accepted by the maintainer, P-08 open; no product code, no gate granted | 2026-12-28 |
-| 8. Offline Intake and Controller-Safety Slice (v0.3) | 0/0 | Not started; requires explicit Gate A | - |
+| 8. Offline Intake and Controller-Safety Slice (v0.3) | 8/8 | Executed with open items 2026-12-28 (not verified): 809 tests OK (661 baseline + 148 Phase 8), legacy tests byte-identical, two independent reviews returned REVISE, 19 open items in 08-OPEN-ITEMS.md; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
 | 9. Optional Controlled Live Proof (v0.3) | 0/0 | Not started; conditional on a separate Gate B | - |

@@ -20,14 +20,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-21)
 
 **Core value:** A maintainer can nominate a well-scoped issue and see it carried through implementation, verification, review, and an accurately reported merge outcome.
-**Current focus:** v0.3 — Durable Intake and Controller Safety. Phase 7 (design and readiness) is complete: design documents written, independently reviewed, P-01 to P-07 accepted by the maintainer, P-08 (allowlist identity) open. Next: a Gate A decision for Phase 8 (offline local slice). No product code until Gate A; no live activity without Gate B.
+**Current focus:** v0.3 — Durable Intake and Controller Safety. Phase 7 (design and readiness) is complete (P-01 to P-07 accepted by the maintainer; P-08, the allowlist identity, open). Phase 8 (offline local slice) is executed under Gate A with open items and is NOT verified: 809 tests OK, two independent code reviews returned REVISE, 19 open items are recorded in `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md`. INTAKE-01 and HOST-02 remain unmet. Next: the maintainer decides how to handle the open items and whether to plan Phase 9. No live activity without a separate Gate B.
 
 ## Current Position
 
-Phase: 7 of 9 complete; Phase 8 not yet planned
-Plan: 3/3 for Phase 7
-Status: Phase 7 complete; awaiting maintainer direction on Phase 8 planning and Gate A
-Last activity: 2026-12-28 — Phase 7 completed (local branch planning/v0.3-milestone, not pushed); Phase 8 planned (8 plans); Gate A granted for Phase 8
+Phase: 8 of 9 executed with open items (not verified); Phase 9 not started
+Plan: 8/8 for Phase 8, plus remediation rounds A, B and C
+Status: Phase 8 executed; awaiting maintainer direction on the 19 open items (08-OPEN-ITEMS.md) and on Phase 9 / Gate B
+Last activity: 2026-12-28 — Phase 8 executed under Gate A (offline local slice, local commits only, not pushed): 809 tests OK (661 baseline + 148 new), legacy tests byte-identical, two independent code reviews returned REVISE, remediation A/B/C applied, 19 open items recorded. INTAKE-01 and HOST-02 remain unmet. Gate B not granted.
 
 ## Gate A — Phase 8 (granted 2026-12-28 by the maintainer)
 
