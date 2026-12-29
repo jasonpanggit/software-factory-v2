@@ -27,7 +27,7 @@ See: .planning/PROJECT.md (updated 2026-12-21)
 Phase: 8 and 8.1 executed, not verified; Phase 9 not started
 Plan: 8/8 for Phase 8 (plus remediation A, B, C), 3/3 for Phase 8.1
 Status: Phase 8.1 executed; open items remain in 08-OPEN-ITEMS.md; Phase 9 / Gate B await maintainer direction
-Last activity: 2026-12-29 — Phase 8.1 executed under its own Gate A (offline, local commits): 827 tests OK, legacy tests byte-identical. INTAKE-01 and HOST-02 remain unmet. Gate B not granted. Draft PR #3 holds the pre-8.1 state; 8.1 commits are not pushed.
+Last activity: 2026-12-29 — Phase 8.1 executed under its own Gate A, then one approved review-fix round (offline, local commits): 835 tests OK, legacy tests byte-identical. The re-check says the three fixes are partial (O-23 to O-25 open; O-24 rated a blocker before production use). INTAKE-01 and HOST-02 remain unmet. Gate B not granted. Draft PR #3 holds the pre-8.1 state; 8.1 commits are not pushed.
 
 ## Gate A — Phase 8.1 (granted 2026-12-29 by the maintainer)
 

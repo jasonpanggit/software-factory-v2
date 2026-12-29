@@ -411,3 +411,32 @@ New, and NOT fixed:
 - Intake recovery takes the `job.json` at the target job id to decide "legacy or nomination", even one of another
   intake; it can then miss a record, but not settle another one.
 - `.planning/STATE.md` still says 827 tests (not editable in this round).
+
+## Re-check of the review fixes (recorded 2026-12-29)
+
+The one approved re-check returned REVISE: B1, B2 and B3 are each PARTLY fixed. This supersedes "Fixed in" above.
+No further code change was made (the maintainer approved one fix round and one re-check, then stop). All three are
+open. No production code builds a nomination store, so none is exposed today.
+
+## O-23 Capacity ignores unconfirmed terminal state (B1 remainder, not fixed)
+
+- Evidence: admission of the same issue and retention check durability, but `capacity_busy` in `factory/bin/job`
+  counts running jobs from the visible `job.json`. If the file sync fails while the directory sync succeeds, a
+  nomination for another issue can take the released slot.
+- Minimum change: apply the same durability check to capacity for marked jobs. Risk: legacy capacity behavior.
+- Recommendation: fix before any production use or Gate B.
+
+## O-24 A failed shared-failure report does not block recovery (B2 remainder, not fixed)
+
+- Evidence: a report that cannot write the pause record leaves the generation unchanged, so a recovery under way
+  can clear the old record and dispatch (`_controller_claim.py` report_failure; `_recovery_gate.py` clear).
+- Minimum change: leave a fail-closed barrier when a report cannot be written. Risk: a pause that needs a
+  maintainer to clear.
+- Recommendation: the reviewer rates this a blocker; fix first, before any production use or Gate B.
+
+## O-25 Unexpected store exceptions escape marker-less recovery (B3 remainder, not fixed; predates the fix)
+
+- Evidence: an exception other than the handled store and filesystem errors (for example from the injected clock)
+  escapes `reconcile_interrupted_nomination` when no `job.json` is readable.
+- Minimum change: contain all ordinary store exceptions on the ambiguous path.
+- Recommendation: fix with the next change to intake recovery.
