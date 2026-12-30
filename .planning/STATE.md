@@ -5,7 +5,7 @@ milestone_name: Single-Host Intake and Controller Safety
 current_phase: 10
 current_phase_name: Durable Safety State and Known Defects
 status: planning
-stopped_at: "Phase 10 Gate A granted 2026-12-30; executing plans 10-01 to 10-04 offline. No Gate B."
+stopped_at: "Phase 10 executed; verification human_needed; waiting for the maintainer's decision on the open items. No Gate B."
 last_updated: "2026-12-30T04:59:17.845Z"
 last_activity: 2026-12-30
 last_activity_desc: Phase 10 planned and reviewed; awaiting Gate A
@@ -14,7 +14,7 @@ progress:
   total_phases: 4
   completed_phases: 0
   total_plans: 4
-  completed_plans: 0
+  completed_plans: 4
   percent: 0
 ---
 
@@ -31,11 +31,11 @@ v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 a
 
 ## Current Position
 
-Phase: 10 (Durable Safety State and Known Defects) — EXECUTING (Gate A granted)
-Plan: 0 of 4 executed
+Phase: 10 (Durable Safety State and Known Defects) — EXECUTED, NOT VERIFIED (human_needed)
+Plan: 4 of 4 executed
 Status: v0.4 roadmap approved by the maintainer on 2026-12-30 ("approve"; a receipt of the decision, not proof of identity, and not Gate A). The Phase 10 Gate A below was granted later the same day. No Gate B is open. Nothing pushed.
-Last activity: 2026-12-30 — Phase 10 planned (4 plans, 3 waves). Plan checker: 0 blockers, warnings fixed. Frontier review: REVISE; its one re-check also returned REVISE (2 blockers, 2 warnings), fixed afterwards. The maintainer chose an extra check of those four fixes before Gate A ("recheck_then_gate_a"); it returned REVISE (a job-local failure can be lost when the pause cannot be written; the crash-safety truth overstates). Those two are open. Gate A is NOT granted.
-Next action: execute plans 10-01 to 10-04 under the Phase 10 Gate A below. Nothing is pushed.
+Last activity: 2026-12-30 — Phase 10 executed under Gate A (the two open plan findings were fixed in the plans first). Full offline suite: 941 tests OK, no skips, temporary HOME. Lock check under the real HOME: PASS (approved once). Code review REVISE, re-check REVISE; last corrections are record text, not re-checked (`10-REVIEW.md`). Verifier: human_needed, 43/45, none failed; HOST-06 not accepted.
+Next action: the maintainer decides the open items in `10-VERIFICATION.md`. `state-setup` has not been run against the real HOME, so nomination runs refuse until that is separately approved. Nothing is pushed.
 
 
 ## Gate A — Phase 10 (granted 2026-12-30 by the maintainer)
@@ -382,11 +382,11 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 ## Session Continuity
 
-Last offline verification: 2026-12-29 (08.2-02, 854 tests OK)
+Last offline verification: 2026-12-30 (Phase 10, 941 tests OK)
 Last session: 2026-12-30T04:09:12.484Z
-Stopped at: Phase 10 Gate A granted (2026-12-30); executing plans 10-01 to 10-04 on branch `jasonpanggit-phase-10-planning`. No Gate B is open. Nothing pushed.
-Evidence: [08.2-02 summary](phases/08.2-operator-run-nomination-path-and-dashboard-view/08.2-02-SUMMARY.md)
-Resume file: .planning/phases/10-durable-safety-state-and-known-defects/10-CONTEXT.md
+Stopped at: Phase 10 executed, not verified (2026-12-30), on branch `jasonpanggit-phase-10-planning`; waiting for the maintainer's decision on the open items. No Gate B is open. Nothing pushed.
+Evidence: [Phase 10 verification](phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md)
+Resume file: .planning/phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md
 
 The frontier plan review flagged GSD's default commit behavior and a
 confirmation-before-presentation ordering risk. The maintainer's
