@@ -62,6 +62,14 @@ Maintainer decision: "Approve: start Phase 11 context in a new session". This is
 
 Addition 2026-12-30: context gathered. The maintainer's answers in forms are D-01 to D-15 in `phases/11-single-host-controller-safety-and-operator-exits/11-CONTEXT.md`. They include two permitted existing-test changes for the plan (D-10, D-11); nothing changes before Gate A. The "Nothing pushed" wording under Current Position is superseded by the PR #4 addition above; the Phase 11 context commits are local only.
 
+## Phase 11 planning (authorized 2026-12-30 by the maintainer)
+
+Maintainer decision: "plan" ("Approve: plan Phase 11"). This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** research, plans, an independent plan check and local commits of planning records.
+
+**Not permitted:** product code; push; merge; live runs; `state-setup` against the real HOME. This is NOT Gate A, which is asked after plan review with the exact existing-test edits.
+
 ## Gate A — Phase 10 (granted 2026-12-30 by the maintainer)
 
 Maintainer decision: "fix_and_gate_a" ("Approve: apply both fixes and grant Gate A; code review verifies them"). This is a receipt of the operator's decision, not proof of identity.
