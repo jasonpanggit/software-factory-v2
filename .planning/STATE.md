@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v0.4
 milestone_name: Single-Host Intake and Controller Safety
-current_phase: 10
-current_phase_name: Durable Safety State and Known Defects
+current_phase: 11
+current_phase_name: Single-Host Controller Safety and Operator Exits
 status: planning
-stopped_at: "Phase 10 executed; verification human_needed; waiting for the maintainer's decision on the open items. No Gate B."
-last_updated: "2026-12-30T04:59:17.845Z"
+stopped_at: Phase 10 complete, ready to plan Phase 11
+last_updated: "2026-12-30T07:28:53.035Z"
 last_activity: 2026-12-30
-last_activity_desc: Phase 10 planned and reviewed; awaiting Gate A
-state_head: 4c7f72e6938ec83af68393f690ec1e9256b56d1c
+last_activity_desc: Phase 10 complete, transitioned to Phase 11
+state_head: 814535f9ac72fba61d6c3b3e9e9c48598b24dc09
 progress:
   total_phases: 4
-  completed_phases: 0
+  completed_phases: 1
   total_plans: 4
   completed_plans: 4
-  percent: 0
+  percent: 25
 ---
 
 # Project State
@@ -31,11 +31,11 @@ v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 a
 
 ## Current Position
 
-Phase: 10 (Durable Safety State and Known Defects) — EXECUTED, NOT VERIFIED (human_needed)
-Plan: 4 of 4 executed
-Status: v0.4 roadmap approved by the maintainer on 2026-12-30 ("approve"; a receipt of the decision, not proof of identity, and not Gate A). The Phase 10 Gate A below was granted later the same day. No Gate B is open. Nothing pushed.
-Last activity: 2026-12-30 — Phase 10 executed under Gate A (the two open plan findings were fixed in the plans first). Full offline suite: 941 tests OK, no skips, temporary HOME. Lock check under the real HOME: PASS (approved once). Code review REVISE, re-check REVISE; last corrections are record text, not re-checked (`10-REVIEW.md`). Verifier: human_needed, 43/45, none failed; HOST-06 not accepted.
-Next action: the maintainer decides the open items in `10-VERIFICATION.md`. `state-setup` has not been run against the real HOME, so nomination runs refuse until that is separately approved. Nothing is pushed.
+Phase: 11 — Single-Host Controller Safety and Operator Exits
+Plan: Not started
+Status: Ready to plan. v0.4 roadmap approved on 2026-12-30 (a receipt of the decision, not proof of identity). The Phase 10 Gate A below is used; no gate is open for Phase 11 and no Gate B is open. Nothing pushed.
+Last activity: 2026-12-30 — Phase 10 complete offline. Full suite 942 tests OK, no skips, temporary HOME. Lock check under the real HOME: PASS (approved once). Security check: 23 of 23 threats closed. Verification passed, 45/45 with one override. Maintainer decision "fix_two_and_close" (two fixes made, barrier crash limit and witness-on-load accepted); the fixes commit `814535f` had no independent code review. HOST-06 is NOT accepted: only nomination admission and the runner re-check stop until Phase 11.
+Next action: plan Phase 11 (`/gsd-plan-phase 11`, after its context is gathered). Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from this code refuse until that is approved; the branch is not pushed.
 
 
 ## Gate A — Phase 10 (granted 2026-12-30 by the maintainer)
@@ -115,7 +115,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 5 (v0.1)
+- Total plans completed: 9 (v0.1)
 - Average duration: N/A (not tracked)
 - Total execution time: N/A (not tracked)
 
@@ -126,6 +126,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 | 1. Planning & Validation Readiness | 1 | 1 | N/A |
 | 2. Single-Issue Pipeline & Dashboard | 1 | 1 | N/A |
 | 3. Automated End-to-End Validation | 3 | 3 | N/A |
+| 10 | 4 | - | - |
 
 **Recent Trend:**
 - Last 5 plans: durations not tracked
@@ -382,9 +383,9 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 ## Session Continuity
 
-Last offline verification: 2026-12-30 (Phase 10, 941 tests OK)
+Last offline verification: 2026-12-30 (Phase 10, 942 tests OK)
 Last session: 2026-12-30T04:09:12.484Z
-Stopped at: Phase 10 executed, not verified (2026-12-30), on branch `jasonpanggit-phase-10-planning`; waiting for the maintainer's decision on the open items. No Gate B is open. Nothing pushed.
+Stopped at: Phase 10 complete, ready to plan Phase 11
 Evidence: [Phase 10 verification](phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md)
 Resume file: .planning/phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md
 

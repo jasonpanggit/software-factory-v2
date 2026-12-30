@@ -43,7 +43,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 ## v0.4 — Single-Host Intake and Controller Safety
 
-- [ ] **Phase 10: Durable Safety State and Known Defects** - Put safety state outside every checkout and close the known safety defects while the Phase 8 modules are still unconnected.
+- [x] **Phase 10: Durable Safety State and Known Defects** - Put safety state outside every checkout and close the known safety defects while the Phase 8 modules are still unconnected. (completed 2026-12-30)
 - [ ] **Phase 11: Single-Host Controller Safety and Operator Exits** - One controller per target for every run, recovery without replay, and logged operator actions to clear a pause or abandon a job.
 - [ ] **Phase 12: Connected Nomination Intake and Enforcement** - Connect durable intake and per-effect checks to the path that runs, with no command that bypasses them, and show job state on the dashboard.
 - [ ] **Phase 13: Conditional Live Proof** - Only under a separate Gate B. Maps no requirement; INTAKE-01 cannot be accepted without its live evidence.
@@ -318,7 +318,7 @@ Plans:
   4. Takeover stays disabled, or a new claim holder can only read back and reconcile until a separate upgrade, and a failed step does not leave the claim held (O-05).
   5. A recorded, repeatable check on macOS and on the chosen state filesystem shows the lock behaviour the claim depends on, and no command has gained a new way to act on the target (O-17).
 **Notes**: HOST-06 is mapped here, but "the factory stays stopped" covers every command only once Phase 11 connects it; HOST-06 is not accepted before that is shown. The design must settle how total loss is told apart from a first installation, and the recovery procedure; if it cannot be, that limit is stated before HOST-06 is accepted. The final replay-ledger code was not independently re-reviewed (`quick/20261230-nomination-replay-ledger/SUMMARY.md`), so this phase's review includes it.
-**Plans**: 4/4 plans executed (reviewed; last fixes not re-checked; no Gate A)
+**Plans**: 4/4 plans complete (Gate A granted 2026-12-30)
 
 Plans:
 **Wave 1**
@@ -389,7 +389,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 08.1. Nomination Lifecycle and Controller-Safety Gap Closure (v0.3) | 3/3 | Executed, not verified (2026-12-29, offline against fakes): 827 tests OK; see the "Phase 08.1 status" section of 08-OPEN-ITEMS.md; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
 | 08.2. Operator-Run Nomination Path and Dashboard View (v0.3) | 2/2 | Executed, not verified (reduced slice, 2026-12-29, offline against fakes): 854 tests OK, legacy tests byte-identical; code review shallow (08.2-REVIEW.md); runbook not executed live; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
 | 9. Optional Controlled Live Proof (v0.3) | 0/0 | Run 2026-12-29 (09-RUN.md): attempt 1 BLOCKED by an operator setup error; attempt 2 COMPLETE, PASS for the reduced operator-run path. Refusal cases not exercised live; INTAKE-01 and HOST-02 remain unmet | 2026-12-29 |
-| 10. Durable Safety State and Known Defects (v0.4) | 4/4 | Executed, not verified (human_needed, 2026-12-30): 941 tests OK offline; Gate A used, no Gate B; HOST-06 not accepted | - |
+| 10. Durable Safety State and Known Defects (v0.4) | 4/4 | Complete offline (verification passed, one override): 942 tests OK; Gate A used, no Gate B; HOST-06 not accepted until Phase 11 | 2026-12-30 |
 | 11. Single-Host Controller Safety and Operator Exits (v0.4) | 0/TBD | Not started; no gate granted | - |
 | 12. Connected Nomination Intake and Enforcement (v0.4) | 0/TBD | Not started; no gate granted | - |
 | 13. Conditional Live Proof (v0.4) | 0/TBD | Not started; needs a separate Gate B | - |
