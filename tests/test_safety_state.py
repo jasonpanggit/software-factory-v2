@@ -456,18 +456,17 @@ class ResetTests(ResetTestCase):
         entries = {path.name: path.read_bytes() for path in self.entries()}
         old_id = self.genesis_id()
         old_genesis = (self.state / "genesis" / "genesis.json").read_bytes()
-        (self.state / "genesis" / "genesis.json").write_text("{")
-        self.assertReset(self.reset(self.approval(reason="genesis record damaged")))
+        (self.ledger / "state.json").unlink()
+        self.assertReset(self.reset(self.approval(reason="ledger marker was lost")))
         self.assertEqual({path.name: path.read_bytes() for path in self.entries()}, entries)
         [retired] = self.home.glob(".factory-safety-state.retired-*")
-        self.assertEqual((retired / "genesis" / "genesis.json").read_bytes(), b"{")
-        self.assertNotEqual(old_genesis, b"{")
+        self.assertEqual((retired / "genesis" / "genesis.json").read_bytes(), old_genesis)
         self.assertNotEqual(self.genesis_id(), old_id)
         record = self.require()
         self.assertEqual(record["comment_cutoff"], 2 * SETUP_TIME)
         [event] = [json.loads(path.read_text()) for path in (self.state / "events").iterdir()]
         self.assertEqual((event["kind"], event["at"], event["reason"], event["replaces"], event["retired"]),
-                         ("reset", 2 * SETUP_TIME, "genesis record damaged", old_id, retired.name))
+                         ("reset", 2 * SETUP_TIME, "ledger marker was lost", old_id, retired.name))
         namespace = self.job()
         for created_at in (SETUP_TIME + 1, 2 * SETUP_TIME):
             with self.subTest(created_at=created_at):
