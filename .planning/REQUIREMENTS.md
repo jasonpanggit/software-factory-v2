@@ -169,6 +169,82 @@ phase's verification accepts them; Phase 7 is design only and accepts nothing.
 Phase numbering continues after the completed v0.1 phases. Existing dirty Phase
 01–03 records are preserved in place and are not archived or moved.
 
+## v0.4 Requirements — Single-Host Intake and Controller Safety
+
+Approved by the maintainer on 2026-12-30 (scope "A", then "approve" on this list). This is a receipt of the
+decision, not proof of identity, and it grants neither Gate A nor Gate B.
+
+v0.4 takes INTAKE-01 as read for one machine and account, and splits HOST-02: HOST-03 to HOST-06 are its
+single-host part. The rest of HOST-02 (cross-host and Actions-host exclusivity) stays **Deferred (unmet)** with
+HOST-01. The INTAKE-01 and HOST-02 texts above are unchanged.
+
+### Nomination and Intake
+
+- [ ] **INTAKE-02**: A maintainer can nominate an issue with a new, unedited `/factory run` comment. It is
+  admitted only if the comment re-read from GitHub matches, its author currently has write, maintain or admin
+  permission, and the author is on the allowlist. Uncertainty refuses. The job records the requester and the exact
+  comment. Labels grant nothing.
+- [ ] **INTAKE-03**: An issue has at most one active or queued job on one machine and account, from any checkout.
+  A second or repeated comment creates no job, and a used comment never admits again.
+- [ ] **INTAKE-04**: After an issue's job ends, a maintainer can nominate the issue again with a new comment.
+- [ ] **INTAKE-05**: A nomination that finds no free slot is queued, then re-validated and admitted oldest first.
+  It does not expire only because it waited.
+- [ ] **INTAKE-06**: Before each protected effect the controller makes (model launch, push, pull-request
+  creation, ready, merge, check or status publication), the comment and eligibility are re-checked. On loss or
+  uncertainty nothing more is sent and the job pauses.
+- [ ] **INTAKE-07**: A paused job resumes only from a fresh eligible comment after every in-flight outcome is
+  confirmed, with no second job or slot.
+
+### Single-Host Controller Safety
+
+- [ ] **HOST-03**: Only one controller at a time acts on a target on one machine and account, covering every run,
+  including ordinary runs without a nomination. A second one defers without launching a model or changing job,
+  pull-request, check or merge state.
+- [ ] **HOST-04**: Concurrency is bounded and defaults to one. A job-local failure does not stop other jobs; a
+  shared-state or repository-safety failure pauses all affected jobs.
+- [ ] **HOST-05**: After a crash, restart or replacement, nothing takes over until the previous process is ruled
+  out, and elapsed time never authorizes it. Nothing is blindly replayed: each in-flight effect is confirmed by
+  read-back or stays UNKNOWN, late results are quarantined, and retries of confirmed pre-dispatch failures have a
+  limit that survives restart.
+- [ ] **HOST-06**: Safety state lives outside the checkout, with a separate durable record that it exists. If it
+  is lost or unreadable, or a failure cannot be recorded, the factory stays stopped and never starts afresh.
+
+### Operator Control, Visibility and Enforcement
+
+- [ ] **OPER-01**: The operator can clear a pause, including one covering several jobs, by a logged action once
+  the effects of those jobs are confirmed.
+- [ ] **OPER-02**: The operator can abandon a job that will never finish (failed, merged by hand, interrupted, or
+  stuck UNKNOWN) by a logged action. The issue can then be nominated again under new job and branch identities.
+- [ ] **DASH-04**: The dashboard shows each nominated job as running, queued, paused with its reason, or UNKNOWN.
+- [ ] **SAFE-01**: Every command that can act on the target is listed, and each one applies these checks or
+  refuses.
+- [ ] **SAFE-02**: A run records the exact version of every module that enforces these checks, and refuses if one
+  changed.
+
+### v0.4 Accepted Points (maintainer, 2026-12-30)
+
+- The allowlist is a file of numeric GitHub user IDs outside the repository, owned and edited by the maintainer
+  (settles P-08).
+- Under P-03, a request from an abandoned job could still land late on its old branch or pull request.
+- Effects inside a model role's own process are checked only before and after the launch and stay UNKNOWN (P-04).
+- INTAKE-01 is accepted only with offline evidence for INTAKE-02 to INTAKE-07 and the other requirements above,
+  plus live evidence under a separate Gate B for what fakes cannot show. Without it, those parts close as UNKNOWN.
+
+### v0.4 Out of Scope
+
+| Feature | Reason |
+|---------|--------|
+| Cross-host and Actions-host exclusivity (rest of HOST-02), HOST-01 | No second host or eligible Actions publisher. |
+| Automatic discovery of comments (webhook, polling, scheduled daemon) | The operator runs a command. |
+| Protection against the same OS user, another HOME or another user | Outside a single-account proof. |
+| Existing dashboard defects, subprocess error output | Not needed to meet these requirements. |
+| Production-readiness claims | v0.4 is a controlled single-host proof. |
+
+### v0.4 Traceability
+
+| Requirement | Phase | Status |
+|-------------|-------|--------|
+
 ---
 *Requirements defined: 2026-12-21*
-*Last updated: 2026-12-23 after v0.2 roadmap creation*
+*Last updated: 2026-12-30 with the v0.4 requirements*
