@@ -5,10 +5,10 @@ milestone_name: Single-Host Intake and Controller Safety
 current_phase: 11
 current_phase_name: Single-Host Controller Safety and Operator Exits
 status: planning
-stopped_at: Phase 11 planned, awaiting plan review and Gate A
+stopped_at: Phase 11 Gate A granted, ready to execute
 last_updated: "2026-12-30T15:06:33.437Z"
 last_activity: 2026-12-30
-last_activity_desc: Phase 11 planned (9 plans); Gate A not granted
+last_activity_desc: Phase 11 planned (9 plans); Gate A granted
 state_head: 0fd18d1996dc232898ffbbf7b171f08947c60846
 progress:
   total_phases: 4
@@ -33,9 +33,9 @@ v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 a
 
 Phase: 11 — Single-Host Controller Safety and Operator Exits
 Plan: 9 plans written (11-01 to 11-09); none executed
-Status: Planned, awaiting plan review and Gate A. No Gate A or Gate B is open for Phase 11; the Phase 10 Gate A below is used.
+Status: Planned; Gate A granted 2026-12-30 (record below). Not yet executed. No Gate B is open; the Phase 10 Gate A below is used.
 Last activity: 2026-12-30 — Phase 11 context, research and 9 plans. Three independent plan-check rounds: the third found 0 blockers and 4 warnings; warnings 1, 2 and 4 were then fixed in the plan text, and warning 3 (an exception to ROADMAP criterion 1) goes to the maintainer with Gate A. No test of product code was run for these plans beyond the planner's and checkers' prototypes in temporary copies.
-Next action: the maintainer decides how to proceed from the targeted check below; then Gate A. Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from the merged code refuse until that is approved.
+Next action: execute plans 11-01 to 11-09 in a new session (`/gsd-execute-phase 11`). Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from the merged code refuse until that is approved.
 
 Addition 2026-12-30, later: the maintainer chose to fix the four remaining findings and check only those. Fixed in `9478970`; the targeted check returned REVISE (one resolved; two partly open: the older unwired clear path and lock failure in a report, and a worktree without `.git`; one wording error). Those three were then edited in plan text and **not independently checked**.
 
@@ -75,6 +75,28 @@ Maintainer decision: "plan" ("Approve: plan Phase 11"). This is a receipt of the
 **Not permitted:** product code; push; merge; live runs; `state-setup` against the real HOME. This is NOT Gate A, which is asked after plan review with the exact existing-test edits.
 
 Maintainer decision 2026-12-30, after research: "both" ("Approve both changes"): the plan may change the two existing assertions recorded as D-16 and D-17 in `11-CONTEXT.md`. No code or test changes before Gate A.
+
+## Gate A — Phase 11 (granted 2026-12-30 by the maintainer)
+
+Maintainer decision: "grant_new_session" ("Approve: grant Gate A and execute in a new session"), answered on a form that listed the items below. This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** running plans 11-01 to 11-09 offline, on a branch based on `jasonpanggit-phase-11-discuss-context`: code, documentation, tests and local commits.
+
+**Not permitted:** push; PR; merge; model calls by the factory; GitHub or sandbox use; `state-setup`, a reset or the lock check against the real HOME. This is NOT Gate B.
+
+**Existing-test edits approved, exactly as written in the plans, and no others:**
+- 11-02: D-16, `tests/test_safety_defects.py`, one takeover caller (`job`, `cmd_controller_takeover`).
+- 11-04: D-11, `tests/test_retry_budget.py`, `job` is the one consumer of `_retry_budget`.
+- 11-06 (exact list; applied by 11-06 and 11-07, and 11-08 where the plans say so): D-10 setup-only steps in `test_factory`, `test_capacity_safety`, `test_disposition_integration_offline`, `test_nominated_integration`, `test_nominated_runner`, `test_nominated_grant`, `test_nomination_run`, `test_nomination_tracer`, `test_nomination_queue`, `test_nomination_store` and `test_controller_claim`, with the new helper `tests/controller_fixtures.py`; **including the D-10 extension** (`git init`, a GitHub-style origin with an `insteadOf` rewrite to a local repository, and repointing `REPO` in one capacity test).
+- 11-08: D-17, `tests/test_safety_state.py`, a run without a nomination and without safety state expects a refusal.
+
+**Exceptions to requirements and ROADMAP criteria accepted:** nomination preflight, including the model probe, with a lost ledger; `verify-*` steps with no safety state and not blocked by a pause; ordinary agent launches and the orchestrator's and builder's own GitHub writes controlled by instruction only; the session token in the session transcript and command lines; unverifiable takeover and abandon statements.
+
+**Behaviour changes accepted:** jobs older than the safety state can only be abandoned; a merge with an unknown outcome blocks the job instead of moving it to needs-human; a missing or non-GitHub origin, or an SSH host alias, is refused; a lost token needs an approved takeover.
+
+**Proposals Q4 to Q12 are confirmed** as the plans implement them ("confirm at plan review" markers are satisfied by this record). The limits listed in `11-09-PLAN.md` stand as stated there.
+
+**Told to the maintainer with the question:** the targeted frontier check returned REVISE, and the last edit after it (`3f33140`) was not independently checked. The code review in 11-09 is still required.
 
 ## Gate A — Phase 10 (granted 2026-12-30 by the maintainer)
 
@@ -423,9 +445,9 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 Last offline verification: 2026-12-30 (Phase 10, 942 tests OK)
 Last session: 2026-12-30T08:08:39.938Z
-Stopped at: Phase 11 planned, awaiting plan review and Gate A
+Stopped at: Phase 11 Gate A granted, ready to execute
 Evidence: [Phase 10 verification](phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md)
-Resume file: .planning/phases/11-single-host-controller-safety-and-operator-exits/11-CONTEXT.md
+Resume file: .planning/phases/11-single-host-controller-safety-and-operator-exits/11-01-PLAN.md
 
 The frontier plan review flagged GSD's default commit behavior and a
 confirmation-before-presentation ordering risk. The maintainer's
