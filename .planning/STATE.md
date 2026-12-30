@@ -35,7 +35,9 @@ Phase: 11 — Single-Host Controller Safety and Operator Exits
 Plan: 9 plans written (11-01 to 11-09); none executed
 Status: Planned, awaiting plan review and Gate A. No Gate A or Gate B is open for Phase 11; the Phase 10 Gate A below is used.
 Last activity: 2026-12-30 — Phase 11 context, research and 9 plans. Three independent plan-check rounds: the third found 0 blockers and 4 warnings; warnings 1, 2 and 4 were then fixed in the plan text, and warning 3 (an exception to ROADMAP criterion 1) goes to the maintainer with Gate A. No test of product code was run for these plans beyond the planner's and checkers' prototypes in temporary copies.
-Next action: independent frontier review of the plans, then ask for Gate A. Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from the merged code refuse until that is approved.
+Next action: the maintainer decides how to close the two blocking findings of the frontier re-check; Gate A is asked only after that. Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from the merged code refuse until that is approved.
+
+Addition 2026-12-30: a Rubber Duck frontier review of the plans returned REVISE (7 blocking findings). The plans were revised (`78f9f3f`) and re-checked once: **REVISE**. Takeover race, barrier conversion and the token statement are resolved. Still open and blocking: (1) a clear can remove the shared pause while a failure report is still pausing jobs; (2) the target check looks at the checkout, not at the job worktree that writes are made from. Also open, not blocking: init, claim and takeover can create the account lock file in a HOME without state; an interrupted state reset can lose its reason.
 
 
 ## Phase 10 push and draft PR (authorized 2026-12-30 by the maintainer)
