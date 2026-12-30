@@ -4,6 +4,7 @@ Offline; fakes and fabricated values only. No production code builds these modul
 shown against fakes. A lost record or a failure that cannot be recorded must stop, never look like a clean start.
 """
 
+import ast
 import json
 import os
 import shutil
@@ -15,14 +16,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from nomination_fixtures import (FIRST_COMMENT, FIXTURE_TARGET, FakeEffectExecutor, FixtureLimits, creation_lock,
-                                 crash_after_writes, Crash, fixture_allowlist_check, genesis_id_of, make_store,
-                                 offline_effect_guard, tree_digest)
+from nomination_fixtures import (FIRST_COMMENT, FIXTURE_TARGET, ROOT, FakeEffectExecutor, FixtureLimits,
+                                 creation_lock, crash_after_writes, Crash, fixture_allowlist_check, genesis_id_of,
+                                 make_store, offline_effect_guard, tree_digest)
 from test_nomination_invalidation import Sandbox
 import _controller_claim
 import _effect_checkpoint
 import _nomination_authority
 import _nomination_store
+import _recovery_gate
 from _effect_checkpoint import bind_digest, effect_name
 from _effect_fence import AttemptRegistry, FenceError
 from _nomination_authority import AuthorityError, NominationAuthority
@@ -618,6 +620,133 @@ class BarrierTests(SafetyTestCase):
         self.assertEqual(result["unreachable"], [job["id"]])
         self.assertEqual(self.pending(box), [])
         self.assertFalse(self.may_progress(box, job))
+
+
+# ---- O-05: a failed takeover does not leave the claim held ---------------------------------------
+
+SECOND = "fixture-controller-2"
+TAKEOVER_NAMES = ("take_over", "take_over_or_release")
+
+
+def takeover_references(source):
+    """(enclosing function, name) for every use of a takeover entry: a name, an attribute or the bare string."""
+    found = []
+
+    def walk(node, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        for value in (getattr(node, "attr", None) if isinstance(node, ast.Attribute) else None,
+                      node.id if isinstance(node, ast.Name) else None,
+                      node.value if isinstance(node, ast.Constant) else None,
+                      node.name if isinstance(node, ast.alias) else None):
+            if isinstance(value, str) and value in TAKEOVER_NAMES:
+                found.append((function, value))
+        for child in ast.iter_child_nodes(node):
+            walk(child, function)
+
+    walk(ast.parse(source), None)
+    return found
+
+
+class TakeoverTests(SafetyTestCase):
+    def replaced(self, name="box", *, claimed_before=True):
+        """A paused job whose controller is gone: a replacement starts."""
+        box, job = self.box_and_job(name)
+        registry = AttemptRegistry(box.directory)
+        identity = registry.issue(job, "push-a")
+        self.pause(box, job)
+        _controller_claim.reset_claim()
+        if not claimed_before:
+            shutil.rmtree(box.directory / "controller")
+            _controller_claim.initialize(box.directory, FIXTURE_TARGET)
+        return box, job, registry, identity, self.gate(box, registry), self.run_path(box)
+
+    @staticmethod
+    def epoch(box):
+        return json.loads((box.directory / "controller" / "claim.json").read_text())["epoch"]
+
+    def assert_released(self):
+        self.assertIsNone(_controller_claim.held_state_root())
+        with self.assertRaises(_controller_claim.ClaimError) as caught:
+            _controller_claim.require_held()
+        self.assertEqual(caught.exception.category, "not held")
+
+    def test_a_failed_spend_releases_the_claim_and_keeps_the_new_epoch(self):
+        box, job, registry, identity, gate, run_path = self.replaced()
+        with patch.object(registry, "spend_epoch", side_effect=FenceError("authority unreadable")):
+            result = gate.take_over_or_release(SECOND, [job], run_path)
+        self.assertEqual((result["established"], result["epoch"], result["category"]),
+                         (False, 2, "authority unreadable"))
+        self.assert_released()
+        self.assertEqual((self.epoch(box), registry.status(job, identity)), (2, "issued"))
+
+    def test_an_unexpected_exception_releases_the_claim_and_is_raised(self):
+        for label, error in (("an unexpected exception", RuntimeError("injected")),
+                             ("an interruption", Interrupted())):
+            with self.subTest(label):
+                box, job, registry, _, gate, run_path = self.replaced(f"raise-{len(label)}")
+                with patch.object(registry, "spend_epoch", side_effect=error):
+                    with self.assertRaises(type(error)):
+                        gate.take_over_or_release(SECOND, [job], run_path)
+                self.assert_released()
+                self.assertEqual(self.epoch(box), 2)
+
+    def test_a_filesystem_error_while_spending_releases_the_claim(self):
+        """take_over catches an OSError as a run lock problem and refuses the claim it already holds, so the
+        result has no epoch: the claim must still be released."""
+        box, job, registry, _, gate, run_path = self.replaced()
+        with patch.object(registry, "spend_epoch", side_effect=OSError("injected")):
+            result = gate.take_over_or_release(SECOND, [job], run_path)
+        self.assertFalse(result["established"])
+        self.assert_released()
+
+    def test_no_prior_epoch_and_an_unprobeable_run_lock_releases(self):
+        box, job, _, _, gate, _ = self.replaced(claimed_before=False)
+        result = gate.take_over_or_release(SECOND, [job], box.directory / "absent" / "run.json")
+        self.assertEqual((result["established"], result["excluded"], result["epoch"]), (False, None, 1))
+        self.assert_released()
+
+    def test_success_is_established_and_still_held(self):
+        box, job, registry, identity, gate, run_path = self.replaced()
+        result = gate.take_over_or_release(SECOND, [job], run_path)
+        self.assertEqual((result["established"], result["epoch"], result["spent"]), (True, 2, 1))
+        self.assertEqual(_controller_claim.require_held()["controller_id"], SECOND)
+        self.assertEqual(registry.status(job, identity), "spent")
+
+    def test_a_refused_transfer_acquires_nothing_and_releases_nothing(self):
+        box, job, _, _, gate, _ = self.replaced()
+        with patch.object(_recovery_gate, "reset_claim") as released:
+            result = gate.take_over_or_release(SECOND, [job], box.directory / "absent" / "run.json")
+        self.assertEqual((result["established"], result["epoch"], result["category"]),
+                         (False, None, "transfer not authorized"))
+        released.assert_not_called()
+        self.assert_released()
+        self.assertEqual(self.epoch(box), 1)
+
+    def test_a_claim_held_before_the_call_is_not_released(self):
+        box, job, registry, _, gate, run_path = self.replaced()
+        self.assertTrue(gate.take_over_or_release(SECOND, [job], run_path)["established"])
+        refused = gate.take_over_or_release(SECOND, [job], run_path)
+        self.assertEqual((refused["established"], refused["category"]), (False, "contended"))
+        with patch.object(gate, "take_over", side_effect=RuntimeError("injected")):
+            with self.assertRaises(RuntimeError):
+                gate.take_over_or_release(SECOND, [job], run_path)
+        self.assertEqual(_controller_claim.require_held()["epoch"], 2)
+
+    def test_takeover_has_no_caller_on_the_live_path(self):
+        uses = {}
+        files = [path for path in (ROOT / "factory" / "bin").iterdir() if path.is_file()]
+        self.assertIn("job", [path.name for path in files])
+        for path in files:
+            found = takeover_references(path.read_text())
+            if found:
+                uses[path.name] = found
+        # The one use in factory/bin: the releasing entry calls take_over. Nothing calls the entry itself.
+        self.assertEqual(uses, {"_recovery_gate.py": [("take_over_or_release", "take_over")]})
+        for control in ("gate.take_over(a, b, c)\n", "def run(gate):\n    gate.take_over_or_release(a, b, c)\n",
+                        "getattr(gate, 'take_over')(a, b, c)\n", "entry = gate.take_over\n"):
+            with self.subTest(control=control):
+                self.assertNotEqual(takeover_references(control), [])
 
 
 if __name__ == "__main__":
