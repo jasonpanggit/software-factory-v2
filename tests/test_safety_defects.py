@@ -401,5 +401,224 @@ class CounterLossTests(SafetyTestCase):
                 self.refused("state unreadable", read)
 
 
+# ---- O-24: a failure that cannot be recorded leaves a barrier ------------------------------------
+
+
+class Interrupted(BaseException):
+    """An injected interruption: not an Exception, so nothing on the report path may swallow it."""
+
+
+def failing_record_write():
+    return patch.object(_controller_claim, "write_private", side_effect=OSError("injected write failure"))
+
+
+def failing_pending_create():
+    real = os.open
+
+    def opening(path, *args, **kwargs):
+        if str(path).endswith(".pending"):
+            raise OSError("injected create failure")
+        return real(path, *args, **kwargs)
+
+    return patch.object(os, "open", side_effect=opening)
+
+
+def failing_sync_of(path):
+    real = os.fsync
+
+    def fsync(fd):
+        if path.exists() and os.path.samestat(os.fstat(fd), os.stat(path)):
+            raise OSError("injected sync failure")
+        return real(fd)
+
+    return patch.object(os, "fsync", side_effect=fsync)
+
+
+class BarrierTests(SafetyTestCase):
+    KIND = "repository-safety signal"
+
+    def box_and_job(self, name="box", **kwargs):
+        box, job = super().box_and_job(name, **kwargs)
+        controller = box.directory / "controller"
+        self.addCleanup(lambda: controller.exists() and os.chmod(controller, 0o700))
+        return box, job
+
+    def report(self, box, kind=KIND, job_id=None):
+        return _controller_claim.report_failure(box.directory, kind, authority=box.authority, store=box.store,
+                                                clock=box.clock, job_id=job_id)
+
+    def refused_report(self, box, kind=KIND, job_id=None):
+        with self.assertRaises(_controller_claim.ClaimError) as caught:
+            self.report(box, kind, job_id)
+        self.assertEqual(caught.exception.category, "record unreadable")
+
+    @staticmethod
+    def pending(box):
+        return sorted(name for name in os.listdir(box.directory / "controller") if name.endswith(".pending"))
+
+    def may_progress(self, box, job):
+        return _controller_claim.may_progress(box.directory, job, authority=box.authority)
+
+    def assert_readers_fail_closed(self, box, job):
+        """Every reader of the shared pause, for a job whose own authority is not paused."""
+        self.assertFalse(box.authority.load(job)["paused"])
+        self.assertEqual(_controller_claim.shared_pause_state(box.directory), "unreadable")
+        self.assertEqual(_controller_claim.shared_pause_record(box.directory), "unreadable")
+        self.assertFalse(self.may_progress(box, job))
+        self.assertFalse(_controller_claim.clear_shared_pause(box.directory, lambda record: True))
+
+    def unnamed_job(self, box):
+        """A job admitted after the report: no report paused its authority."""
+        return box.add_job(1)[0]
+
+    def test_a_failed_record_write_leaves_a_barrier(self):
+        box, job = self.box_and_job()
+        with failing_record_write():
+            self.refused_report(box)
+        self.assertEqual(len(self.pending(box)), 1)
+        self.assertFalse((box.directory / "controller" / "shared-pause.json").exists())
+        self.assertTrue(box.authority.load(job)["paused"])  # every active job is still paused
+        other = self.unnamed_job(box)
+        self.assertEqual(_controller_claim.require_held().shared_pause, "unreadable")
+        self.assert_readers_fail_closed(box, other)
+        self.assertEqual(len(self.pending(box)), 1)  # no reader and no clear removes it
+
+    def test_an_interrupted_report_leaves_a_barrier(self):
+        box, job = self.box_and_job()
+        with patch.object(_controller_claim, "write_private", side_effect=Interrupted):
+            with self.assertRaises(Interrupted):
+                self.report(box)
+        self.assertEqual(len(self.pending(box)), 1)
+        self.assertFalse(box.authority.load(job)["paused"])
+        self.assert_readers_fail_closed(box, job)
+
+    def test_a_later_successful_report_removes_only_its_own_pending_file(self):
+        box, _ = self.box_and_job()
+        with failing_record_write():
+            self.refused_report(box)
+        stale = self.pending(box)
+        self.report(box, "state divergence")
+        self.assertEqual(self.pending(box), stale)
+        self.assertEqual(_controller_claim.shared_pause_state(box.directory), "unreadable")
+
+    def test_a_successful_report_leaves_no_pending_file(self):
+        box, job = self.box_and_job()
+        self.assertEqual(self.report(box)["paused"], [job["id"]])
+        self.assertEqual(self.pending(box), [])
+        self.assertEqual(_controller_claim.shared_pause_state(box.directory), "active")
+
+    def test_when_nothing_can_be_written_the_claim_directory_is_made_inaccessible(self):
+        for label, fault in (("the pending file cannot be created", failing_pending_create),
+                             ("the pending file cannot be synced", None)):
+            with self.subTest(label):
+                box, job = self.box_and_job(f"mode-{len(label)}")
+                controller = box.directory / "controller"
+                with failing_record_write(), (fault() if fault else failing_sync_of(controller)):
+                    self.refused_report(box)
+                self.assertEqual(stat.S_IMODE(os.lstat(controller).st_mode), 0)
+                self.assertTrue(box.authority.load(job)["paused"])
+                other = self.unnamed_job_without_claim(box)
+                self.assert_readers_fail_closed(box, other)
+                with self.assertRaises(_controller_claim.ClaimError) as caught:
+                    _controller_claim.require_held()
+                self.assertEqual(caught.exception.category, "record unreadable")
+
+    def unnamed_job_without_claim(self, box):
+        """add_job would claim again, which an inaccessible claim directory refuses."""
+        with patch("nomination_fixtures.ensure_claim"):
+            return box.add_job(1)[0]
+
+    def test_a_claim_directory_that_fails_to_open_once_is_left_inaccessible(self):
+        box, job = self.box_and_job()
+        real, failed = _controller_claim.open_directory, []
+
+        def once(path):
+            if not failed:
+                failed.append(path)
+                raise OSError("injected open failure")
+            return real(path)
+
+        with patch.object(_controller_claim, "open_directory", side_effect=once):
+            self.refused_report(box)
+        self.assertEqual(stat.S_IMODE(os.lstat(box.directory / "controller").st_mode), 0)
+        self.assertTrue(box.authority.load(job)["paused"])
+        self.assert_readers_fail_closed(box, self.unnamed_job_without_claim(box))
+
+    def test_a_linked_claim_directory_is_never_changed_by_path(self):
+        box, _ = self.box_and_job()
+        _controller_claim.reset_claim()
+        controller, moved = box.directory / "controller", box.directory / "moved"
+        controller.rename(moved)
+        controller.symlink_to(moved)
+        self.refused_report(box)
+        self.assertEqual(stat.S_IMODE(os.lstat(moved).st_mode), 0o700)
+
+    def test_a_barrier_raised_during_a_recovery_dispatches_nothing(self):
+        """The decision holds a clearable pause; a report that cannot write then arrives before the resume write,
+        or before the clear reads the record."""
+        for label, point, written in (("before the resume write", "_reserve", 0),
+                                      ("before the clear reads the record", "_clear_shared_pause", 1)):
+            with self.subTest(label):
+                box, job = self.box_and_job(f"during{point}")
+                self.report(box)
+                record = box.directory / "controller" / "shared-pause.json"
+                before = record.read_bytes()
+                gate, run_path = self.gate(box), self.run_path(box)
+                executor, event = FakeEffectExecutor(), box.fresh(FIRST_COMMENT + 1)
+                original = getattr(gate, point)
+
+                def report():
+                    with failing_record_write():
+                        self.refused_report(box)
+
+                def interleaved(*args):
+                    if point == "_reserve":
+                        result = original(*args)
+                        report()
+                        return result
+                    report()
+                    return original(*args)
+
+                with patch.object(gate, point, side_effect=interleaved), creation_lock(box.lock_path) as handle:
+                    decision = gate.resume(job, event, run_path, creation_lock=handle, executor=executor)
+                self.assertEqual((decision.allowed, decision.blocker, decision.executed,
+                                  decision.cleared_shared_pause), (False, "shared pause active", False, False))
+                self.assertEqual((executor.calls, record.read_bytes()), ([], before))
+                self.assertEqual((box.authority.load(job)["paused"], len(box.authority.load(job)["history"])),
+                                 (True, written))
+
+    def test_a_job_local_pause_that_cannot_be_written_leaves_a_barrier(self):
+        for label, fault in (
+                ("the authority write fails", lambda box: patch.object(
+                    _nomination_authority, "write_private", side_effect=OSError("injected write failure"))),
+                ("the witness sync fails for the pause and the read back",
+                 lambda box: failing_sync_of(box.directory / "witness")),
+                ("the active jobs cannot be listed", lambda box: patch.object(
+                    box.store, "active_bound_jobs",
+                    side_effect=_nomination_store.NominationStoreError("injected")))):
+            with self.subTest(label):
+                box, job = self.box_and_job(f"local-{len(label)}")
+                with fault(box):
+                    self.refused_report(box, "check failed", job["id"])
+                # The fault is gone and the job was never paused: only the barrier holds it back.
+                self.assertFalse(box.authority.load(job)["paused"])
+                self.assertEqual(len(self.pending(box)), 1)
+                self.assert_readers_fail_closed(box, job)
+
+    def test_a_job_local_job_that_reads_back_as_paused_needs_no_barrier(self):
+        box, job = self.box_and_job()
+        real = box.authority.pause
+
+        def pause_then_fail(*args, **kwargs):
+            real(*args, **kwargs)
+            raise AuthorityError("authority unreadable")
+
+        with patch.object(box.authority, "pause", side_effect=pause_then_fail):
+            result = self.report(box, "check failed", job["id"])
+        self.assertEqual(result["unreachable"], [job["id"]])
+        self.assertEqual(self.pending(box), [])
+        self.assertFalse(self.may_progress(box, job))
+
+
 if __name__ == "__main__":
     unittest.main()
