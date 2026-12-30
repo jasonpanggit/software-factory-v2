@@ -274,7 +274,10 @@ def main():
         model = argv[argv.index("--model") + 1]
         if job.get("pipeline") != "nominated":
             (FACTORY / "jobs" / args.job_id / "usage").mkdir(exist_ok=True)
-            result = subprocess.run(argv, cwd=REPO)
+            keys = ("FACTORY_CONTROLLER", "FACTORY_CONTROLLER_COMMAND")  # the role never gets the session
+            environment = ({key: value for key, value in os.environ.items() if key not in keys}
+                           if any(key in os.environ for key in keys) else None)
+            result = subprocess.run(argv, cwd=REPO, env=environment)
             if result.returncode == 0 and not model_observed(argv[argv.index("--session-id") + 1], model):
                 raise ValueError("requested model invocation could not be verified")
             sys.exit(result.returncode)
@@ -343,6 +346,9 @@ def main():
         reserve_role_launch(args.role, "role")
         try:
             options = {"env": provider_environment(os.environ)} if git_guard_active() else {}
+            keys = ("FACTORY_CONTROLLER", "FACTORY_CONTROLLER_COMMAND")  # the role never gets the session
+            if not options and any(key in os.environ for key in keys):
+                options = {"env": {key: value for key, value in os.environ.items() if key not in keys}}
             result = subprocess.run(argv, cwd=REPO, **options)
         finally:
             role_launch_boundary(job, args.role, approval, "after-role")
