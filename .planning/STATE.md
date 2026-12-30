@@ -1,10 +1,10 @@
 ---
 gsd_state_version: "1.0"
-milestone: v0.3
-milestone_name: Durable Intake and Controller Safety
+milestone: v0.4
+milestone_name: Single-Host Intake and Controller Safety
 status: planning
-last_updated: "2026-12-28T13:59:57.529Z"
-last_activity: 2026-12-28
+last_updated: "2026-12-30T02:37:36.513Z"
+last_activity: 2026-12-30
 progress:
   total_phases: 0
   completed_phases: 0
@@ -17,18 +17,20 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-21)
+See: .planning/PROJECT.md (updated 2026-12-30)
 
 **Core value:** A maintainer can nominate a well-scoped issue and see it carried through implementation, verification, review, and an accurately reported merge outcome.
-**Current focus:** none. v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 and HOST-02 are carried forward as unmet. Open items are in `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md` (O-24 is rated a blocker before production use). No Gate A or Gate B is open. Next: `/gsd-new-milestone` when the maintainer chooses.
+**Current focus:** v0.4, design and planning only: single-host intake and controller safety on the path that runs (maintainer scope confirmation, 2026-12-30: option "A"). No Gate A or Gate B is open.
+
+v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 and HOST-02 were carried forward as unmet. Open items are in `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md` (O-24 is rated a blocker before production use). `.planning/phases/` is kept in place, not archived.
 
 ## Current Position
 
-Phase: 7, 8, 8.1, 8.2 (reduced slice) and 9 executed; milestone closed
-Plan: all planned v0.3 plans executed
-Status: closed with gaps; Phase 8 is not verified and no code beyond the closed Gate A grants is authorized
-Last activity: 2026-12-30 — replay protection and the configuration activation committed and pushed (856 tests OK locally, Linux CI passed); v0.3 closed
-Previous activity: 2026-12-29 — Phase 8.1 executed under its own Gate A, then one approved review-fix round (offline, local commits): 835 tests OK, legacy tests byte-identical. The re-check says the three fixes are partial (O-23 to O-25 open; O-24 rated a blocker before production use). INTAKE-01 and HOST-02 remain unmet. Gate B not granted. Draft PR #3 holds the pre-8.1 state; 8.1 commits are not pushed.
+Phase: Not started (defining requirements)
+Plan: —
+Status: Defining requirements
+Last activity: 2026-12-30 — Milestone v0.4 started
+
 
 ## Gate A — replay protection on the live path (granted 2026-12-30 by the maintainer)
 

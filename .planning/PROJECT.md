@@ -19,7 +19,8 @@ A maintainer can nominate a well-scoped issue and see it carried through impleme
 
 ### Active
 
-- [ ] An explicitly nominated, eligible issue can enter one auditable intake path; labels may route work but do not grant authority.
+- [ ] (v0.4) An explicitly nominated, eligible issue can enter one auditable intake path; labels may route work but do not grant authority.
+- [ ] (v0.4) On one machine and account, at most one controller acts on a target, and recovery never blindly replays an ambiguous effect.
 - [ ] Local and Actions-hosted execution can share a verified pipeline contract for one GitHub.com repository. **Blocked** until the Actions publication identity and normal required-check trigger path are selected and verified.
 - [ ] Shared job state has one trusted persistence boundary, with nomination, state mutation, and external-effect authority separated and auditable.
 - [ ] Cross-host concurrency, takeover, and recovery are safe against stale workers and already-dispatched effects. **Blocked** until a qualified effect-fencing and recovery mechanism is selected and proven; state-ref compare-and-swap alone is insufficient.
@@ -48,7 +49,21 @@ A maintainer can nominate a well-scoped issue and see it carried through impleme
 - Proposed recovery uses a scheduled one-pass reconciler; confirmed dispatch failures are bounded, ambiguous delivery stays unknown until authoritative reconciliation, and wake-up grants no controller authority. Unique attempt refs, active-attempt identity, and expected head gate readiness; late PRs are quarantined.
 - Use GSD for project context, phase sequencing, and verification. Use Spec Kit for detailed feature specifications and implementation tasks; keep them at different levels rather than maintaining duplicate authoritative backlogs.
 
-## Current Milestone: v0.3 — Durable Intake and Controller Safety
+## Current Milestone: v0.4 — Single-Host Intake and Controller Safety
+
+**Goal:** Design and plan how the nomination path that actually runs gets durable maintainer intake (INTAKE-01) and safe single-controller operation on one machine and account.
+
+**Target features:**
+- INTAKE-01 on one host, including queued processing: authorized, deduplicated, provenance-bound nomination with permission re-checks before each protected effect.
+- One job per issue across checkouts, with no older command that bypasses the checks.
+- Single-controller safety on one host (the single-host part of HOST-02): one active controller, effect fencing, and recovery that never blindly replays an ambiguous effect.
+- The open Phase 8 items that block connecting the offline modules: O-03, O-04, O-06, O-11, O-12, O-13, O-19, O-22 to O-25, and O-05 if takeover is enabled.
+
+**Not in this milestone:** cross-host and Actions-host exclusivity (the rest of HOST-02) and HOST-01. Both stay unmet and deferred. No production-readiness claim.
+
+**Boundary:** design and planning first. No product code until explicit Gate A approval after plan review; any model call, sandbox write, or live GitHub validation separately requires Gate B and its readiness items.
+
+## Previous Milestone: v0.3 — Durable Intake and Controller Safety
 
 **Closed 2026-12-30 by the maintainer, not fully verified.** Delivered: an offline Phase 8 slice with open items
 (unwired), the reduced operator-run nomination path with one passing live sandbox run, a dashboard view and local
@@ -83,6 +98,7 @@ replay protection. INTAKE-01 and HOST-02 are carried forward as unmet. No next m
 | Bound v0.2 to a controlled proof for one GitHub.com target, without production-readiness claims. | Keeps the milestone tied to the accepted v0.1 evidence and limits new platform assumptions. | — Accepted |
 | Treat HOST-01 and HOST-02 as blocked requirements until their explicit proof obligations are met. | A state writer or state-ref CAS does not by itself establish a compliant Actions publication path or fence in-flight external effects. | — Accepted baseline |
 | Close v0.2 with HOST-01, HOST-02 and INTAKE-01 carried forward; start v0.3 scoped to INTAKE-01 and HOST-02 and defer HOST-01. | INTAKE-01 and HOST-02 can be designed and proven offline; HOST-01 depends on external prerequisites (Actions publication identity, required-check trigger path) that do not yet exist. | — Accepted (maintainer, 2026-12-28) |
+| Scope v0.4 to one machine and account: prove INTAKE-01 there and split HOST-02 into a single-host part (in scope) and a cross-host part (deferred with HOST-01, unmet). | There is no second host and no Actions publisher, so HOST-02 as written cannot be accepted; the offline modules change nothing until they are connected to the path that runs. | — Accepted (maintainer, 2026-12-30: "A") |
 | Keep Gate A (offline implementation) separate from Gate B (live validation). | Planning approval is not authorization for code changes, model calls, sandbox writes, or GitHub/Actions effects. | — Accepted |
 | Close v0.3 with INTAKE-01 and HOST-02 carried forward as unmet. | The planned phases were executed; the remaining work is new scope and, for cross-host safety, needs a second host. | — Accepted (maintainer, 2026-12-30) |
 
@@ -102,4 +118,4 @@ This document evolves at phase transitions and milestone boundaries.
 3. Update context with current evidence, user feedback, and known gaps.
 
 ---
-*Last updated: 2026-12-23 after Phase 04 discussion*
+*Last updated: 2026-12-30 at the start of milestone v0.4*
