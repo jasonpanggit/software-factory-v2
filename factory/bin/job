@@ -1707,7 +1707,12 @@ def cmd_merge(job):
     if merged.returncode != 0:
         git(job, "merge", "--abort", check=False)
         return fail(f"The branch conflicts with {BASE}:\n\n```\n{merged.stdout.strip()}\n```")
-    gate = subprocess.run([str(BIN / "gate"), job["id"], "--merge"], capture_output=True, text=True)
+    from _nominated_runner import controller_child_environment
+
+    argv = [str(BIN / "gate"), job["id"], "--merge"]
+    environment = controller_child_environment(argv, REPO, None)
+    gate = subprocess.run(argv, capture_output=True, text=True,
+                          **({} if environment is None else {"env": environment}))
     if gate.returncode != 0:
         return fail(f"The gate failed after syncing with {BASE}. "
                     f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")

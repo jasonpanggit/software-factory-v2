@@ -369,6 +369,28 @@ def _checked(checkout, *, command, environment, verify_origin, ledger_later, ver
         os.environ.update(removed)
 
 
+def controller_child_environment(argv, root, environment):
+    """The environment for starting `argv`. A factory command under `root/factory/bin` that a command holding
+    the lock starts also gets the session token and the command nonce (D-01); every other start keeps
+    `environment`. An adopted session holds only the token's digest, so without a given token there is nothing
+    to pass on and the child is refused."""
+    from _controller_claim import command_nonce
+
+    nonce, session = command_nonce(), _kept_session()
+    if nonce is None or session is None or session["token"] is None:
+        return environment
+    program, *arguments = [str(item) for item in argv]
+    if program == sys.executable and arguments:
+        program, *arguments = arguments
+    if not os.path.isabs(program) or Path(program).resolve().parent != Path(root).resolve() / "factory" / "bin":
+        return environment
+    # `runner-inputs` runs no check, so the values would stay for its git calls in the job worktree.
+    if Path(program).name == "job" and arguments[:1] == ["runner-inputs"]:
+        return environment
+    return {**(os.environ if environment is None else environment),
+            CONTROLLER_TOKEN: session["token"], CONTROLLER_NONCE: nonce}
+
+
 @contextmanager
 def controller_command(checkout, *, command, environment, verify_origin=False, ledger_later=False):
     """The one check of a state-changing command, held for its whole run. In order: the session; the safety

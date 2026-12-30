@@ -405,9 +405,12 @@ def ordinary_decisions(run, operation, approval):
 
 
 def execute_command(root, argv):
+    from _nominated_runner import controller_child_environment
+
     guard_git(root)
     try:
-        result = subprocess.run(argv, cwd=root, env=child_environment(), capture_output=True, text=True, check=False)
+        environment = controller_child_environment(argv, root, child_environment())
+        result = subprocess.run(argv, cwd=root, env=environment, capture_output=True, text=True, check=False)
     except OSError as exc:
         raise ValidationError(f"could not start {Path(argv[0]).name}: {type(exc).__name__}") from exc
     return result.returncode, result.stdout

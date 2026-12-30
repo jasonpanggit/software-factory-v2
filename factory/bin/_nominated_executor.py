@@ -25,6 +25,8 @@ PREFLIGHT_RETRY_DELAY = 1
 
 
 def command(root, argv, environment=None, *, timeout=None, before_dispatch=None):
+    from _nominated_runner import controller_child_environment
+
     guard_git_boundary(root)
     if before_dispatch is not None:
         before_dispatch()
@@ -33,6 +35,7 @@ def command(root, argv, environment=None, *, timeout=None, before_dispatch=None)
         child = child_environment(environment)
         if child is not None and LOCK_FD in child:
             options["pass_fds"] = (int(child[LOCK_FD]),)
+        child = controller_child_environment(argv, root, child)
         result = subprocess.run(argv, cwd=root, env=child, capture_output=True,
                                 text=True, check=False, **options)
     except subprocess.TimeoutExpired as exc:
