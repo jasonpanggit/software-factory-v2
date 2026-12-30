@@ -75,7 +75,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from _controller_claim import (CLAIM_DIRECTORY, SHARED_PAUSE_NAME, ClaimError, acquire, clear_shared_pause,
-                               held_state_root, require_held, shared_pause_record)
+                               held_state_root, require_held, reset_claim, shared_pause_record)
 from _effect_checkpoint import bind_digest, effect_name
 from _effect_fence import FenceDescription, FenceError, authorize_transfer, reconcile, same_host_evidence
 from _nomination_authority import (CONFIRMED, STARTED, UNKNOWN, AuthorityError, NominationAuthority, record_witness,
@@ -292,6 +292,29 @@ class RecoveryGate:
         self._update(job_id, change)
 
     # ---- same-host exclusion ------------------------------------------------------------
+
+    def take_over_or_release(self, controller_id, jobs, run_path):
+        """The ONLY sanctioned takeover entry: take_over, releasing the claim it took after any failed step
+        (O-05), so a replacement that could not establish exclusion does not keep holding it. The durable
+        epoch stays advanced. A claim this process held before the call is left alone. Returns take_over's
+        result unchanged. Takeover is NOT enabled on the live path: nothing calls this."""
+        root = str(self.state_root)
+        held_before = held_state_root() == root
+
+        def taken_here():
+            return not held_before and held_state_root() == root
+
+        try:
+            result = self.take_over(controller_id, jobs, run_path)
+        except BaseException:
+            if taken_here():
+                reset_claim()
+            raise
+        # taken_here: take_over reads an OSError raised while spending as a run lock problem and tries again,
+        # which is refused without an epoch while this process already holds the new claim.
+        if not result["established"] and (result["epoch"] is not None or taken_here()):
+            reset_claim()
+        return result
 
     def take_over(self, controller_id, jobs, run_path):
         """Same-host replacement: take the run lock without contention, take the claim for a new epoch
