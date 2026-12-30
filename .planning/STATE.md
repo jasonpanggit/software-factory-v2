@@ -38,6 +38,14 @@ Last activity: 2026-12-30 — Phase 10 complete offline. Full suite 942 tests OK
 Next action: plan Phase 11 (`/gsd-plan-phase 11`, after its context is gathered). Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from this code refuse until that is approved; the branch is not pushed.
 
 
+## Phase 10 push and draft PR (authorized 2026-12-30 by the maintainer)
+
+Maintainer decision: "push_draft_pr" ("Approve: push and open a draft PR, then check CI"). This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** pushing `jasonpanggit-phase-10-planning`, opening a draft pull request against `master` and reading its CI result.
+
+**Not permitted:** merging; `state-setup` against the real HOME; live runs; factory model calls; Phase 11 implementation.
+
 ## Gate A — Phase 10 (granted 2026-12-30 by the maintainer)
 
 Maintainer decision: "fix_and_gate_a" ("Approve: apply both fixes and grant Gate A; code review verifies them"). This is a receipt of the operator's decision, not proof of identity.
