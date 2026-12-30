@@ -5,12 +5,14 @@ child processes. The token is synthetic, and only the presence of the two variab
 command is refused by anything here.
 """
 
+import ast
 import json
 import os
 import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,11 +25,39 @@ import _controller_claim
 import _nominated_executor
 import _nominated_validation
 import test_controller_session as session  # a module import: its TestCases must not be collected here
-from _config import worker_policy
+from _config import check_environment, nominated_policy, worker_policy
+from _nominated_git_guard import provider_environment
+from _nominated_validation import (CONTROLLER_FILES, NOMINATION_CONTROLLER_FILES, NOMINATION_FACTORY_FILES,
+                                   context, controller_names)
+from _proof_cli import acp_has_model
 
 CODE = ROOT / "factory" / "bin"
 SESSION = ("FACTORY_CONTROLLER", "FACTORY_CONTROLLER_COMMAND")
+GIVEN = {"FACTORY_CONTROLLER": "f" * 64, "FACTORY_CONTROLLER_COMMAND": "e" * 32}  # synthetic
 NO_LOCK = {"capture_output": True, "text": True, "check": False}
+MODEL = "gpt-6.2-sol"
+# The modules this phase connects to the running commands (O-11 note).
+CONNECTED = ("_controller_claim.py", "_recovery_gate.py", "_retry_budget.py", "_effect_fence.py",
+             "_effect_checkpoint.py", "_nomination_authority.py", "_nomination_store.py")
+# Stands in for Copilot, as the model probe (--acp) and as a role; logs the presence of the variables only.
+FAKE_COPILOT = """#!{python}
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+had = [n for n in ("FACTORY_CONTROLLER", "FACTORY_CONTROLLER_COMMAND") if n in os.environ]
+with open({log!r}, "a") as log:
+    log.write(json.dumps(["probe" if "--acp" in args else "role", had]) + "\\n")
+if "--acp" in args:
+    for line in iter(sys.stdin.readline, ""):
+        result = {{"models": {{"availableModels": [{{"modelId": {model!r}}}]}}}}
+        print(json.dumps({{"jsonrpc": "2.0", "id": json.loads(line)["id"], "result": result}}), flush=True)
+else:
+    events = Path(os.environ["COPILOT_HOME"]) / "session-state" / args[args.index("--session-id") + 1]
+    events.mkdir(parents=True)
+    message = {{"type": "assistant.message", "data": {{"model": args[args.index("--model") + 1]}}}}
+    (events / "events.jsonl").write_text(json.dumps(message) + "\\n")
+    Path({output!r}).write_text("risk: low\\n")
+"""
 
 # Prints which of the two variables this process was given; never a value.
 PRESENCE = ("import json, os; print(json.dumps([n for n in ('FACTORY_CONTROLLER', 'FACTORY_CONTROLLER_COMMAND') "
@@ -172,6 +202,143 @@ class FactoryChildTests(session.SessionTestCase):
         self.assertIsNone(spy.call_args.kwargs["env"])
         self.assertEqual(json.loads(output),
                          {"command": "sync", "result": session.PREFIX + "no controller session", "had": []})
+
+
+class LaunchEnvironmentTests(unittest.TestCase):
+    """The real `dispatch.main` and model probe in a temporary checkout, with a fake copilot on PATH."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        tools = Path(temp.name).resolve()
+        self.root, self.factory = tools / "checkout", tools / "checkout" / "factory"
+        self.folder = self.factory / "jobs" / "001-job"
+        self.folder.mkdir(parents=True)
+        agents = self.root / ".github" / "agents"
+        agents.mkdir(parents=True)
+        (agents / "factory-nominated-intake.agent.md").write_text(
+            "---\nname: factory-nominated-intake\ndescription: Test role\ntools: [read]\n---\n")
+        self.config = json.loads((CODE.parent / "config.json").read_text())
+        self.config["single_issue_model"] = MODEL
+        (self.factory / "config.json").write_text(json.dumps(self.config))
+        self.log = tools / "copilot.log"
+        binary = tools / "bin"
+        binary.mkdir()
+        fake = binary / "copilot"
+        fake.write_text(FAKE_COPILOT.format(python=sys.executable, log=str(self.log), model=MODEL,
+                                            output=str(self.folder / "intake.md")))
+        fake.chmod(0o700)
+        self.authorization = tools / "authorization.json"
+        self.authorization.write_text(json.dumps({
+            "model_calls": True, "job": "001-job", "issue": 1, "repository": "example/project",
+            "operator": "operator", "model": MODEL}))
+        environment = patch.dict(os.environ, {
+            "HOME": str(tools / "home"), "COPILOT_HOME": str(tools / "copilot"),
+            "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}", **GIVEN})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.dispatch = runpy.run_path(str(CODE / "dispatch"))["main"].__globals__
+        self.dispatch.update(REPO=self.root, FACTORY=self.factory)
+
+    def launch(self, *, nominated, guard=False):
+        """Run dispatch for the intake role; returns the call that started the role."""
+        model_policy = nominated_policy(self.config) if nominated else worker_policy(self.config, False)
+        (self.folder / "job.json").write_text(json.dumps({
+            "id": "001-job", "issue": 1, "stage": "intake", "round": 0, "pr": None, "branch": "factory/001-job",
+            "worktree": str(self.root / ".worktrees" / "001-job"), "model_policy": model_policy,
+            "issue_url": "https://github.com/example/project/issues/1",
+            **({"pipeline": "nominated"} if nominated else {})}))
+        argv = ["dispatch", "001-job", "intake"]
+        if nominated:
+            argv += ["--authorization", str(self.authorization)]
+        overrides = {}
+        if guard:  # the guard's own checks need a running controller action; only its launch path is wanted
+            overrides = {name: (lambda *_, **__: None) for name in
+                         ("guard_role_git", "role_launch_boundary", "reserve_role_launch")}
+            overrides["git_guard_active"] = lambda: True
+        (self.folder / "intake.md").unlink(missing_ok=True)
+        self.log.unlink(missing_ok=True)
+        with patch.dict(self.dispatch, overrides), patch.object(sys, "argv", argv), \
+                patch.object(subprocess, "run", wraps=subprocess.run) as run, \
+                self.assertRaises(SystemExit) as ended:
+            self.dispatch["main"]()
+        self.assertEqual(ended.exception.code, 0)
+        return run.call_args
+
+    def started(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_no_role_or_probe_gets_the_session_on_any_launch_path(self):
+        for label, options, expected in (
+                ("ordinary", {"nominated": False}, [["role", []]]),
+                ("nominated, guard active", {"nominated": True, "guard": True}, [["probe", []], ["role", []]]),
+                ("nominated, guard inactive", {"nominated": True}, [["probe", []], ["role", []]])):
+            for given in (SESSION, SESSION[:1], SESSION[1:]):
+                with self.subTest(label, given=given), patch.dict(os.environ):
+                    for name in set(SESSION) - set(given):
+                        del os.environ[name]
+                    call = self.launch(**options)
+                    self.assertEqual(self.started(), expected)
+                    self.assertEqual(set(call.kwargs), {"cwd", "env"})
+                    self.assertEqual(set(SESSION) & set(call.kwargs["env"]), set())
+                    self.assertEqual(call.kwargs["env"]["PATH"], os.environ["PATH"])
+                    self.assertEqual({name for name in SESSION if name in os.environ}, set(given))
+
+    def test_without_the_session_the_launches_are_built_as_before(self):
+        for name in SESSION:
+            del os.environ[name]  # restored by the patch.dict of setUp
+        self.assertEqual(self.launch(nominated=False).kwargs, {"cwd": self.root, "env": None})
+        self.assertEqual(self.launch(nominated=True).kwargs, {"cwd": self.root})
+        self.assertEqual(self.launch(nominated=True, guard=True).kwargs,
+                         {"cwd": self.root, "env": provider_environment(os.environ)})
+
+    def test_the_probe_provider_and_checks_environments_drop_the_session(self):
+        for label, environment in (("a given environment", dict(os.environ)), ("an inherited one", None)):
+            with self.subTest(label):
+                self.log.unlink(missing_ok=True)
+                self.assertTrue(acp_has_model(self.root.parent, environment, model=MODEL))
+                self.assertEqual(self.started(), [["probe", []]])
+        self.assertEqual(set(SESSION) & set(provider_environment(os.environ)), set())
+        self.assertEqual(set(SESSION) & set(check_environment()), set())
+
+
+class PinTests(unittest.TestCase):
+    def run_binding(self, **grant):
+        return {"version": 3, "mode": "ordinary", "scenario": "ordinary", "issue": 1, "base": "main",
+                "repository": "example/project", "scenarios": {"ordinary": {"job": None}}, "grant": grant}
+
+    def pins(self, run):
+        with patch.object(_nominated_validation, "checkout_context", return_value={}):
+            return set(context(ROOT, run, "preflight")["factory_files"])
+
+    def test_only_a_grant_with_a_nomination_pins_the_connected_modules(self):
+        connected = {f"factory/bin/{name}" for name in CONNECTED}
+        bound, unbound = self.run_binding(nomination={"comment_id": 1}), self.run_binding()
+        self.assertLessEqual(set(CONNECTED), set(controller_names(bound)))
+        self.assertLessEqual(connected, self.pins(bound))
+        self.assertEqual(set(CONNECTED) & set(controller_names(unbound)), set())
+        self.assertEqual(connected & self.pins(unbound), set())
+        self.assertEqual(set(CONNECTED) & set(CONTROLLER_FILES), set())
+
+    def test_every_module_a_factory_command_imports_is_pinned(self):
+        sources = {path.stem: path for path in CODE.glob("*.py")}
+        commands = ("job", "dispatch", "route", "gate", "nominate")
+        sources.update({name: CODE / name for name in commands})
+        reached, waiting = set(), [*commands, "_nominated_runner"]
+        while waiting:
+            name = waiting.pop()
+            if name in reached:
+                continue
+            reached.add(name)
+            for node in ast.walk(ast.parse(sources[name].read_text())):
+                if isinstance(node, ast.Import):
+                    waiting += [alias.name for alias in node.names if alias.name in sources]
+                elif isinstance(node, ast.ImportFrom) and node.module in sources:
+                    waiting.append(node.module)
+        pinned = {name.removesuffix(".py") for name in (
+            *CONTROLLER_FILES, *NOMINATION_CONTROLLER_FILES, *NOMINATION_FACTORY_FILES, *commands,
+            "_nominated_git_guard.py", "_nominated_grant.py", "_intake_admission.py")}
+        self.assertEqual(sorted(reached - pinned), [])
 
 
 if __name__ == "__main__":
