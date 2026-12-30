@@ -3,8 +3,22 @@
 One ownership record, keyed on the configured TARGET repository and not on any run
 path, decides which single controller on this host may claim work or start
 protected effects of nomination-bound jobs. The record lives under
-`<state root>/controller/` (the checkout's factory/.local-state/ in production)
-beside a lock file that the holder keeps open for the life of the claim.
+`<state root>/controller/` (the state root is the account's safety-state
+directory, `_safety_state.state_directory()`; no production code builds this
+module today) beside a lock file that the holder keeps open for the life of the
+claim.
+
+A failure that cannot be recorded leaves a BARRIER. A shared report creates its
+own `shared-report-<random>.pending` file there before it writes the pause
+record and removes it only after that write succeeded; while any such file
+exists every reader treats the shared pause as unreadable. When even that file
+cannot be made, the directory is made inaccessible (mode 0), which every reader
+refuses too. A job-local failure that can neither pause the job nor read it back
+as paused leaves the same barrier. No command clears a barrier. Limits: when
+neither the file nor the mode change can be made, or there is no claim directory
+yet, only the job pauses that succeeded hold; deleting `shared-pause.json` or a
+pending file by hand, or restoring the directory's mode by hand, removes that
+barrier.
 
 Scope, stated plainly: this is LOCAL SAME-HOST EXCLUSION ONLY. An advisory flock
 on a local file excludes another process on this machine that opens the same
@@ -40,6 +54,7 @@ import os
 import re
 import secrets
 import stat
+from contextlib import contextmanager
 from pathlib import Path
 
 from _nomination_authority import AuthorityError
@@ -51,6 +66,8 @@ RECORD_NAME = "claim.json"
 LOCK_NAME = "claim.lock"
 SHARED_PAUSE_NAME = "shared-pause.json"
 SHARED_PAUSE_LOCK = "shared-pause.lock"
+# One per report that has not (yet) recorded its pause: shared-report-<random>.pending (the barrier).
+PENDING_PREFIX, PENDING_SUFFIX = "shared-report-", ".pending"
 MAX_BYTES = 4096
 CONTROLLER_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RECORD_KEYS = frozenset({"version", "repository_id", "repository", "controller_id", "epoch", "acquired_at"})
@@ -327,9 +344,9 @@ def require_held():
                 raise ClaimError("claim lost") from None  # the lock file was unlinked under the holder
             _verify_held_descriptor(held, directory, current)
             try:
-                pause = None if _read_shared_pause(directory) is None else "active"
+                pause = None if _read_shared_barrier(directory) is None else "active"
             except ClaimError:
-                pause = "unreadable"  # an unreadable pause record is still a pause (fail closed)
+                pause = "unreadable"  # an unreadable pause record, or a pending report, is still a pause
     except FileNotFoundError:
         raise ClaimError("record unreadable") from None
     except OSError:
@@ -437,6 +454,50 @@ def _read_shared_pause(directory):
     return data
 
 
+def _read_shared_barrier(directory):
+    """What every reader of the shared pause uses: a pending report file means a failure was not recorded, so
+    the pause is unreadable; otherwise the pause record."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        raise ClaimError("record unreadable") from None
+    if any(name.startswith(PENDING_PREFIX) and name.endswith(PENDING_SUFFIX) for name in names):
+        raise ClaimError("record unreadable")
+    return _read_shared_pause(directory)
+
+
+@contextmanager
+def _barrier(state_root):
+    """Open the claim directory and durably create this report's own pending file; yields (directory, name).
+    The file stays unless the caller removes it. When it cannot be made, the directory is made inaccessible
+    instead (a metadata change that works on a full disk; best effort) and ClaimError is raised."""
+    opened = False
+    try:
+        with _Directory(state_root) as directory:
+            opened = True
+            name = f"{PENDING_PREFIX}{secrets.token_hex(16)}{PENDING_SUFFIX}"
+            try:
+                os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                                 dir_fd=directory))
+                os.fsync(directory)
+            except OSError:
+                try:
+                    os.fchmod(directory, 0)
+                except OSError:
+                    pass
+                raise ClaimError("record unreadable") from None
+            yield directory, name
+    except (ClaimError, OSError):
+        if not opened:  # the directory could not be opened: the same change by path, never through a link
+            path = _directory_path(state_root)
+            try:
+                if stat.S_ISDIR(os.lstat(path).st_mode):
+                    os.chmod(path, 0)
+            except OSError:
+                pass
+        raise
+
+
 def _pause_authority(authority, job):
     """Pause one job's authority (idempotent). Returns True when it is paused afterwards."""
     for _ in range(2):  # one retry when a concurrent writer moved the revision
@@ -455,23 +516,33 @@ def _pause_authority(authority, job):
     return False
 
 
+def _reads_paused(authority, job):
+    try:
+        state = authority.load(job)
+    except (AuthorityError, NominationBindingError, NominationStoreError):
+        return False
+    return state is not None and state["paused"]
+
+
 def shared_pause_state(state_root):
     """Read-only: None when no shared pause is recorded, 'active' when one is, 'unreadable' when it cannot be
-    read (an unreadable record is still a pause: fail closed). Used by the effect checkpoint (F4)."""
+    read (an unreadable record, or a pending report, is still a pause: fail closed). Used by the effect
+    checkpoint (F4)."""
     try:
         with _Directory(state_root) as directory:
-            return None if _read_shared_pause(directory) is None else "active"
+            return None if _read_shared_barrier(directory) is None else "active"
     except ClaimError:
         return "unreadable"
 
 
 def shared_pause_record(state_root):
     """Read-only: the shared pause record as the STRICT reader validates it, None when there is none, or
-    'unreadable' when it cannot be read or does not validate (remediation C, C2: the recovery gate reads the
-    record with the same validator as every other reader, never with a looser one of its own)."""
+    'unreadable' when it cannot be read or does not validate, or a report is pending (remediation C, C2: the
+    recovery gate reads the record with the same validator as every other reader, never with a looser one of
+    its own)."""
     try:
         with _Directory(state_root) as directory:
-            return _read_shared_pause(directory)
+            return _read_shared_barrier(directory)
     except ClaimError:
         return "unreadable"
 
@@ -481,7 +552,8 @@ def clear_shared_pause(state_root, may_clear):
     (remediation C, C2). Under the lock the record is read with the strict validator, `may_clear(record)` is
     asked about THAT fresh record, and only then is it unlinked, so a report that added a kind after the
     caller's own earlier read cannot be erased. A record that is unreadable or does not validate is never
-    cleared. Returns True when no record exists afterwards (a missing record counts), False otherwise."""
+    cleared, and nothing is cleared while a report is pending. A pending file is never removed here.
+    Returns True when no record exists afterwards (a missing record counts), False otherwise."""
     try:
         with _Directory(state_root) as directory:
             try:
@@ -491,9 +563,9 @@ def clear_shared_pause(state_root, may_clear):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:
-                    record = _read_shared_pause(directory)
+                    record = _read_shared_barrier(directory)
                 except ClaimError:
-                    return False  # malformed: not clearable (fail closed)
+                    return False  # malformed or a report pending: not clearable (fail closed)
                 if record is None:
                     return True
                 try:
@@ -528,7 +600,11 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
 
     The shared pause record is updated under a lock and MERGED (concurrent reports never overwrite each
     other's kinds), every report gives it a new `generation`, and it is written even when the active jobs cannot
-    be enumerated (remediation A, F4): the enumeration failure is reported after the pause exists."""
+    be enumerated (remediation A, F4): the enumeration failure is reported after the pause exists.
+
+    A report that cannot be recorded leaves a barrier (see the module docstring): a shared report before its
+    record is written, a job-local report when the jobs cannot be listed or the named job neither pauses nor
+    reads back as paused; both raise 'record unreadable'. An unknown job id writes nothing."""
     scope = classify(kind)
     if not callable(clock) or not _int(clock()):
         raise ClaimError("invalid argument")
@@ -544,6 +620,8 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
         active, enumeration_error = {}, ClaimError("record unreadable")
     if scope == "job-local":
         if enumeration_error is not None:
+            with _barrier(state_root):
+                pass
             raise enumeration_error
         if not (isinstance(job_id, str) and job_id in active):
             raise ClaimError("unknown job")
@@ -553,7 +631,7 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
     record_error = None
     if scope == "shared":
         try:
-            with _Directory(state_root) as directory:
+            with _barrier(state_root) as (directory, pending):  # before the lock and the record
                 try:
                     lock = os.open(SHARED_PAUSE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600,
                                    dir_fd=directory)
@@ -573,13 +651,23 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
                         write_private(directory, SHARED_PAUSE_NAME, _encode(record), replace=True)
                     except (OSError, ValidationError):
                         raise ClaimError("record unreadable") from None
+                    os.unlink(pending, dir_fd=directory)  # recorded: only this report's own file
+                    os.fsync(directory)
                 finally:
                     os.close(lock)
         except ClaimError as error:
             record_error = error  # still pause every job below, then report the failure
+        except OSError:
+            record_error = ClaimError("record unreadable")
     paused, unreachable = [], []
     for job in targets:
         (paused if _pause_authority(authority, job) else unreachable).append(job["id"])
+    if scope == "job-local" and unreachable and not _reads_paused(authority, targets[0]):
+        # may_progress being False now is not enough: the same transient fault can block both the pause and
+        # the read, and the unpaused job would resume when it clears.
+        with _barrier(state_root):
+            pass
+        raise ClaimError("record unreadable")
     if record_error is not None:
         raise record_error
     if enumeration_error is not None:
@@ -595,7 +683,7 @@ def may_progress(state_root, job, *, authority):
         return True
     try:
         with _Directory(state_root) as directory:
-            if _read_shared_pause(directory) is not None:
+            if _read_shared_barrier(directory) is not None:
                 return False
         state = authority.load(job)
         return state is not None and not state["paused"]
