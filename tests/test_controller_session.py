@@ -8,7 +8,7 @@ import fcntl
 import json
 import os
 import pwd
-import signal
+import stat
 import subprocess
 import sys
 import time
@@ -896,6 +896,575 @@ class LeaseTests(SessionTestCase):
             self.assertStateBusy()
         with _safety_state.locked(exclusive=True):
             self.assertRefused("busy", self.lease())
+
+
+# ---- release and rebind ------------------------------------------------------
+
+
+class ReleaseTests(SessionTestCase):
+    def release(self, token=TOKEN_A, at=4000):
+        return _controller_claim.release_session(self.state, TARGET, _controller_claim.session_digest(token),
+                                                 clock=lambda: at)
+
+    def test_release_keeps_the_record_and_lets_a_new_session_start(self):
+        started = self.claim_session()
+        self.assertClaimError("not held", self.release)
+        with self.check(command="controller-release"):
+            self.assertClaimError("not holder", self.release, TOKEN_B)
+            self.assertEqual(self.claim_record(), started)
+            released = self.release()
+            self.assertEqual(released, {**started, "released_at": 4000})
+            self.assertEqual(self.claim_record(), released)
+            self.assertClaimError("released", self.release)
+        self.assertRefused("released")
+        seen = []
+        again = self.start(TOKEN_B, may_start=lambda record: seen.append(record["checkout"]) or True)
+        self.assertEqual((seen, again["checkout"], again["released_at"], again["epoch"]),
+                         ([str(self.root)], str(self.root), None, 2))
+
+    def test_a_factory_child_cannot_release(self):
+        self.claim_session()
+        with self.check():
+            nonce = _controller_claim.command_nonce()
+            code = ("import sys; sys.path.insert(0, sys.argv[1]); import _controller_claim as claim\n"
+                    "target = {'repository_id': int(sys.argv[3]), 'repository': sys.argv[4]}\n"
+                    "with claim.command_lock(sys.argv[2], target, nonce=sys.argv[5]):\n"
+                    "    try:\n"
+                    "        claim.release_session(sys.argv[2], target, sys.argv[6], clock=lambda: 1)\n"
+                    "    except claim.ClaimError as error:\n"
+                    "        print(error.category)\n")
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", code, str(CODE), str(self.state), str(safety.REPOSITORY_ID),
+                 safety.REPOSITORY, nonce, _controller_claim.session_digest(TOKEN_A)],
+                env=self.child_env(None), capture_output=True, text=True, timeout=60)
+        self.assertEqual((result.stdout.strip(), result.stderr), ("not held", ""))
+        self.assertIsNone(self.claim_record()["released_at"])
+
+    def test_bind_session_rewrites_the_checkout_and_pins_of_the_held_claim(self):
+        self.claim_session()
+        with self.check(command="controller-release"):
+            self.release()
+        other = self.checkout("other")
+        self.assertClaimError("not held", _controller_claim.bind_session, str(other), "1" * 64)
+        _controller_claim.acquire(self.state, TARGET, _controller_claim.session_digest(TOKEN_B), clock=lambda: 6000,
+                                  authorizer=lambda record, controller: True)
+        before = self.claim_record()
+        self.assertEqual(before["released_at"], 4000)
+        self.assertClaimError("invalid argument", _controller_claim.bind_session, "relative", "1" * 64)
+        bound = _controller_claim.bind_session(str(other), "1" * 64)
+        self.assertEqual(bound, {**before, "checkout": str(other), "pins": "1" * 64, "released_at": None})
+        self.assertEqual(self.claim_record(), bound)
+
+
+# ---- the barrier -------------------------------------------------------------
+
+# A real reporter. argv: code directory, state root, ready file, go file, and where it stops.
+REPORTER = r"""
+import os, sys, time
+from pathlib import Path
+code, state, ready, go, stop = sys.argv[1:]
+sys.path.insert(0, code)
+import _controller_claim
+
+
+class Store:
+    def active_bound_jobs(self):
+        return [{"id": "001-job"}] if stop == "before the first job pause" else []
+
+
+class Authority:
+    def load(self, job):
+        Path(ready).write_text("ready")
+        end = time.monotonic() + 60
+        while not os.path.exists(go) and time.monotonic() < end:
+            time.sleep(0.01)
+        return {"paused": True, "revision": 1}
+
+
+_controller_claim.report_failure(state, "state divergence", authority=Authority(), store=Store(), clock=lambda: 5)
+print("reported")
+"""
+
+# Converts in a real process that exits just before or just after the mode change.
+CONVERTER = r"""
+import os, sys
+code, state, point = sys.argv[1:]
+sys.path.insert(0, code)
+import _controller_claim
+real = os.chmod
+
+
+def chmod(*args, **kwargs):
+    if point == "before":
+        os._exit(7)
+    real(*args, **kwargs)
+    os._exit(7)
+
+
+os.chmod = chmod
+_controller_claim.convert_barrier(state)
+"""
+
+
+class Store:
+    def __init__(self, *jobs):
+        self.jobs = jobs
+
+    def active_bound_jobs(self):
+        return [{"id": job} for job in self.jobs]
+
+
+class Authority:
+    def __init__(self, during=None):
+        self.paused, self.during = [], during
+
+    def load(self, job):
+        if self.during is not None:
+            during, self.during = self.during, None
+            during()
+        return {"paused": job["id"] in self.paused, "revision": 1}
+
+    def pause(self, job, reason, *, revision):
+        self.paused.append(job["id"])
+
+
+class BarrierTestCase(SessionTestCase):
+    MARKER = "controller.barrier"
+
+    @property
+    def marker(self):
+        return self.state / self.MARKER
+
+    def pause_file(self, content=None):
+        path = self.claim_directory / "shared-pause.json"
+        path.touch(mode=0o600)
+        path.write_text(json.dumps({"version": 1, "at": 1, "jobs": [], "kinds": ["state divergence"]})
+                        if content is None else content)
+        return path
+
+    def pending_file(self):
+        path = self.claim_directory / f"shared-report-{'0' * 32}.pending"
+        path.touch(mode=0o600)
+        return path
+
+    def left(self):
+        """The barrier files that are there, and the claim directory's mode."""
+        mode = stat.S_IMODE(os.lstat(self.claim_directory).st_mode)
+        os.chmod(self.claim_directory, 0o700)
+        names = [name for name in os.listdir(self.claim_directory)
+                 if name == "shared-pause.json" or name.endswith(".pending")]
+        os.chmod(self.claim_directory, mode)
+        names += [self.MARKER] if os.path.lexists(self.marker) else []
+        return sorted("pending" if name.endswith(".pending") else name for name in names), mode
+
+    def report(self, *, store=None, authority=None, kind="state divergence", job_id=None):
+        return _controller_claim.report_failure(self.state, kind, authority=authority or Authority(),
+                                                store=store or Store(), clock=lambda: 5, job_id=job_id)
+
+    def assertReadersFailClosed(self):
+        self.assertEqual(_controller_claim.shared_pause_state(self.state), "unreadable")
+        self.assertEqual(_controller_claim.shared_pause_record(self.state), "unreadable")
+        self.assertFalse(_controller_claim.may_progress(self.state, {"nomination": {}}, authority=Authority()))
+        self.assertFalse(_controller_claim.clear_shared_pause(self.state, lambda record: True))
+
+    def clear(self, may_clear=lambda record: True):
+        return _controller_claim.clear_barrier(self.state, may_clear)
+
+
+class ConvertTests(BarrierTestCase):
+    def test_a_mode_0_directory_becomes_a_marker_that_every_reader_sees(self):
+        self.create_record()
+        _controller_claim.acquire(self.state, TARGET, "fixture-c1", clock=lambda: 3000)
+        os.chmod(self.claim_directory, 0)
+        self.assertTrue(_controller_claim.convert_barrier(self.state))
+        self.assertEqual(self.left(), ([self.MARKER], 0o700))
+        self.assertEqual(stat.S_IMODE(self.marker.lstat().st_mode), 0o600)
+        self.assertReadersFailClosed()
+        self.assertEqual(_controller_claim.require_held().shared_pause, "unreadable")
+        self.assertEqual(self.left(), ([self.MARKER], 0o700))  # no reader and no older clear removes it
+        self.assertFalse(_controller_claim.convert_barrier(self.state))
+
+    def test_an_existing_marker_is_fine_and_any_entry_at_its_name_counts(self):
+        self.create_record()
+        self.marker.symlink_to(self.tools / "nowhere")
+        self.assertReadersFailClosed()
+        os.chmod(self.claim_directory, 0)
+        self.assertTrue(_controller_claim.convert_barrier(self.state))
+        self.assertReadersFailClosed()
+
+    def test_the_mode_is_not_touched_when_the_marker_cannot_be_made_durable(self):
+        self.create_record()
+        os.chmod(self.claim_directory, 0)
+        real_open, real_fsync = os.open, os.fsync
+
+        def opening(path, *args, **kwargs):
+            if str(path).endswith(self.MARKER):
+                raise OSError("injected")
+            return real_open(path, *args, **kwargs)
+
+        def syncing(fd):
+            if os.path.samestat(os.fstat(fd), os.stat(self.state)):
+                raise OSError("injected")
+            return real_fsync(fd)
+
+        for label, fault in (("create", patch.object(os, "open", side_effect=opening)),
+                             ("sync", patch.object(os, "fsync", side_effect=syncing))):
+            with self.subTest(label):
+                with fault:
+                    self.assertClaimError("record unreadable", _controller_claim.convert_barrier, self.state)
+                self.assertEqual(stat.S_IMODE(os.lstat(self.claim_directory).st_mode), 0)
+
+    def test_a_linked_or_foreign_directory_is_never_changed(self):
+        self.create_record()
+        os.chmod(self.claim_directory, 0)
+        with patch.object(os, "getuid", return_value=os.getuid() + 1):
+            self.assertFalse(_controller_claim.convert_barrier(self.state))
+        self.assertEqual((stat.S_IMODE(os.lstat(self.claim_directory).st_mode), self.marker.exists()), (0, False))
+        os.chmod(self.claim_directory, 0o700)
+        moved = self.state / "moved"
+        self.claim_directory.rename(moved)
+        self.claim_directory.symlink_to(moved)
+        self.addCleanup(os.chmod, moved, 0o700)
+        os.chmod(moved, 0)
+        self.assertFalse(_controller_claim.convert_barrier(self.state))
+        self.assertEqual((stat.S_IMODE(os.lstat(moved).st_mode), self.marker.exists()), (0, False))
+
+    def test_a_crash_at_any_step_leaves_every_reader_refusing(self):
+        self.create_record()
+        for point, mode in (("before", 0), ("after", 0o700)):
+            with self.subTest(point):
+                self.marker.unlink(missing_ok=True)
+                os.chmod(self.claim_directory, 0)
+                result = subprocess.run([sys.executable, "-B", "-c", CONVERTER, str(CODE), str(self.state), point],
+                                        env=self.child_env(None), capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertEqual(self.left(), ([self.MARKER], mode))
+                self.assertReadersFailClosed()
+                self.assertEqual(_controller_claim.convert_barrier(self.state), mode == 0)
+                self.assertEqual(self.left(), ([self.MARKER], 0o700))
+                self.assertReadersFailClosed()
+
+    def test_only_a_pause_exempt_command_converts_and_passes(self):
+        self.claim_session()
+        os.chmod(self.claim_directory, 0)
+        for command in ("sync", "create", "merge"):
+            self.assertRefused("record unreadable", self.check(command=command))
+            self.assertEqual(self.left(), ([], 0))
+        with self.check(command="reconcile"):
+            pass
+        self.assertEqual(self.left(), ([self.MARKER], 0o700))
+        for command in ("clear-pause", "abandon", "controller-release", "record-verified-merge"):
+            with self.check(command=command):
+                pass
+        for command in ("sync", "create", "merge"):
+            self.assertRefused("shared pause", self.check(command=command))
+
+
+class ClearBarrierTests(BarrierTestCase):
+    def setUp(self):
+        super().setUp()
+        self.create_record()
+
+    def barrier(self):
+        self.pause_file()
+        self.pending_file()
+        self.marker.touch(mode=0o600)
+
+    def test_everything_goes_only_on_an_exact_yes(self):
+        self.barrier()
+        everything = ([self.MARKER, "pending", "shared-pause.json"], 0o700)
+
+        def raising(record):
+            raise RuntimeError("no")
+
+        for may_clear in (lambda record: False, lambda record: 1, lambda record: None, raising):
+            self.assertIs(self.clear(may_clear), False)
+            self.assertEqual(self.left(), everything)
+        seen = []
+        before = self.claim_record()
+        self.assertIs(self.clear(lambda record: seen.append(record) or True), True)
+        self.assertEqual(seen, [{"version": 1, "at": 1, "jobs": [], "kinds": ["state divergence"]}])
+        self.assertEqual(self.left(), ([], 0o700))
+        self.assertEqual(self.claim_record(), before)
+        self.assertEqual((self.state / "witness" / "claim").exists(), True)
+        self.assertIsNone(_controller_claim.shared_pause_state(self.state))
+
+    def test_a_marker_or_a_pending_file_alone_is_asked_about_with_none(self):
+        for label, make in (("marker", lambda: self.marker.touch(mode=0o600)), ("pending", self.pending_file),
+                            ("nothing left", lambda: None)):
+            with self.subTest(label):
+                make()
+                seen = []
+                self.assertIs(self.clear(lambda record: seen.append(record) or True), True)
+                self.assertEqual((seen, self.left()), ([None], ([], 0o700)))
+
+    def test_an_unreadable_or_invalid_record_is_never_cleared(self):
+        for label, content, mode in (("not JSON", "junk", 0o600), ("invalid", '{"version": 1}', 0o600),
+                                     ("not owner-only", None, 0o644)):
+            with self.subTest(label):
+                self.barrier()
+                path = self.pause_file(content)
+                path.chmod(mode)
+                seen = []
+                self.assertIs(self.clear(lambda record: seen.append(record) or True), False)
+                self.assertEqual((seen, self.left()), ([], ([self.MARKER, "pending", "shared-pause.json"], 0o700)))
+                path.chmod(0o600)
+
+    def test_a_clear_interrupted_after_the_record_keeps_the_marker(self):
+        self.barrier()
+        real = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path == self.MARKER:
+                raise OSError("injected")
+            return real(path, *args, **kwargs)
+
+        with patch.object(os, "unlink", side_effect=unlink):
+            self.assertIs(self.clear(), False)
+        self.assertEqual(self.left(), ([self.MARKER], 0o700))
+        self.assertReadersFailClosed()
+        self.assertIs(self.clear(), True)
+
+    def test_a_mode_0_directory_is_not_cleared_before_it_is_converted(self):
+        os.chmod(self.claim_directory, 0)
+        self.assertClaimError("record unreadable", self.clear)
+        self.assertEqual(self.left(), ([], 0))
+
+    def test_while_a_clear_runs_no_reporter_can_take_the_lock(self):
+        self.barrier()
+        probe = ("import fcntl, os, sys\n"
+                 "fd = os.open(sys.argv[1], os.O_RDONLY)\n"
+                 "try:\n    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)\n    print('taken')\n"
+                 "except BlockingIOError:\n    print('blocked')\n")
+
+        def attempt():
+            return subprocess.run([sys.executable, "-B", "-c", probe, str(self.state)], capture_output=True,
+                                  text=True, timeout=60).stdout.strip()
+
+        seen = []
+        self.assertIs(self.clear(lambda record: seen.append(attempt()) or True), True)
+        self.assertEqual((seen, attempt()), (["blocked"], "taken"))
+
+    def reporter(self, stop):
+        ready, go = self.tools / "reporter-ready", self.tools / "reporter-go"
+        for path in (ready, go):
+            path.unlink(missing_ok=True)
+        process = subprocess.Popen([sys.executable, "-B", "-c", REPORTER, str(CODE), str(self.state), str(ready),
+                                    str(go), stop], env=self.child_env(None), stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        self.processes.append(process)
+        return process, ready, go
+
+    def test_a_report_in_progress_refuses_the_clear(self):
+        lock = os.open(self.claim_directory / "shared-pause.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        process, _, _ = self.reporter("at the pause lock")
+        self.wait_for(lambda: any(name.endswith(".pending") for name in os.listdir(self.claim_directory)),
+                      "no pending file")
+        asked = []
+        self.assertClaimError("contended", self.clear, lambda record: asked.append(record) or True)
+        self.assertEqual((asked, self.left()), ([], (["pending"], 0o700)))
+        process.kill()
+        process.wait(timeout=30)
+        self.assertReadersFailClosed()
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        self.assertIs(self.clear(), True)
+        self.assertEqual(self.left(), ([], 0o700))
+
+    def test_a_report_still_pausing_jobs_refuses_the_clear(self):
+        process, ready, go = self.reporter("before the first job pause")
+        self.addCleanup(go.touch)
+        self.wait_for(lambda: ready.exists() or process.poll() is not None, "the reporter did not stop")
+        self.assertTrue(ready.exists())
+        self.assertEqual(self.left(), (["shared-pause.json"], 0o700))
+        self.assertClaimError("contended", self.clear)
+        self.assertEqual(self.left(), (["shared-pause.json"], 0o700))
+        go.touch()
+        output, error = process.communicate(timeout=60)
+        self.assertEqual((output.strip(), error), ("reported", ""))
+        self.assertIs(self.clear(), True)
+
+
+class ReporterLockTests(BarrierTestCase):
+    """A report that cannot take the lock a clear needs fails closed."""
+
+    def setUp(self):
+        super().setUp()
+        self.create_record()
+
+    def failing_open(self):
+        real = os.open
+
+        def opening(path, *args, **kwargs):
+            if str(path) == str(self.state):
+                raise OSError("injected")
+            return real(path, *args, **kwargs)
+
+        return patch.object(os, "open", side_effect=opening)
+
+    def failing_flock(self, times=None):
+        real, failed = fcntl.flock, []
+
+        def flock(fd, operation):
+            if operation == fcntl.LOCK_SH and (times is None or len(failed) < times):
+                failed.append(fd)
+                raise OSError("injected")
+            return real(fd, operation)
+
+        return patch.object(fcntl, "flock", side_effect=flock)
+
+    def test_every_report_pauses_what_it_can_and_leaves_the_directory_closed(self):
+        for label, fault in (("open", self.failing_open), ("flock", self.failing_flock)):
+            for kind, job_id in (("state divergence", None), ("check failed", "001-job")):
+                with self.subTest(label, kind=kind):
+                    authority = Authority()
+                    with fault():
+                        self.assertClaimError("record unreadable", self.report, kind=kind, job_id=job_id,
+                                              store=Store("001-job"), authority=authority)
+                    self.assertEqual(authority.paused, ["001-job"])
+                    self.assertEqual(self.left(), ([], 0))
+                    self.assertReadersFailClosed()
+                    os.chmod(self.claim_directory, 0o700)
+
+    def test_the_barrier_comes_before_the_job_pauses_and_is_restored_after_them(self):
+        seen = []
+
+        def clear_meanwhile():
+            seen.append(self.left())
+            self.assertTrue(_controller_claim.convert_barrier(self.state))
+            self.assertIs(self.clear(), True)
+            seen.append(self.left())
+
+        with self.failing_flock(times=1):
+            self.assertClaimError("record unreadable", self.report, store=Store("001-job"),
+                                  authority=Authority(during=clear_meanwhile))
+        self.assertEqual(seen, [([], 0), ([], 0o700)])
+        self.assertEqual(self.left(), ([], 0))
+
+    def test_an_unknown_job_still_writes_nothing(self):
+        with self.failing_open():
+            self.assertClaimError("unknown job", self.report, kind="check failed", job_id="002-job",
+                                  store=Store("001-job"))
+        self.assertEqual(self.left(), ([], 0o700))
+
+
+# ---- approvals and events ----------------------------------------------------
+
+
+class ApprovalTests(SessionTestCase):
+    def approval(self, path=None, mode=0o600, **changes):
+        path = path or self.tools / "approval.json"
+        value = {"approved": True, "action": "clear-pause", "repository_id": safety.REPOSITORY_ID,
+                 "repository": safety.REPOSITORY, "reason": "checked by hand", "generation": None}
+        value.update(changes)
+        value = {key: item for key, item in value.items() if item != "absent"}
+        path.write_text(json.dumps(value))
+        path.chmod(mode)
+        return path
+
+    def read(self, path):
+        return _safety_state.read_approval(path, self.root, action="clear-pause", extra_keys=("generation",))
+
+    def assertInvalid(self, function, *args):
+        with self.assertRaises(StateError) as caught:
+            function(*args)
+        self.assertEqual(caught.exception.category, "approval invalid")
+
+    def test_a_valid_approval_is_read_and_used_once(self):
+        path = self.approval()
+        self.assertEqual(self.read(path)["reason"], "checked by hand")
+        self.assertTrue(path.exists())
+        _safety_state.use_approval(path)
+        self.assertFalse(path.exists())
+        self.assertInvalid(self.read, path)
+        self.assertInvalid(_safety_state.use_approval, path)
+
+    def test_every_other_approval_is_refused(self):
+        cases = {
+            "inside the checkout": {"path": self.root / "approval.json"},
+            "not owner-only": {"mode": 0o644},
+            "another action": {"action": "abandon"},
+            "approved is not True": {"approved": 1},
+            "an extra key": {"extra": 1},
+            "a missing extra key": {"generation": "absent"},
+            "a missing reason": {"reason": "absent"},
+            "an empty reason": {"reason": "  "},
+            "a long reason": {"reason": "x" * 501},
+            "a repository id that is not a number": {"repository_id": "1"},
+            "an empty repository": {"repository": ""},
+            "too large": {"generation": "x" * 5000},
+        }
+        for label, changes in cases.items():
+            with self.subTest(label):
+                self.assertInvalid(self.read, self.approval(**changes))
+        linked = self.tools / "linked.json"
+        linked.symlink_to(self.approval())
+        self.assertInvalid(self.read, linked)
+        self.assertInvalid(self.read, self.tools / "missing.json")
+
+
+class EventTests(SessionTestCase):
+    def start_action(self, action="abandon", subject="001-job", at=50, reason="why"):
+        return _safety_state.start_action(str(self.home), action, subject=subject, at=at,
+                                          fields={"reason": reason, "approved": True})
+
+    def unfinished(self):
+        return [item["name"] for item in _safety_state.unfinished_actions(str(self.home))]
+
+    def events(self):
+        return {path.name: json.loads(path.read_text()) for path in (self.state / "events").iterdir()}
+
+    def test_a_started_action_is_durable_and_listed_until_it_finishes(self):
+        self.setup_state()
+        self.assertEqual(self.unfinished(), [])
+        name = self.start_action()
+        self.assertRegex(name, r"\Ae-50-[a-f0-9]{32}\.json\Z")
+        self.assertEqual((self.state / "events" / name).stat().st_mode & 0o777, 0o600)
+        event = self.events()[name]
+        self.assertEqual((event["stage"], event["action"], event["subject"], event["reason"], event["fields"]),
+                         ("started", "abandon", "001-job", "why", {"reason": "why", "approved": True}))
+        [listed] = _safety_state.unfinished_actions(str(self.home))
+        self.assertEqual((listed["name"], listed["reason"]), (name, "why"))
+        _safety_state.finish_action(str(self.home), name, at=50)
+        self.assertEqual(self.unfinished(), [])
+        [done] = [item for item in self.events().values() if item.get("stage") == "done"]
+        self.assertEqual((done["of"], done["action"], done["subject"]), (name, "abandon", "001-job"))
+
+    def test_a_later_finish_of_the_same_action_and_subject_closes_an_earlier_start(self):
+        self.setup_state()
+        first = self.start_action()
+        other_subject = self.start_action(subject="002-job")
+        other_action = self.start_action(action="allow-new")
+        second = self.start_action()
+        self.assertEqual(self.unfinished(), [first, other_subject, other_action, second])
+        _safety_state.finish_action(str(self.home), second, at=50)
+        self.assertEqual(self.unfinished(), [other_subject, other_action])
+        third = self.start_action()
+        self.assertEqual(self.unfinished(), [other_subject, other_action, third])
+
+    def test_an_event_that_cannot_be_written_refuses_the_action(self):
+        self.setup_state()
+        before = self.listing()
+        with patch("_safety_state.write_private", side_effect=OSError("injected")):
+            with self.assertRaises(StateError):
+                self.start_action()
+        with self.assertRaises(StateError):
+            self.start_action(reason="")
+        with self.assertRaises(StateError):
+            self.start_action(reason="x" * 70000)
+        self.assertEqual(self.listing(), before)
+        (self.state / "events").rename(self.state / "moved")
+        with self.assertRaises(StateError):
+            self.start_action()
+        self.assertFalse((self.state / "events").exists())
+
+    def test_a_damaged_event_is_not_read_as_no_unfinished_action(self):
+        self.setup_state()
+        name = self.start_action()
+        (self.state / "events" / name).write_text("junk")
+        with self.assertRaises(StateError):
+            self.unfinished()
 
 
 if __name__ == "__main__":
