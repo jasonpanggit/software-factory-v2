@@ -304,6 +304,7 @@ Plans:
 - `tests/test_recovery_gate.py` expects takeover to succeed once the old process is gone. "Takeover disabled" can only mean not enabled on the live path, not removed from the module (Phases 10 and 11).
 - `tests/test_nomination_tracer.py` expects a nomination against a finished job without the marker to be ignored (MD-1, accepted 2026-12-29). Jobs made by today's live path have no marker, so settle whether INTAKE-04 and OPER-02 cover them (Phase 12).
 - `tests/test_nomination_imports.py` lets only `job` and `_nominated_runner` import Phase 8 modules among the files it scans, and requires every module with a Phase 8 style name to be ranked in a test support file (Phases 11 and 12).
+- Added 2026-12-30: `tests/test_nomination_run.py` admits a job in a fresh HOME with no setup step and pins the replay ledger path, so never self-initializing state (HOST-06) conflicts with it (Phase 10). The maintainer allowed the Phase 10 plan to narrow the genesis-caller test and add the setup step here, with no assertion changes; see `phases/10-durable-safety-state-and-known-defects/10-CONTEXT.md`.
 
 ### Phase 10: Durable Safety State and Known Defects
 **Goal**: The maintainer can rely on safety state that lives outside every checkout and is never silently lost or started afresh, and the known safety defects are closed before any Phase 8 module is connected.
