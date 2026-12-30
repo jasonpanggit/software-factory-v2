@@ -46,7 +46,9 @@ Maintainer decision: "push_draft_pr" ("Approve: push and open a draft PR, then c
 
 **Not permitted:** merging; `state-setup` against the real HOME; live runs; factory model calls; Phase 11 implementation.
 
-Result: draft PR #4 opened. CI `offline-tests` on head `2b66cf4` (run 52703723155, `ubuntu-latest`, Python 3.14): `Ran 942 tests`, `OK`. This is CI test evidence, not a proof of lock semantics on Linux; Python 3.10 is still NOT RUN. PR #4 is not merged.
+Result: draft PR #4 opened. CI `offline-tests` on head `2b66cf4` (run 52703723155, `ubuntu-latest`, Python 3.14): `Ran 942 tests`, `OK`. This is CI test evidence, not a proof of lock semantics on Linux; Python 3.10 is still NOT RUN.
+
+Maintainer decision 2026-12-30, later: "merge" ("Approve: merge after CI passes"). Permitted: marking PR #4 ready and merging it into `master` once CI passes on its latest head. Not permitted: `state-setup` against the real HOME, live runs, Phase 11 implementation. Commit `814535f` had no independent code review; the maintainer was told this.
 
 ## Gate A — Phase 10 (granted 2026-12-30 by the maintainer)
 
