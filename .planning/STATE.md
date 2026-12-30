@@ -5,7 +5,7 @@ milestone_name: Single-Host Intake and Controller Safety
 current_phase: 10
 current_phase_name: Durable Safety State and Known Defects
 status: planning
-stopped_at: "Phase 10 planned; waiting for the maintainer's plan review and Gate A. No Gate A or Gate B is open."
+stopped_at: "Phase 10 Gate A granted 2026-12-30; executing plans 10-01 to 10-04 offline. No Gate B."
 last_updated: "2026-12-30T04:59:17.845Z"
 last_activity: 2026-12-30
 last_activity_desc: Phase 10 planned and reviewed; awaiting Gate A
@@ -31,12 +31,22 @@ v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 a
 
 ## Current Position
 
-Phase: 10 (Durable Safety State and Known Defects) — PLANNED, AWAITING GATE A
+Phase: 10 (Durable Safety State and Known Defects) — EXECUTING (Gate A granted)
 Plan: 0 of 4 executed
-Status: v0.4 roadmap approved by the maintainer on 2026-12-30 ("approve"; a receipt of the decision, not proof of identity, and not Gate A). Design and planning only; no Gate A or Gate B is open. Nothing pushed.
+Status: v0.4 roadmap approved by the maintainer on 2026-12-30 ("approve"; a receipt of the decision, not proof of identity, and not Gate A). The Phase 10 Gate A below was granted later the same day. No Gate B is open. Nothing pushed.
 Last activity: 2026-12-30 — Phase 10 planned (4 plans, 3 waves). Plan checker: 0 blockers, warnings fixed. Frontier review: REVISE; its one re-check also returned REVISE (2 blockers, 2 warnings), fixed afterwards. The maintainer chose an extra check of those four fixes before Gate A ("recheck_then_gate_a"); it returned REVISE (a job-local failure can be lost when the pause cannot be written; the crash-safety truth overstates). Those two are open. Gate A is NOT granted.
-Next action: the maintainer decides how to settle the two open findings. Nothing is implemented before an explicit Gate A.
+Next action: execute plans 10-01 to 10-04 under the Phase 10 Gate A below. Nothing is pushed.
 
+
+## Gate A — Phase 10 (granted 2026-12-30 by the maintainer)
+
+Maintainer decision: "fix_and_gate_a" ("Approve: apply both fixes and grant Gate A; code review verifies them"). This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** running plans 10-01 to 10-04 offline on branch `jasonpanggit-phase-10-planning`: code, documentation, tests and local commits, with exactly the two existing-test edits shown in `10-01-PLAN.md` (D-07, D-08).
+
+**Not permitted:** push; PR; merge; model calls by the factory; GitHub or sandbox use; running `state-setup` against the real HOME. The lock check under the real HOME in plan 10-04 is asked separately. This is NOT Gate B.
+
+**Carried into the code review:** the two fixes applied after the extra plan check were not independently checked: (1) a job-local report leaves the barrier unless the job reads back as paused (10-02); (2) the narrowed crash-safety truth (10-01).
 
 ## Gate A — replay protection on the live path (granted 2026-12-30 by the maintainer)
 
@@ -374,7 +384,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 Last offline verification: 2026-12-29 (08.2-02, 854 tests OK)
 Last session: 2026-12-30T04:09:12.484Z
-Stopped at: Phase 10 planned (2026-12-30). No Gate A or Gate B is open. Next: the maintainer's plan review and Gate A decision; then `/gsd-execute-phase 10`. The unpushed v0.4 commits and the plans are on branch `jasonpanggit-phase-10-planning`.
+Stopped at: Phase 10 Gate A granted (2026-12-30); executing plans 10-01 to 10-04 on branch `jasonpanggit-phase-10-planning`. No Gate B is open. Nothing pushed.
 Evidence: [08.2-02 summary](phases/08.2-operator-run-nomination-path-and-dashboard-view/08.2-02-SUMMARY.md)
 Resume file: .planning/phases/10-durable-safety-state-and-known-defects/10-CONTEXT.md
 
