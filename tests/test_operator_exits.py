@@ -394,6 +394,15 @@ class AbandonTests(OperatorTestCase):
         self.allow_new()
         self.assertEqual(gate(), [])
 
+    def test_a_nomination_marked_job_frees_its_slot_and_starts_retention(self):
+        marker = {"key": f"{safety.REPOSITORY_ID}:1:5001", "digest": "7" * 64}
+        self.put_job("001-job", pipeline="nominated", nomination=marker)
+        store = Mock()
+        with patch("_nomination_store.gate_store", return_value=store):
+            self.abandon()
+        self.assertEqual([call.args for call in store.mark_job_terminal.call_args_list], [("001-job",)])
+        self.assertTrue(self.create(2).startswith("002-"))  # concurrency is one
+
     def test_allow_new_needs_a_matching_retired_record(self):
         self.put_job()
         path = self.approval("allow-new", job="001-job", issue=1)

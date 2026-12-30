@@ -1373,6 +1373,7 @@ def cmd_queue():
     abandoned = "abandoned; a new job needs the maintainer's approval"
     waiting = {record["issue"]: name for name, record in sorted(retired.items())
                if record["issue"] is not None and not record["allowed"]}
+    held_back = {name for name, record in retired.items() if record["issue"] is not None and not record["allowed"]}
     released = {name for name, record in retired.items() if record["allowed"] or record["issue"] is None}
     nominated = {j["issue"] for j in all_current if j.get("pipeline") == "nominated"}
     excluded_issues = nominated | retired_issue_numbers(REPO)
@@ -1384,7 +1385,7 @@ def cmd_queue():
     blocked = {}  # jobs that get their own row and are not advanced
     for j in jobs.values():
         writes = j.get("writes", [])
-        if j.get("stage") == "abandoned" or j["id"] in waiting.values():
+        if j.get("stage") == "abandoned" or j["id"] in held_back:
             blocked[j["id"]] = ("skip", abandoned)
         elif j.get("stage") in TERMINAL:
             continue
