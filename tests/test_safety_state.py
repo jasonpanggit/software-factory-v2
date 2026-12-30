@@ -1,8 +1,9 @@
-"""Account safety state: explicit setup, loss, partial state and the replay claim (HOST-06).
+"""Account safety state: setup, loss, partial state, reset, the replay claim and the runner re-check (HOST-06).
 
 Offline. Every test sets HOME to a temporary directory and checks it before anything runs setup, and works on a
 temporary checkout holding a copy of factory/bin and factory/config.json. Setup runs as the real command in a
-subprocess; a test that needs a fixed time replaces only time.time.
+subprocess; a test that needs a fixed time replaces only time.time. The runner cases use the fabricated GitHub
+fixture of test_nomination_run.
 """
 
 import ast
@@ -10,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import runpy
 import shutil
 import stat
@@ -19,16 +21,20 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
 import _safety_state
 import _state_genesis
+import test_nomination_run as nomination_run  # a module import: its TestCase must not be collected here
+from _nominated_executor import perform
+from _nominated_grant import read_scope
 from _nominated_ledger import claim
+from _nominated_runner import drive, execute, require_nomination
 from _safety_state import StateError, require_state
-from _validation_state import ValidationError
+from _validation_state import PreDispatchRefused, ValidationError, read_run
 from nomination_fixtures import offline_violations, tree_digest
 
 REPOSITORY_ID = 990001
@@ -603,6 +609,154 @@ class InterruptedResetTests(ResetTestCase):
         result = self.command("state-setup", REPOSITORY_ID, REPOSITORY)
         self.assertIn("safety state refused: partial", result.stderr)
         self.assertEqual(self.snapshot(), before)
+
+
+class SecondCheckoutTests(SafetyStateTestCase):
+    def test_every_checkout_sees_the_same_state_and_ledger(self):
+        second = self.checkout("second")
+        self.setup_state()
+        self.claim()
+        [entry] = self.entries()
+        recorded = entry.read_bytes()
+        for label in ("first checkout present", "first checkout deleted"):
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValidationError, "nomination comment was already used"):
+                    self.claim(root=second, job_id="002-job")
+                result = self.command("state-setup", REPOSITORY_ID, REPOSITORY, root=second)
+                self.assertIn("safety state refused: already set up", result.stderr)
+                self.job(second)["require_safety_state"](block())
+                self.assertEqual(entry.read_bytes(), recorded)
+            shutil.rmtree(self.root, ignore_errors=True)
+
+
+class RunnerStateTests(unittest.TestCase):
+    """The nomination run's admission and re-check against safety state.
+
+    The fixture's HOME is temporary and already set up (epoch 1) by setUp."""
+
+    # Borrowed functions, not inheritance: the nomination tests must not be collected again.
+    _borrowed = nomination_run.NominationRunTests
+    setUp = _borrowed.setUp
+    git = _borrowed.git
+    configure_admission = _borrowed.configure_admission
+    approved = _borrowed.approved
+    ordinary_fixture = _borrowed.ordinary_fixture
+    fabricated_fetch = _borrowed.fabricated_fetch
+    install_fakes = _borrowed.install_fakes
+    write_private = _borrowed.write_private
+    write_allowlist = _borrowed.write_allowlist
+    github = _borrowed.github
+    serve_github = _borrowed.serve_github
+    log_lines = _borrowed.log_lines
+    gh_calls = _borrowed.gh_calls
+    command = _borrowed.command
+    nominate = _borrowed.nominate
+    write_receipt = _borrowed.write_receipt
+    bind_fixture_grant = _borrowed.bind_fixture_grant
+    admission = _borrowed.admission
+    nominated_fixture = _borrowed.nominated_fixture
+    recheck = _borrowed.recheck
+    dispatches = _borrowed.dispatches
+    after_confirmed_merge = _borrowed.after_confirmed_merge
+    last_step = _borrowed.last_step
+    admitted = _borrowed.admitted
+    assert_verified_after = _borrowed.assert_verified_after
+    del _borrowed
+
+    def state_file(self, name):
+        path = Path.home() / name
+        self.assertTrue(path.is_relative_to(self.tools))  # never the operator's HOME
+        return path
+
+    def assert_next_effect_refused(self, state, provider, message):
+        executor = Mock(wraps=perform)
+        expected = f"nomination check refused: {message}; the factory stays stopped; transition not dispatched"
+        with self.assertRaisesRegex(ValidationError, re.escape(expected)):
+            drive(state, self.root, executor, read_provider=provider)
+        executor.assert_not_called()
+        run = read_run(state)
+        self.assertEqual((run["status"], self.last_step(run)), ("BLOCKED", ("route", "refused")))
+        self.assertEqual(drive(state, self.root, executor, read_provider=provider)["status"], "BLOCKED")
+        executor.assert_not_called()
+
+    def test_a_job_whose_record_is_removed_dispatches_no_effect(self):
+        state, provider = self.admitted()
+        record = self.state_file(".software-factory-record.json")
+        record.unlink()
+        self.assert_next_effect_refused(state, provider, "safety state refused: partial")
+        self.assertFalse(record.exists())
+
+    def test_after_a_reset_the_same_job_is_refused(self):
+        state, provider = self.admitted()
+        record = self.state_file(".software-factory-record.json")
+        shutil.rmtree(self.state_file(".factory-nomination-ledger"))
+        approval = self.directory / "reset.json"
+        self.write_private(approval, {
+            "approved": True, "action": "state-reset", "repository_id": nomination_run.REPOSITORY_ID,
+            "repository": nomination_run.REPOSITORY, "replaces": json.loads(record.read_text())["genesis_id"],
+            "reason": "ledger was lost", "no_factory_process_running": True})
+        # The cutoff is exactly the comment's creation time.
+        argv = ["job", "state-setup", str(nomination_run.REPOSITORY_ID), nomination_run.REPOSITORY, "--reset",
+                str(approval)]
+        result = self.command("-c", "import runpy, sys, time; "
+                              f"time.time = lambda: {nomination_run.CREATED_EPOCH}; "
+                              f"sys.path.insert(0, 'factory/bin'); sys.argv = {argv!r}; "
+                              "runpy.run_path('factory/bin/job', run_name='__main__')")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_next_effect_refused(state, provider, "safety state refused: comment too old")
+
+    def test_work_already_done_is_still_recorded_without_state(self):
+        self.assert_verified_after(self.state_file(".software-factory-record.json").unlink)
+
+    def test_an_existing_refusal_keeps_precedence(self):
+        state, _, _, _ = self.admission(name="bound")
+        run = read_run(state)
+        grant = read_scope(state, run)
+        require_nomination(self.root, run, grant)
+        self.state_file(".software-factory-record.json").unlink()
+        value = self.github()
+        value["responses"][nomination_run.COMMENT_ENDPOINT].update(updated_at="2026-12-29T08:00:01Z")
+        self.serve_github(value)
+        with self.assertRaises(PreDispatchRefused) as caught:
+            require_nomination(self.root, run, grant)
+        self.assertEqual(str(caught.exception), "nomination check refused: edited or edit marker not equal to "
+                                                "creation time; transition not dispatched")
+
+    def test_admission_itself_refuses_lost_state(self):
+        ledger = self.state_file(".factory-nomination-ledger")
+        record = self.state_file(".software-factory-record.json")
+        content = record.read_bytes()
+        cases = (("record", record.unlink, "safety state refused: partial"),
+                 ("ledger", lambda: shutil.rmtree(ledger), "nomination ledger is unavailable"))
+        for name, damage, message in cases:
+            with self.subTest(name):
+                state, target, provider, _ = self.admission(name=f"lost-{name}")
+                drive(state, self.root, perform, read_provider=provider)
+                approval = self.approved(state, "create")
+                damage()
+                # Without the runner's re-check, so that job create's own checks are what refuses.
+                with patch("_nominated_runner.require_nomination", lambda *_: None):
+                    with self.assertRaisesRegex(ValidationError, message):
+                        execute(state, self.root, approval, perform, read_provider=provider)
+                self.assertEqual(self.last_step(read_run(state)), ("create", "refused"))
+                self.assertFalse((self.root / "factory" / "jobs" / target).exists())
+                self.assertEqual(list((self.root / "factory").rglob(".intake-intent-*")), [])
+                if name == "record":
+                    record.write_bytes(content)
+                    record.chmod(0o600)
+        self.assertFalse(ledger.exists())
+
+    def test_a_run_without_a_nomination_needs_no_state(self):
+        for name in (".factory-safety-state", ".factory-nomination-ledger"):
+            shutil.rmtree(self.state_file(name))
+        for name in (".software-factory-record.json", ".software-factory-state.lock"):
+            self.state_file(name).unlink()
+        state, _, provider, _ = self.configure_admission()
+        drive(state, self.root, perform, read_provider=provider)
+        execute(state, self.root, self.approved(state, "create"), perform, read_provider=provider)
+        paused = drive(state, self.root, perform, read_provider=provider)
+        self.assertEqual(paused["pending"]["operation"], "advance-spec")
+        self.assertEqual([path.name for path in Path.home().iterdir() if "factory" in path.name], [])
 
 
 class SourceTests(unittest.TestCase):
