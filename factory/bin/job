@@ -365,6 +365,13 @@ def job_number(name):
 
 def unconfirmed_operation(job):
     if job.get("pipeline") != "nominated":
+        writes = job.get("writes", [])  # D-08: whatever is not clearly settled counts
+        if not isinstance(writes, list) or not all(isinstance(entry, dict) for entry in writes):
+            return "invalid operation state"
+        for entry in writes:
+            if entry.get("state") not in ("not-sent", "confirmed"):
+                kind = entry.get("kind")
+                return kind if isinstance(kind, str) and kind else "invalid operation state"
         return None
     candidate = job.get("candidate")
     if candidate is None:
@@ -562,6 +569,170 @@ def label(kind, number, add=None, remove=None):
     if remove:
         args += ["--remove-label", remove]
     gh(*args)
+
+
+# ---- GitHub write intents of an ordinary job (Phase 11, D-08) ---------------
+# advance and cmd_merge do not send through write_once yet.
+
+WRITE_KINDS = ("issue-comment", "pr-comment", "label-add", "label-remove", "pr-close", "pr-ready",
+               "branch-push", "branch-delete", "pr-merge")
+
+
+def remote_head(cwd, branch):
+    """The head of `branch` on origin, "" when origin has no such branch, None when that cannot be read."""
+    ref = f"refs/heads/{branch}"
+    try:
+        result = run(["git", "ls-remote", "--heads", "origin", ref], cwd=cwd, check=False)
+    except (OSError, ValueError, ValidationError):
+        return None
+    if result.returncode != 0:
+        return None
+    return next((line.split("\t")[0] for line in result.stdout.splitlines() if line.split("\t")[1:] == [ref]), "")
+
+
+def observe(entry, cwd):
+    """Read only: what GitHub shows for one recorded write: "confirmed", "unknown" or "contradiction" (something
+    else happened). An absent effect is unknown, never proof that nothing was sent."""
+    try:
+        kind, target, value = entry["kind"], entry["target"], entry["value"]
+        if kind in ("issue-comment", "pr-comment"):
+            line = f"<!-- factory-write: {entry['id']} -->"
+            found = gh_json(kind.split("-")[0], "view", str(target), "--json", "comments")["comments"]
+            return "confirmed" if any(line in item["body"].splitlines() for item in found) else "unknown"
+        if kind in ("label-add", "label-remove"):
+            names = {item["name"] for item in gh_json("issue", "view", str(target), "--json", "labels")["labels"]}
+            wanted = set(value.split(","))
+            return "confirmed" if (wanted <= names if kind == "label-add" else not wanted & names) else "unknown"
+        if kind == "pr-close":
+            state = gh_json("pr", "view", str(target), "--json", "state")["state"]
+            return {"CLOSED": "confirmed", "MERGED": "contradiction"}.get(state, "unknown")
+        if kind == "pr-ready":
+            draft = gh_json("pr", "view", str(target), "--json", "isDraft")["isDraft"]
+            return "confirmed" if draft is False else "unknown"
+        if kind == "pr-merge":
+            pr = gh_json("pr", "view", str(target), "--json", "state,headRefOid,baseRefName")
+            if pr["state"] != "MERGED":
+                return "unknown"
+            return "confirmed" if (pr["headRefOid"], pr["baseRefName"]) == (value, BASE) else "contradiction"
+        if kind in ("branch-push", "branch-delete"):
+            head = remote_head(cwd, target)
+            if head is None:
+                return "unknown"
+            if kind == "branch-delete":
+                return "confirmed" if head == "" else "unknown"
+            if head == value:
+                return "confirmed"
+            return "unknown" if head in ("", entry["prior"]) else "contradiction"
+    except Exception:  # whatever cannot be read confirms nothing
+        return "unknown"
+    return "unknown"
+
+
+def report_contradiction(job_id, entry):
+    """A read-back shows something other than what was sent: a shared pause (D-07), then a refusal. The entry
+    stays intended."""
+    from types import SimpleNamespace
+
+    from _controller_claim import ClaimError, active_command_state, report_failure
+    from _intake_admission import JOB_ID
+
+    note = "no controller command, so no pause was recorded"
+    state = active_command_state()
+    if state is not None:
+        names = sorted({job_id, *(name for name in unfinished_jobs(str(REPO)) if JOB_ID.fullmatch(name))})
+        try:
+            report_failure(state["state_root"], "repository-safety signal",
+                           authority=SimpleNamespace(load=lambda job: None),
+                           store=SimpleNamespace(active_bound_jobs=lambda: [{"id": name} for name in names]),
+                           clock=epoch_seconds)
+            note = "every job is paused"
+        except ClaimError as error:
+            note = f"the shared pause could not be recorded: {error}"
+    raise Refused(f"{entry['kind']} of job {job_id} is contradicted by GitHub; {note}")
+
+
+def write_once(job, before, transition, kind, target, value, argv=None, cwd=None):
+    """D-08: send one GitHub write of an ordinary job at most once. `before` is the job as it was loaded: it
+    alone is saved, so a half-made transition is never persisted; `job` shares its `writes`. The intent is durable
+    before the send. While any write of the job is intended, nothing is sent. A confirmed match is skipped.
+
+    Comments (`target` a number, `value` the body) and labels (`value` comma-separated names, on an issue) are
+    sent here. For the other kinds the caller builds `argv` in its own body: a whole git command for a branch
+    (`target` the branch, `value` the pushed head, run in `cwd`), the arguments of `gh` for a pull request
+    (`target` its number; for a merge `value` the head)."""
+    require(job.get("pipeline") != "nominated", "write intents are only for ordinary jobs")
+    helper = kind in ("issue-comment", "pr-comment", "label-add", "label-remove")
+    require(kind in WRITE_KINDS and helper == (argv is None), "invalid write request")
+    pending = unconfirmed_operation(before) or unconfirmed_operation(job)
+    require(not pending, f"unconfirmed {pending}; run job reconcile")
+    writes = before.setdefault("writes", [])
+    job["writes"] = writes
+    wanted = (transition, kind, target, value)
+    entry = next((item for item in writes
+                  if (item.get("transition"), item.get("kind"), item.get("target"), item.get("value")) == wanted), None)
+    if entry is not None and entry["state"] == "confirmed":
+        return
+    require(entry is None, f"{kind} was not sent before; sending it again needs a counted retry")
+    cwd = cwd or REPO
+    prior = None
+    if kind in ("branch-push", "branch-delete"):
+        prior = remote_head(cwd, target)
+        require(prior is not None, f"{kind} was not sent: origin cannot be read")
+    entry = {"id": uuid.uuid4().hex, "transition": transition, "kind": kind, "target": target, "value": value,
+             "prior": prior, "state": "intended"}
+    writes.append(entry)
+    save_intent(before)
+    try:
+        if kind in ("issue-comment", "pr-comment"):
+            comment(kind.split("-")[0], target, f"<!-- factory-write: {entry['id']} -->\n{value}")
+        elif helper:
+            label("issue", target, **{"add" if kind == "label-add" else "remove": value})
+        elif kind.startswith("branch-"):
+            run(argv, cwd=cwd)
+        else:
+            gh(*argv)
+    except (OSError, ValidationError) as exc:  # the process never started, or the Git guard refused first
+        entry["state"] = "not-sent"
+        save_durable(before, "write not sent")
+        why = str(exc) if isinstance(exc, ValidationError) else "the command could not be started"
+        raise Refused(f"{kind} was not sent: {why}") from None
+    except Exception:  # a failed exit or a timeout proves nothing: read back once
+        outcome = observe(entry, cwd)
+        if outcome == "contradiction":
+            report_contradiction(before["id"], entry)
+        require(outcome == "confirmed", f"{kind} outcome is unconfirmed; run job reconcile")
+    entry["state"] = "confirmed"
+    save_confirmation(before)
+
+
+def cmd_reconcile(job):
+    """D-08: read back every intended write of an ordinary job in recorded order; nothing is ever sent. Runs
+    inside a controller command, also during a pause. Refused while anything stays unknown."""
+    from _controller_claim import active_command_state
+
+    require(active_command_state() is not None, "reconcile runs inside a controller command")
+    require(job.get("pipeline") != "nominated",
+            "reconcile is for ordinary jobs; a nominated outcome is recovered by its own commands")
+    writes = job.get("writes", [])
+    require(isinstance(writes, list) and all(isinstance(entry, dict) for entry in writes),
+            f"{job['id']}: writes cannot be read; abandon is the way out")
+    worktree = job.get("worktree")
+    cwd = worktree if isinstance(worktree, str) and os.path.isdir(worktree) else REPO
+    unknown = []
+    for entry in writes:
+        if entry.get("state") in ("not-sent", "confirmed"):
+            continue
+        outcome = observe(entry, cwd) if entry.get("state") == "intended" else "unknown"
+        if outcome == "contradiction":
+            report_contradiction(job["id"], entry)
+        if outcome != "confirmed":
+            unknown.append(f"{entry.get('kind') or 'a write'} is not confirmed")
+            continue
+        entry["state"] = "confirmed"
+        save_confirmation(job)
+        print(f"{job['id']}: {entry['kind']} confirmed by read-back")
+    require(not unknown, f"{job['id']}: still UNKNOWN, nothing was sent: {'; '.join(unknown)}")
+    print(f"{job['id']}: reconciled")
 
 
 # ---- Sync: fields derived from files ---------------------------------------
@@ -951,6 +1122,8 @@ def advance(job, stage, *, expected_remote=None):
         run(["git", "worktree", "remove", "--force", job["worktree"]])
         run(["git", "branch", "-D", job["branch"]], check=False)
 
+    if stage != "abandoned":
+        job.pop("writes", None)  # D-08: a completed transition needs its write intents no more
     job["stage"] = stage
     job["ended"] = now() if stage in TERMINAL | WAITING else None
     return job
@@ -1392,7 +1565,8 @@ def cmd_queue():
         elif predates_state(j):
             blocked[j["id"]] = ("skip", "from a retired state; abandon it")
         elif not isinstance(writes, list) or any(
-                not isinstance(entry, dict) or entry.get("state") == "intended" for entry in writes):
+                not isinstance(entry, dict) or entry.get("state") not in ("not-sent", "confirmed")
+                for entry in writes):
             blocked[j["id"]] = ("hold", "a write outcome is unconfirmed; inspect before recovery")
     # A job is done once its PR is merged on GitHub, which also closes the issue.
     for j in jobs.values():
@@ -2133,7 +2307,7 @@ def unconfirmed_write(job):
     """Whether `job` records a write that is still intended. Writes that cannot be read count."""
     writes = job.get("writes", [])
     return not isinstance(writes, list) or any(
-        not isinstance(entry, dict) or entry.get("state") == "intended" for entry in writes)
+        not isinstance(entry, dict) or entry.get("state") not in ("not-sent", "confirmed") for entry in writes)
 
 
 def unfinished_jobs(checkout):
@@ -2530,9 +2704,11 @@ def left_labels(number):
 def unknown_outcomes(job):
     """What stays UNKNOWN when a job is abandoned: each intended write and the unconfirmed operation."""
     writes = job.get("writes", [])
-    found = ([entry for entry in writes if not isinstance(entry, dict) or entry.get("state") == "intended"]
+    found = ([entry for entry in writes
+              if not isinstance(entry, dict) or entry.get("state") not in ("not-sent", "confirmed")]
              if isinstance(writes, list) else [{"writes": "unreadable"}])
-    operation = unconfirmed_operation(job)
+    # An ordinary job's operation is its write entry, which is already listed.
+    operation = unconfirmed_operation(job) if job.get("pipeline") == "nominated" else None
     return found + ([{"operation": operation}] if operation else [])
 
 

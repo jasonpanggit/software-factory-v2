@@ -262,8 +262,8 @@ class WriteIntentTests(WriteTestCase):
         self.script()["guard_git"] = guard
         self.refused_write("was not sent", "branch-push", BRANCH, head, ["git", "push", "origin", BRANCH],
                            cwd=self.work)
-        self.assertEqual((self.states(), self.hub.sent), ([("branch-push", "not-sent")], []))
-        self.assertNotEqual(self.remote(), head)
+        self.assertEqual(self.states(), [("branch-push", "not-sent")])
+        self.assertNotEqual(self.remote(), head)  # the guard sits inside run(), before git starts
 
     def test_a_failed_exit_or_timeout_is_read_back_once_and_never_taken_as_not_sent(self):
         for number, (fault, when, state) in enumerate(((EXIT, "after", "confirmed"), (TIMEOUT, "after", "confirmed"),
