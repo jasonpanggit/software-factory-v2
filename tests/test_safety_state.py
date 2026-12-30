@@ -266,6 +266,344 @@ class SetupTests(SafetyStateTestCase):
         self.assertEqual(len(self.entries()), 1)
 
 
+class ResetTestCase(SafetyStateTestCase):
+    def use_home(self, name):
+        """Another empty temporary HOME for one case of a loop."""
+        self.home = self.tools / name
+        self.home.mkdir()
+        os.environ["HOME"] = str(self.home)  # restored by the patch.dict of setUp
+        self.assertTrue(Path.home().is_relative_to(self.tools))
+        self.state = self.home / ".factory-safety-state"
+        self.record = self.home / ".software-factory-record.json"
+        self.ledger = self.home / ".factory-nomination-ledger"
+
+    def snapshot(self):
+        """Contents and modes of everything under HOME."""
+        return tree_digest(self.home), sorted((str(path.relative_to(self.home)), path.lstat().st_mode)
+                                              for path in self.home.rglob("*"))
+
+    def genesis_id(self):
+        return json.loads(self.record.read_text())["genesis_id"]
+
+    def approval(self, repository_id=REPOSITORY_ID, repository=REPOSITORY, **changes):
+        """A maintainer approval file for the state as it is now, outside the checkout and HOME."""
+        try:
+            replaces = _safety_state.read_record()["genesis_id"]
+        except StateError:
+            replaces = None
+        value = {"approved": True, "action": "state-reset", "repository_id": repository_id,
+                 "repository": repository, "replaces": replaces, "reason": "state was lost",
+                 "no_factory_process_running": True, **changes}
+        directory = self.tools / "approvals"
+        directory.mkdir(exist_ok=True)
+        path = directory / f"reset-{len(list(directory.iterdir()))}.json"
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+        return path
+
+    def reset(self, approval, repository_id=REPOSITORY_ID, repository=REPOSITORY, *, at=2 * SETUP_TIME):
+        return self.command("state-setup", repository_id, repository, "--reset", approval, at=at)
+
+    def assertReset(self, result, category=None):
+        if category is None:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn(f"safety state refused: {category}", result.stderr)
+
+
+class LossTests(ResetTestCase):
+    def damages(self):
+        record, genesis, marker = self.record, self.state / "genesis" / "genesis.json", self.ledger / "state.json"
+
+        def symlink_record():
+            moved = self.tools / f"moved-record-{self.home.name}"
+            record.rename(moved)
+            record.symlink_to(moved)
+
+        def recreate_ledger():
+            shutil.rmtree(self.ledger)
+            self.ledger.mkdir(mode=0o700)
+
+        # name: (damage, category of the state check, category a plain setup gives)
+        return {
+            "record deleted": (record.unlink, "partial", "partial"),
+            "record garbage": (lambda: record.write_text("{"), "unreadable", "already set up"),
+            "record altered": (lambda: record.write_text(record.read_text().replace(
+                f'"comment_cutoff": {SETUP_TIME}', '"comment_cutoff": 1')), "unreadable", "already set up"),
+            "record group-readable": (lambda: record.chmod(0o640), "unreadable", "already set up"),
+            "record symlinked": (symlink_record, "unreadable", "already set up"),
+            "state directory deleted": (lambda: shutil.rmtree(self.state), "partial", "partial"),
+            "genesis record deleted": (genesis.unlink, "partial", "already set up"),
+            "genesis record altered": (lambda: genesis.write_text(genesis.read_text().replace(
+                str(REPOSITORY_ID), str(OTHER_ID))), "unreadable", "already set up"),
+            "ledger deleted": (lambda: shutil.rmtree(self.ledger), "ledger unavailable", "partial"),
+            "ledger recreated empty": (recreate_ledger, "ledger unavailable", "partial"),
+            "marker altered": (lambda: marker.write_text(json.dumps({"version": 1, "genesis_id": "0" * 32})),
+                               "ledger unavailable", "already set up"),
+            "ledger shared": (lambda: self.ledger.chmod(0o750), "ledger unavailable", "already set up"),
+        }
+
+    def test_each_damage_stops_the_claim_and_setup_and_is_not_repaired(self):
+        for index, name in enumerate(list(self.damages())):
+            with self.subTest(name):
+                self.use_home(f"damage-{index}")
+                self.setup_state()
+                damage, category, setup_category = self.damages()[name]
+                damage()
+                before = self.snapshot()
+                self.assertState(category, self.require)
+                self.assertClaimRefused()
+                result = self.command("state-setup", REPOSITORY_ID, REPOSITORY)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"safety state refused: {setup_category}", result.stderr)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_all_records_wiped_together_reads_as_not_set_up(self):
+        self.setup_state()
+        shutil.rmtree(self.home)
+        self.home.mkdir()
+        self.assertState("not set up", self.require)
+        self.assertClaimRefused()
+        self.assertEqual(os.listdir(self.home), [])
+
+
+class ResetTests(ResetTestCase):
+    def test_reset_without_a_valid_approval_changes_nothing(self):
+        self.setup_state()
+        shutil.rmtree(self.ledger)
+        before = self.snapshot()
+        cases = {
+            "not approved": {"approved": False},
+            "a process may be running": {"no_factory_process_running": False},
+            "another action": {"action": "state-setup"},
+            "another repository id": {"repository_id": OTHER_ID},
+            "another repository": {"repository": OTHER_REPOSITORY},
+            "replaces not an id": {"replaces": "the old one"},
+            "empty reason": {"reason": " "},
+            "long reason": {"reason": "x" * 501},
+            "extra key": {"note": "x"},
+        }
+        files = {name: self.approval(**changes) for name, changes in cases.items()}
+        missing = self.approval()
+        value = json.loads(missing.read_text())
+        del value["reason"]
+        missing.write_text(json.dumps(value))
+        files["missing key"] = missing
+        files["not JSON"] = self.approval()
+        files["not JSON"].write_text("{")
+        files["group-readable"] = self.approval()
+        files["group-readable"].chmod(0o640)
+        files["symlinked"] = self.tools / "approvals" / "link.json"
+        files["symlinked"].symlink_to(self.approval())
+        files["inside the checkout"] = self.root / "reset.json"
+        shutil.copy2(self.approval(), files["inside the checkout"])
+        for name, path in files.items():
+            with self.subTest(name):
+                self.assertReset(self.reset(path), "approval invalid")
+                self.assertTrue(path.exists())
+                self.assertEqual(self.snapshot(), before)
+        with self.subTest("no file"):
+            self.assertReset(self.reset(self.tools / "no-such-approval.json"), "approval invalid")
+            self.assertEqual(self.snapshot(), before)
+        with self.subTest("no path"):
+            self.assertNotEqual(self.command("state-setup", REPOSITORY_ID, REPOSITORY, "--reset").returncode, 0)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_a_valid_approval_is_used_at_most_once(self):
+        self.setup_state()
+        before = self.snapshot()
+        healthy = self.approval()
+        self.assertReset(self.reset(healthy), "healthy")
+        self.assertFalse(healthy.exists())
+        for replaces in ("0" * 32, None):
+            with self.subTest(replaces=replaces):
+                stale = self.approval(OTHER_ID, OTHER_REPOSITORY, replaces=replaces)
+                self.assertReset(self.reset(stale, OTHER_ID, OTHER_REPOSITORY), "approval invalid")
+                self.assertFalse(stale.exists())
+        self.assertEqual(self.snapshot(), before)
+        shutil.rmtree(self.ledger)
+        used = self.approval()
+        copy = self.tools / "approvals" / "copy.json"
+        shutil.copy2(used, copy)
+        self.assertReset(self.reset(used))
+        self.assertFalse(used.exists())
+        shutil.rmtree(self.ledger)  # damaged again, so only the replaced id can refuse the copy
+        self.assertReset(self.reset(copy), "approval invalid")
+        self.assertFalse(copy.exists())
+
+    def test_an_approval_that_cannot_be_deleted_is_not_used(self):
+        self.setup_state()
+        shutil.rmtree(self.ledger)
+        approval = self.approval()
+        before = self.snapshot()
+        approval.parent.chmod(0o500)
+        self.addCleanup(approval.parent.chmod, 0o700)
+        self.assertReset(self.reset(approval), "approval invalid")
+        self.assertTrue(approval.exists())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_reset_keeps_the_ledger_and_retires_the_old_state(self):
+        self.setup_state()
+        self.claim(block(comment_id=1))
+        self.claim(block(comment_id=2), job_id="002-job")
+        entries = {path.name: path.read_bytes() for path in self.entries()}
+        old_id = self.genesis_id()
+        old_genesis = (self.state / "genesis" / "genesis.json").read_bytes()
+        (self.state / "genesis" / "genesis.json").write_text("{")
+        self.assertReset(self.reset(self.approval(reason="genesis record damaged")))
+        self.assertEqual({path.name: path.read_bytes() for path in self.entries()}, entries)
+        [retired] = self.home.glob(".factory-safety-state.retired-*")
+        self.assertEqual((retired / "genesis" / "genesis.json").read_bytes(), b"{")
+        self.assertNotEqual(old_genesis, b"{")
+        self.assertNotEqual(self.genesis_id(), old_id)
+        record = self.require()
+        self.assertEqual(record["comment_cutoff"], 2 * SETUP_TIME)
+        [event] = [json.loads(path.read_text()) for path in (self.state / "events").iterdir()]
+        self.assertEqual((event["kind"], event["at"], event["reason"], event["replaces"], event["retired"]),
+                         ("reset", 2 * SETUP_TIME, "genesis record damaged", old_id, retired.name))
+        for created_at in (SETUP_TIME + 1, 2 * SETUP_TIME):
+            with self.subTest(created_at=created_at):
+                with self.assertRaisesRegex(self.job()["Refused"], "comment too old"):
+                    self.job()["require_safety_state"](block(3, created_at))
+                self.assertClaimRefused(block(3, created_at))
+        self.claim(block(3, 2 * SETUP_TIME + 1), job_id="003-job")
+        with self.assertRaisesRegex(ValidationError, "nomination comment was already used"):
+            self.claim(block(1, 2 * SETUP_TIME + 1), job_id="004-job")
+
+    def test_another_repository_needs_a_reset_and_it_is_allowed_on_healthy_state(self):
+        self.setup_state()
+        self.assertState("target mismatch", self.require, OTHER_ID)
+        self.assertReset(self.reset(self.approval(OTHER_ID, OTHER_REPOSITORY), OTHER_ID, OTHER_REPOSITORY))
+        self.assertEqual(self.require(OTHER_ID)["repository"], OTHER_REPOSITORY)
+        self.assertState("target mismatch", self.require)
+
+    def test_reset_of_a_home_with_no_state(self):
+        self.assertReset(self.reset(self.approval()))
+        self.assertEqual(self.require()["comment_cutoff"], 2 * SETUP_TIME)
+        self.assertTrue((self.home / ".software-factory-reset").exists())
+        self.assertEqual(list(self.home.glob(".factory-safety-state.retired-*")), [])
+
+    def test_a_shared_ledger_refuses_reset_and_keeps_its_mode(self):
+        self.setup_state()
+        self.ledger.chmod(0o750)
+        before = self.snapshot()
+        self.assertReset(self.reset(self.approval()), "ledger unavailable")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_held_state_lock_refuses_setup_and_reset(self):
+        with _safety_state.locked(exclusive=False):
+            result = self.command("state-setup", REPOSITORY_ID, REPOSITORY)
+            self.assertIn("safety state refused: busy", result.stderr)
+            approval = self.approval()
+            self.assertReset(self.reset(approval), "busy")
+            self.assertTrue(approval.exists())
+        self.assertEqual(os.listdir(self.home), [".software-factory-state.lock"])
+
+
+class InterruptedResetTests(ResetTestCase):
+    def interrupted(self, patcher, repository_id=OTHER_ID, repository=OTHER_REPOSITORY):
+        """One approved reset in this process with a failure injected; True when it was refused."""
+        namespace = self.job()
+        approval = self.approval(repository_id, repository)
+        with patcher, contextlib.redirect_stdout(io.StringIO()):
+            try:
+                namespace["cmd_state_setup"](repository_id, repository, approval=str(approval))
+            except namespace["Refused"] as exc:
+                self.assertIn("unreadable", str(exc))
+                return True
+        return False
+
+    def check_interrupted_reset(self, comment_id):
+        """Plain setup stays refused; claims are refused once the old record is gone; a reset recovers."""
+        in_force = self.record.exists()
+        before = self.snapshot()
+        result = self.command("state-setup", REPOSITORY_ID, REPOSITORY)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.snapshot(), before)
+        if in_force:
+            self.claim(block(comment_id))
+        else:
+            self.assertState("partial", self.require)
+            self.assertClaimRefused(block(comment_id))
+        entries = {path.name: path.read_bytes() for path in self.entries()}
+        self.assertReset(self.reset(self.approval(OTHER_ID, OTHER_REPOSITORY), OTHER_ID, OTHER_REPOSITORY))
+        self.require(OTHER_ID)
+        self.assertEqual({path.name: path.read_bytes() for path in self.entries()}, entries)
+        return in_force
+
+    def test_a_failure_after_any_step_leaves_no_fresh_start(self):
+        real_sync, real_write = _safety_state._sync, _safety_state.write_private
+
+        def fail_sync(number):
+            calls = []
+
+            def sync(path):
+                calls.append(path)
+                if len(calls) == number:
+                    raise OSError("simulated crash")
+                real_sync(path)
+
+            return patch("_safety_state._sync", sync)
+
+        def fail_write(matches):
+            def write(directory, name, content, **options):
+                if matches(name):
+                    raise OSError("simulated crash")
+                return real_write(directory, name, content, **options)
+
+            return patch("_safety_state.write_private", write)
+
+        def fail_genesis():
+            return patch("_state_genesis.create_genesis",
+                         side_effect=_state_genesis.GenesisError("unreadable"))
+
+        injections = [("create_genesis", fail_genesis),
+                      ("ledger marker", lambda: fail_write(lambda name: name == "state.json")),
+                      ("event", lambda: fail_write(lambda name: name.startswith("e-"))),
+                      ("record", lambda: fail_write(lambda name: name == _safety_state.RECORD_NAME))]
+        outcomes = []
+
+        def case(label, patcher):
+            self.use_home(f"crash-{label.replace(' ', '-')}")
+            self.setup_state()
+            self.claim(block(100))
+            if not self.interrupted(patcher):
+                return False
+            with self.subTest(label):
+                # The first sync is the used approval's directory: nothing under HOME has changed yet.
+                if label != "sync 1":
+                    self.assertTrue((self.home / ".software-factory-reset").exists())
+                    outcomes.append((label, self.check_interrupted_reset(101)))
+                else:
+                    self.require()
+            return True
+
+        number = 1
+        while case(f"sync {number}", fail_sync(number)):
+            number += 1
+        self.assertGreaterEqual(number, 8)  # approval, marker, record, rename, new directory, ledger, state
+        for label, make in injections:
+            self.assertTrue(case(label, make()), label)
+        # Only the failure right after the reset marker leaves the old state in force.
+        self.assertEqual([label for label, in_force in outcomes if in_force], ["sync 2"])
+
+    def test_lost_ledger_and_interrupted_reset_is_not_a_fresh_home(self):
+        self.setup_state()
+        shutil.rmtree(self.ledger)
+        namespace = self.job()
+        approval = self.approval()
+        with patch("_safety_state.prepare_state_directory", side_effect=StateError("unreadable")):
+            with self.assertRaisesRegex(namespace["Refused"], "unreadable"):
+                namespace["cmd_state_setup"](REPOSITORY_ID, REPOSITORY, approval=str(approval))
+        for path in (self.record, self.state, self.ledger):
+            self.assertFalse(path.exists(), path.name)
+        before = self.snapshot()
+        result = self.command("state-setup", REPOSITORY_ID, REPOSITORY)
+        self.assertIn("safety state refused: partial", result.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+
 class SourceTests(unittest.TestCase):
     def test_setup_is_the_one_creator_and_stays_local(self):
         tree = ast.parse((ROOT / "factory" / "bin" / "job").read_text())
