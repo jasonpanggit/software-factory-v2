@@ -1,13 +1,18 @@
-"""Session claim, command lock, composite check and runner lease (HOST-03, HOST-05; plan 11-01).
+"""Session claim, command lock, composite check, runner lease and session commands (HOST-03, HOST-05; plans 11-01
+and 11-02).
 
 Offline. Every test sets HOME to a temporary directory, creates real safety state with `job state-setup` and uses
 real child processes for every lock case. Nothing here is connected to a running factory command.
 """
 
+import contextlib
 import fcntl
+import io
 import json
 import os
 import pwd
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -21,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
 import _controller_claim
+import _intake_admission
 import _safety_state
 import test_safety_state as safety  # a module import: its TestCases must not be collected here
 from _controller_claim import ClaimError
@@ -1465,6 +1471,501 @@ class EventTests(SessionTestCase):
         (self.state / "events" / name).write_text("junk")
         with self.assertRaises(StateError):
             self.unfinished()
+
+
+# ---- the job session commands (plan 11-02) -----------------------------------
+
+TOKEN_LINE = re.compile(r"FACTORY_CONTROLLER=([a-f0-9]{64})")
+ROLES = ("intake", "spec-writer", "builder", "reviewer-code", "reviewer-security", "reviewer-ux", "reviewer-ui",
+         "approver", "github-write")
+
+
+class Interrupted(BaseException):
+    """A kill: nothing catches it."""
+
+
+class CommandTestCase(SessionTestCase):
+    """Calls the functions of a checkout copy's real job script on real state and real git checkouts."""
+
+    def setUp(self):
+        super().setUp()
+        self.namespaces = {}
+        self.addCleanup(self.close_job_locks)
+        self.git_checkout()
+        self.printed = ""
+
+    def close_job_locks(self):
+        for namespace in self.namespaces.values():
+            for handle in namespace["_locks"].values():
+                handle.close()
+
+    def ns(self, root=None):
+        root = root or self.root
+        if root not in self.namespaces:
+            self.namespaces[root] = self.job(root)
+        return self.namespaces[root]
+
+    def other_checkout(self, name="other", origin=ORIGIN):
+        root = self.checkout(name)
+        self.git("init", "-q", cwd=root)
+        self.git("remote", "add", "origin", origin, cwd=root)
+        return root
+
+    def call(self, function, *args, root=None, token=None):
+        namespace = self.ns(root)
+        output = io.StringIO()
+        try:
+            with patch.dict(os.environ, {} if token is None else {"FACTORY_CONTROLLER": token}):
+                with contextlib.redirect_stdout(output):
+                    namespace[function](*args)
+        finally:
+            self.printed = output.getvalue()
+        return self.printed
+
+    def refused(self, text, function, *args, root=None, token=None):
+        with self.assertRaises(self.ns(root)["Refused"]) as caught:
+            self.call(function, *args, root=root, token=token)
+        self.assertIn(text, str(caught.exception))
+        self.assertEqual(TOKEN_LINE.findall(self.printed), [])
+        return str(caught.exception)
+
+    def token_of(self, output):
+        [token] = TOKEN_LINE.findall(output)
+        self.assertEqual(output.count(token), 1)
+        return token
+
+    def initialized(self):
+        self.setup_state()
+        self.call("cmd_controller_init")
+
+    def claimed(self, root=None):
+        self.initialized()
+        return self.token_of(self.call("cmd_controller_claim", root=root))
+
+    def released(self):
+        """Claimed and released in the first checkout, which the record keeps."""
+        self.call("cmd_controller_release", token=self.claimed())
+
+    def status(self, root=None):
+        values = {}
+        for line in self.call("cmd_controller_status", root=root).splitlines():
+            name, _, value = line.partition(": ")
+            try:
+                values[name] = json.loads(value)
+            except ValueError:
+                values[name] = value
+        return values
+
+    def approval(self, action="controller-takeover", **changes):
+        self.count += 1
+        path = self.tools / f"approval-{self.count}.json"
+        path.write_text(json.dumps({"approved": True, "action": action, "repository_id": safety.REPOSITORY_ID,
+                                    "repository": safety.REPOSITORY, "reason": "the maintainer said so",
+                                    **changes}))
+        path.chmod(0o600)
+        return str(path)
+
+    def events(self):
+        found = [json.loads(path.read_text()) for path in (self.state / "events").iterdir()]
+        return sorted(found, key=lambda event: (event.get("sequence", 0), event["at"]))
+
+    def actions(self):
+        return [(event["action"], event["stage"]) for event in self.events() if "stage" in event]
+
+    def put_job(self, job_id="001-job", *, root=None, **changes):
+        folder = (root or self.root) / "factory" / "jobs" / job_id
+        folder.mkdir(parents=True, exist_ok=True)
+        record = self.job_record(**{"id": job_id, "issue": int(job_id[:3]), "title": "t", "round": 1, **changes})
+        (folder / "job.json").write_text(json.dumps(record))
+        return folder / "job.json"
+
+    def stored(self, job_id="001-job", *, root=None):
+        return json.loads(((root or self.root) / "factory" / "jobs" / job_id / "job.json").read_text())
+
+    def drop_jobs(self, root=None):
+        jobs = (root or self.root) / "factory" / "jobs"
+        self.close_job_locks()
+        for namespace in self.namespaces.values():
+            namespace["_locks"].clear()
+        if jobs.is_symlink():
+            jobs.unlink()
+        elif jobs.exists():
+            shutil.rmtree(jobs)
+
+    def pending_intake(self, root=None, *, published=False, job_id="002-intake"):
+        """A real publication that is interrupted: the intent stays pending. Returns its identity."""
+        root = root or self.root
+        jobs = root / "factory" / "jobs"
+        jobs.mkdir(parents=True, exist_ok=True)
+        expected = {"revision": 3, "run": "1" * 32, "grant": "2" * 64, "action": "3" * 32,
+                    "action_digest": "4" * 64, "job": job_id, "issue": 2, "issue_digest": "5" * 64,
+                    "repository": safety.REPOSITORY, "operator": "operator", "checkout": str(root)}
+        job = self.job_record(id=job_id, issue=2, title="t", pipeline="nominated", branch="factory/2",
+                              issue_url=f"https://github.com/{safety.REPOSITORY}/issues/2",
+                              worktree=str(root / ".worktrees" / job_id), model_policy={}, intake={},
+                              stage="accepted", round=0, pr=None, candidate=None,
+                              admission={"identity": expected, "effect": "not-started", "reason": None,
+                                         "started_by": None})
+        documents = {"job.json": json.dumps(job).encode(), "issue.md": b"issue\n", "intake.md": b"intake\n"}
+        real = _intake_admission._publish_exclusive
+
+        def interrupted(*args):
+            if published:
+                real(*args)
+            raise OSError("injected")
+
+        with patch.object(_intake_admission, "_publish_exclusive", side_effect=interrupted):
+            with self.assertRaises(OSError):
+                _intake_admission.publish(jobs, expected, documents)
+        return expected
+
+    def files_holding(self, text):
+        return [str(path) for path in self.tools.rglob("*")
+                if path.is_file() and not path.is_symlink() and text.encode() in path.read_bytes()]
+
+
+class InitClaimTests(CommandTestCase):
+    def test_init_creates_the_record_once_with_an_event(self):
+        self.setup_state()
+        self.call("cmd_controller_init")
+        self.assertEqual((self.claim_record()["epoch"], self.claim_record()["genesis_id"]),
+                         (0, json.loads(self.record.read_text())["genesis_id"]))
+        self.assertEqual([event["kind"] for event in self.events()].count("controller-init"), 1)
+        self.refused("already initialized", "cmd_controller_init")
+        (self.claim_directory / "claim.json").unlink()
+        self.refused("record unreadable", "cmd_controller_init")
+        self.assertFalse((self.claim_directory / "claim.json").exists())
+        self.assertEqual([event["kind"] for event in self.events()].count("controller-init"), 1)
+
+    def test_claim_prints_a_token_once_and_stores_it_nowhere(self):
+        self.initialized()
+        job = self.put_job()
+        before = job.read_bytes()
+        output = self.call("cmd_controller_claim")
+        token = self.token_of(output)
+        self.assertEqual(self.files_holding(token), [])
+        self.assertEqual(job.read_bytes(), before)
+        record = self.claim_record()
+        self.assertEqual((record["controller_id"], record["checkout"], record["released_at"], record["epoch"]),
+                         (_controller_claim.session_digest(token), str(self.root), None, 1))
+        self.assertEqual([event["kind"] for event in self.events()].count("controller-claim"), 1)
+        self.call("cmd_controller_check", token=token)
+        self.refused("held by another session", "cmd_controller_claim")
+        self.assertEqual(self.claim_record(), record)
+
+    def test_claim_refuses_a_wrong_or_non_github_origin(self):
+        self.initialized()
+        for label, origin in (("another repository", "https://github.com/example/other.git"),
+                              ("another host", f"https://gitlab.com/{safety.REPOSITORY}.git"),
+                              ("a local path", str(self.tools / "bare"))):
+            with self.subTest(label):
+                self.git("remote", "set-url", "origin", origin)
+                self.refused("origin", "cmd_controller_claim")
+                self.assertEqual(self.claim_record()["epoch"], 0)
+        self.git("remote", "remove", "origin")
+        self.refused("origin", "cmd_controller_claim")
+        self.assertEqual(self.claim_record()["epoch"], 0)
+
+    def test_a_claim_that_cannot_be_logged_changes_nothing(self):
+        self.initialized()
+        before = self.claim_record()
+        with patch("_safety_state.write_event", side_effect=StateError("unreadable")):
+            self.refused("unreadable", "cmd_controller_claim")
+        self.assertEqual(self.claim_record(), before)
+
+    def test_the_account_state_is_locked_while_the_record_is_created_and_claimed(self):
+        self.setup_state()
+        for function, name in (("cmd_controller_init", "create_session_record"),
+                               ("cmd_controller_claim", "start_session")):
+            with self.subTest(function):
+                real, seen = getattr(_controller_claim, name), []
+
+                def while_running(*args, **kwargs):
+                    self.assertStateBusy()
+                    seen.append(True)
+                    return real(*args, **kwargs)
+
+                with patch.object(_controller_claim, name, side_effect=while_running):
+                    self.call(function)
+                self.assertEqual(seen, [True])
+
+    def test_a_home_without_state_is_refused_and_left_as_it_is(self):
+        before = self.listing()
+        for function in ("cmd_controller_init", "cmd_controller_claim", "cmd_controller_status"):
+            with self.subTest(function):
+                self.refused("not set up", function)
+        self.assertEqual(self.listing(), before)
+
+    def test_lost_safety_state_leaves_the_claim_and_the_jobs_alone(self):
+        self.released()
+        job = self.put_job()
+        lost = {"state record": self.record, "genesis": self.state / "genesis", "ledger": self.ledger}
+        for label, path in lost.items():
+            with self.subTest(label):
+                moved = self.tools / "moved"
+                path.rename(moved)
+                before = (self.claim_record(), job.read_bytes(), self.listing())
+                self.refused("safety state refused", "cmd_controller_claim")
+                self.assertEqual((self.claim_record(), job.read_bytes(), self.listing()), before)
+                moved.rename(path)
+
+    def test_no_home_is_refused(self):
+        self.initialized()
+        namespace = self.ns()
+        with patch.dict(os.environ):
+            del os.environ["HOME"]
+            for function in ("cmd_controller_init", "cmd_controller_claim", "cmd_controller_status"):
+                with self.subTest(function):
+                    with self.assertRaises(namespace["Refused"]):
+                        namespace[function]()
+
+
+class PreviousCheckoutTests(CommandTestCase):
+    def assertClaimRefusedElsewhere(self, other, text):
+        before = self.claim_record()
+        self.refused(text, "cmd_controller_claim", root=other)
+        self.assertEqual(self.claim_record(), before)
+
+    def test_another_checkout_cannot_claim_past_unfinished_work(self):
+        self.released()
+        other = self.other_checkout()
+        jobs = self.root / "factory" / "jobs"
+        cases = {
+            "a job holding a slot": lambda: self.put_job(stage="build"),
+            "a waiting job": lambda: self.put_job(stage="needs-info"),
+            "an unreadable record": lambda: self.put_job().write_text("junk"),
+            "a numbered folder without a record": lambda: self.put_job().unlink(),
+            "a record naming another job": lambda: self.put_job(stage="merged", id="009-job"),
+            "an intended write": lambda: self.put_job(stage="merged", writes=[{"state": "intended"}]),
+            "writes that cannot be read": lambda: self.put_job(stage="merged", writes="junk"),
+            "an unconfirmed push": lambda: self.put_job(stage="merged", pipeline="nominated",
+                                                        candidate={"publication": "push-started"}),
+            "an unreadable intake state": lambda: (self.put_job(stage="merged"),
+                                                   (jobs / ".intake-intent-junk.json").write_text("junk")),
+            "a linked jobs directory": lambda: jobs.symlink_to(self.tools / "nowhere"),
+        }
+        for label, arrange in cases.items():
+            with self.subTest(label):
+                self.drop_jobs()
+                arrange()
+                self.assertClaimRefusedElsewhere(other, "unfinished or unconfirmed")
+        self.drop_jobs()
+
+    def test_finished_work_lets_another_checkout_claim(self):
+        self.released()
+        other = self.other_checkout()
+        self.put_job("001-job", stage="merged", writes=[{"state": "confirmed"}])
+        self.put_job("002-job", stage="abandoned", writes=[{"state": "intended"}])
+        self.put_job("003-job", stage="rejected")
+        (self.root / "factory" / "jobs" / "proof-1").mkdir()
+        (self.root / "factory" / "jobs" / ".intake-stage-left").mkdir()
+        self.call("cmd_controller_claim", root=other)
+        self.assertEqual(self.claim_record()["checkout"], str(other))
+
+    def test_the_same_checkout_claims_again_with_unfinished_work(self):
+        self.released()
+        self.put_job(stage="needs-info")
+        self.call("cmd_controller_claim")
+
+    def test_a_pending_intake_attempt_holds_the_claim_and_a_closed_one_does_not(self):
+        self.released()
+        other = self.other_checkout()
+        for published in (False, True):
+            with self.subTest(published=published):
+                self.drop_jobs()
+                self.pending_intake(published=published)
+                self.assertClaimRefusedElsewhere(other, "002-intake")
+        self.drop_jobs()
+        expected = self.pending_intake()
+        self.assertFalse(_intake_admission.recover(self.root / "factory" / "jobs", expected))
+        self.assertEqual(len(list((self.root / "factory" / "jobs").glob(".intake-stage-*"))), 1)
+        self.call("cmd_controller_claim", root=other)
+
+    def test_a_gone_checkout_needs_the_approved_override(self):
+        self.released()
+        other = self.other_checkout()
+        (self.root / "factory" / "bin" / "job").rename(self.tools / "job-moved")
+        self.assertClaimRefusedElsewhere(other, "claim-override")
+        recorded = str(self.root)
+        wrong = {
+            "another checkout": {"checkout": str(other)},
+            "another repository": {"checkout": recorded, "repository": "example/other"},
+            "another repository id": {"checkout": recorded, "repository_id": safety.OTHER_ID},
+            "another action": {"checkout": recorded, "action": "controller-takeover"},
+        }
+        for label, changes in wrong.items():
+            with self.subTest(label):
+                path = self.approval(**{"action": "claim-override", **changes})
+                before = self.claim_record()
+                with self.assertRaises(self.ns(other)["Refused"]):
+                    self.call("cmd_controller_claim", path, root=other)
+                self.assertEqual((self.claim_record(), os.path.exists(path)), (before, True))
+        path = self.approval("claim-override", checkout=recorded)
+        self.token_of(self.call("cmd_controller_claim", path, root=other))
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(self.claim_record()["checkout"], str(other))
+        self.assertEqual(self.actions()[-2:], [("claim-override", "started"), ("claim-override", "done")])
+        [started] = [event for event in self.events() if event.get("action") == "claim-override"
+                     and event.get("stage") == "started"]
+        self.assertEqual(started["reason"], "the maintainer said so")
+
+    def test_an_override_that_is_not_needed_is_not_used(self):
+        self.released()
+        other = self.other_checkout()
+        path = self.approval("claim-override", checkout=str(self.root))
+        self.call("cmd_controller_claim", path, root=other)
+        self.assertTrue(os.path.exists(path))
+        self.assertNotIn("claim-override", [action for action, _ in self.actions()])
+
+
+class StatusTests(CommandTestCase):
+    def test_status_prints_what_an_approval_needs_and_no_token(self):
+        self.setup_state()
+        self.assertIn("controller-init", self.status()["claim"])
+        self.call("cmd_controller_init")
+        values = self.status()
+        self.assertEqual((values["repository_id"], values["repository"], values["replaces"], values["checkout"],
+                          values["generation"], values["unfinished_actions"]),
+                         (safety.REPOSITORY_ID, safety.REPOSITORY, None, None, None, []))
+        token = self.token_of(self.call("cmd_controller_claim"))
+        before = self.listing()
+        values = self.status()
+        self.assertEqual((values["replaces"], values["checkout"], values["epoch"]),
+                         (_controller_claim.session_digest(token), str(self.root), 1))
+        self.assertNotIn(token, self.printed)
+        self.assertEqual(self.listing(), before)
+        self.call("cmd_controller_release", token=token)
+        self.assertEqual((self.status()["replaces"], self.status()["checkout"]), (None, str(self.root)))
+
+    def test_status_lists_interrupted_operator_actions(self):
+        self.initialized()
+        _safety_state.start_action(str(self.home), "abandon", subject="001-job", at=50,
+                                   fields={"reason": "stuck"})
+        [listed] = self.status()["unfinished_actions"]
+        self.assertEqual((listed["action"], listed["subject"], listed["reason"], listed["at"]),
+                         ("abandon", "001-job", "stuck", 50))
+
+    def test_the_generation_is_shown_also_behind_a_barrier_marker(self):
+        self.claimed()
+        pause = self.claim_directory / "shared-pause.json"
+        pause.touch(mode=0o600)
+        pause.write_text(json.dumps({"version": 1, "at": 1, "jobs": ["001-job"], "kinds": ["state divergence"],
+                                     "generation": "7" * 32}))
+        values = self.status()
+        self.assertEqual((values["generation"], values["kinds"], values["jobs"]),
+                         ("7" * 32, ["state divergence"], ["001-job"]))
+        (self.state / "controller.barrier").touch(mode=0o600)
+        values = self.status()
+        self.assertEqual((values["barrier"], values["generation"]), ("marker", "7" * 32))
+        self.assertNotIn("reset", self.printed)
+
+    def test_a_mode_0_directory_is_reported_and_not_changed(self):
+        self.claimed()
+        os.chmod(self.claim_directory, 0)
+        values = self.status()
+        self.assertEqual(values["barrier"], "mode 0")
+        self.assertIn("job controller-takeover", self.printed)
+        self.assertNotIn("replaces", values)
+        self.assertEqual(stat.S_IMODE(self.claim_directory.lstat().st_mode), 0)
+        self.assertFalse((self.state / "controller.barrier").exists())
+
+    def test_an_unreadable_claim_or_pause_record_needs_the_reset(self):
+        self.claimed()
+        for name, key in (("shared-pause.json", "pause"), ("claim.json", "claim")):
+            with self.subTest(name):
+                path = self.claim_directory / name
+                path.touch(mode=0o600)
+                path.write_text("junk")
+                self.assertIn("only the approved state reset", self.status()[key])
+        (self.claim_directory / "claim.json").unlink()
+        self.assertIn("only the approved state reset", self.status()["claim"])
+
+
+class ReleaseCommandTests(CommandTestCase):
+    def test_release_at_a_clean_finish_is_logged_and_keeps_the_checkout(self):
+        token = self.claimed()
+        self.put_job("001-job", stage="merged")
+        self.put_job("002-job", stage="abandoned", writes=[{"state": "intended"}])
+        self.put_job("003-job", stage="abandoned", pipeline="nominated",
+                     candidate={"publication": "push-started"})
+        self.call("cmd_controller_release", token=token)
+        record = self.claim_record()
+        self.assertIsNotNone(record["released_at"])
+        self.assertEqual(record["checkout"], str(self.root))
+        self.assertEqual(self.actions(), [("controller-release", "started"), ("controller-release", "done")])
+        self.refused("released", "cmd_controller_check", token=token)
+
+    def test_release_is_refused_while_work_is_open(self):
+        token = self.claimed()
+        cases = {
+            "a job holding a slot": {"stage": "build"},
+            "an intended write on a finished job": {"stage": "merged", "writes": [{"state": "intended"}]},
+            "an intended write on a waiting job": {"stage": "needs-human", "writes": [{"state": "intended"}]},
+            "an unconfirmed push": {"stage": "needs-human", "pipeline": "nominated",
+                                    "candidate": {"publication": "push-started"}},
+            "a resume check that has not passed": {"stage": "needs-human", "resume_check": {"passed": False}},
+        }
+        for label, changes in cases.items():
+            with self.subTest(label):
+                self.drop_jobs()
+                self.put_job(**changes)
+                self.refused("001-job", "cmd_controller_release", token=token)
+                self.assertIsNone(self.claim_record()["released_at"])
+        self.drop_jobs()
+        self.put_job(stage="needs-info", resume_check={"passed": True})
+        self.call("cmd_controller_release", token=token)
+
+    def test_release_waits_for_an_intake_attempt_to_close(self):
+        token = self.claimed()
+        expected = self.pending_intake()
+        self.refused("002-intake", "cmd_controller_release", token=token)
+        self.assertFalse(_intake_admission.recover(self.root / "factory" / "jobs", expected))
+        self.call("cmd_controller_release", token=token)
+
+    def test_only_the_holder_releases_and_a_pause_does_not_stop_it(self):
+        token = self.claimed()
+        self.refused("not the controller", "cmd_controller_release", token=TOKEN_B)
+        self.refused("no controller session", "cmd_controller_release")
+        (self.state / "controller.barrier").touch(mode=0o600)
+        self.call("cmd_controller_release", token=token)
+
+
+class CheckCommandTests(CommandTestCase):
+    def test_a_session_is_checked_for_a_job_and_a_role(self):
+        token = self.claimed()
+        self.put_job()
+        self.assertEqual(self.call("cmd_controller_check", token=token), "controller check: ok\n")
+        for role in ROLES:
+            with self.subTest(role):
+                self.assertEqual(self.call("cmd_controller_check", "001-job", role, token=token),
+                                 "controller check: ok\n")
+        self.call("cmd_controller_check", "1", "builder", token=token)
+
+    def test_a_subject_and_a_listed_role_go_together(self):
+        token = self.claimed()
+        self.put_job()
+        for label, args in (("no role", ("001-job",)), ("no subject", (None, "builder")),
+                            ("an agent name", ("001-job", "factory-builder")), ("unlisted", ("001-job", "admin"))):
+            with self.subTest(label):
+                self.refused(", ".join(ROLES), "cmd_controller_check", *args, token=token)
+
+    def test_unconfirmed_writes_and_an_open_resume_check_are_refused(self):
+        token = self.claimed()
+        self.put_job("001-job", pipeline="nominated", candidate={"publication": "push-started"})
+        self.put_job("002-job", writes=[{"state": "intended"}])
+        self.put_job("003-job", resume_check={"at": "x", "round": 1, "passed": True})
+        for job_id in ("001-job", "002-job"):
+            with self.subTest(job_id):
+                self.refused("unconfirmed", "cmd_controller_check", job_id, "approver", token=token)
+        self.refused("resume check", "cmd_controller_check", "003-job", "builder", token=token)
+        self.call("cmd_controller_check", "003-job", "reviewer-code", token=token)
+
+    def test_the_session_and_the_origin_are_checked(self):
+        token = self.claimed()
+        self.refused("no controller session", "cmd_controller_check")
+        self.refused("not the controller", "cmd_controller_check", token=TOKEN_B)
+        self.git("remote", "set-url", "origin", "https://github.com/example/other.git")
+        self.refused("origin", "cmd_controller_check", token=token)
 
 
 if __name__ == "__main__":
