@@ -4,12 +4,12 @@ milestone: v0.4
 milestone_name: Single-Host Intake and Controller Safety
 current_phase: 11
 current_phase_name: Single-Host Controller Safety and Operator Exits
-status: planning
+status: executing
 stopped_at: Phase 11 Gate A granted, ready to execute
-last_updated: "2026-12-30T15:06:33.437Z"
-last_activity: 2026-12-30
-last_activity_desc: Phase 11 planned (9 plans); Gate A granted
-state_head: 0fd18d1996dc232898ffbbf7b171f08947c60846
+last_updated: "2026-12-30T16:13:46.007Z"
+last_activity: 2026-12-31
+last_activity_desc: Phase 11 execution started
+state_head: 8c34216bd25fae97fad2418cc4d36f7e2f03a23d
 progress:
   total_phases: 4
   completed_phases: 1
@@ -25,17 +25,17 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-30)
 
 **Core value:** A maintainer can nominate a well-scoped issue and see it carried through implementation, verification, review, and an accurately reported merge outcome.
-**Current focus:** v0.4: single-host intake and controller safety on the path that runs (maintainer scope confirmation, 2026-12-30: option "A"). The Phase 10 Gate A is open (below); no Gate B is open.
+**Current focus:** Phase 11 — Single-Host Controller Safety and Operator Exits (v0.4: single-host intake and controller safety on the path that runs; maintainer scope confirmation, 2026-12-30: option "A"). The Phase 11 Gate A is open (below); no Gate B is open.
 
 v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 and HOST-02 were carried forward as unmet. Open items are in `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md` (O-24 is rated a blocker before production use). `.planning/phases/` is kept in place, not archived.
 
 ## Current Position
 
-Phase: 11 — Single-Host Controller Safety and Operator Exits
-Plan: 9 plans written (11-01 to 11-09); none executed
-Status: Planned; Gate A granted 2026-12-30 (record below). Not yet executed. No Gate B is open; the Phase 10 Gate A below is used.
-Last activity: 2026-12-30 — Phase 11 context, research and 9 plans. Three independent plan-check rounds: the third found 0 blockers and 4 warnings; warnings 1, 2 and 4 were then fixed in the plan text, and warning 3 (an exception to ROADMAP criterion 1) goes to the maintainer with Gate A. No test of product code was run for these plans beyond the planner's and checkers' prototypes in temporary copies.
-Next action: execute plans 11-01 to 11-09 in a new session (`/gsd-execute-phase 11`). Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from the merged code refuse until that is approved.
+Phase: 11 (Single-Host Controller Safety and Operator Exits) — EXECUTING
+Plan: 1 of 9
+Status: Executing Phase 11
+Last activity: 2026-12-31 — Phase 11 execution started
+Next action: finish plans 11-01 to 11-09 on branch `jasonpanggit-phase-11-execution` (local, not pushed). Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from the merged code refuse until that is approved.
 
 Addition 2026-12-30, later: the maintainer chose to fix the four remaining findings and check only those. Fixed in `9478970`; the targeted check returned REVISE (one resolved; two partly open: the older unwired clear path and lock failure in a report, and a worktree without `.git`; one wording error). Those three were then edited in plan text and **not independently checked**.
 
