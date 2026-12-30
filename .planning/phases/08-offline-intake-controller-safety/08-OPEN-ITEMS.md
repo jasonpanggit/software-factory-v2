@@ -575,9 +575,10 @@ listed here are as they were.
 The review returned REVISE. These add to the O-19 and O-24 entries above and do not replace them.
 
 - O-24, fixed: an unexpected error from a job-local pause or read-back now leaves the barrier, and the mode 0
-  fallback is synced.
-- O-24, limit: when the claim directory cannot be opened, the mode change is made by path and cannot be synced, so
-  a crash can lose it and leave no barrier.
+  fallback is synced where it can be.
+- O-24, limit: the mode change may not survive a crash, and then no barrier is left, when its sync fails (the
+  error is ignored) or when the claim directory cannot be opened (the change is made by path and cannot be synced).
 - O-19, limit: a recovery, retry or attempt-registry record written before this phase gets a witness only when it
-  is next issued or taken, not when it is read or spent; until then its deletion reads as never written. No code in
-  `factory/bin` or `scripts/` calls `configure`, so no production record of this kind exists.
+  is next issued or taken, not when it is read or spent; until then its deletion reads as never written. A search
+  found no code in `factory/bin` or `scripts/` that calls `configure` or otherwise builds these records in
+  production. That is a statement about the current code; it does not show that no such file exists anywhere.
