@@ -70,6 +70,8 @@ Maintainer decision: "plan" ("Approve: plan Phase 11"). This is a receipt of the
 
 **Not permitted:** product code; push; merge; live runs; `state-setup` against the real HOME. This is NOT Gate A, which is asked after plan review with the exact existing-test edits.
 
+Maintainer decision 2026-12-30, after research: "both" ("Approve both changes"): the plan may change the two existing assertions recorded as D-16 and D-17 in `11-CONTEXT.md`. No code or test changes before Gate A.
+
 ## Gate A — Phase 10 (granted 2026-12-30 by the maintainer)
 
 Maintainer decision: "fix_and_gate_a" ("Approve: apply both fixes and grant Gate A; code review verifies them"). This is a receipt of the operator's decision, not proof of identity.

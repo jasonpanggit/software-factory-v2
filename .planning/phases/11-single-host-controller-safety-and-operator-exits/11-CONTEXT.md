@@ -81,10 +81,21 @@ The maintainer's answers in forms on 2026-12-30. They are receipts, not proof of
 - A clear never repairs or recreates safety state. Lost or unreadable state is recovered only by the approved reset
   (HOST-06, Phase 10 D-05).
 
+### Added 2026-12-30 after research (answered in a form)
+Research found two existing tests that D-10 to D-12 did not cover (`11-RESEARCH.md`, C1 and C2). The maintainer
+approved both assertion changes ("both"). This supersedes "No other existing test change is approved" for these
+two only. The exact edits are shown at plan review; nothing changes before Gate A.
+- **D-16:** `test_takeover_has_no_caller_on_the_live_path` in `tests/test_safety_defects.py` may be narrowed to
+  allow exactly one caller of `take_over_or_release`.
+- **D-17:** `test_a_run_without_a_nomination_needs_no_state` in `tests/test_safety_state.py` may change to expect a
+  refusal.
+
 ### the agent's Discretion
 - File, record and command names; how the token is passed; how the flock-based Phase 8 claim serves a session made
   of short-lived commands.
 - The retry and recovery-attempt limit numbers.
+- Adding an entry to `_retry_budget` for ordinary jobs, with its existing behaviour unchanged (no existing test
+  forbids it).
 
 </decisions>
 
