@@ -6,7 +6,7 @@ status: planning
 last_updated: "2026-12-30T02:37:36.513Z"
 last_activity: 2026-12-30
 progress:
-  total_phases: 0
+  total_phases: 4
   completed_phases: 0
   total_plans: 0
   completed_plans: 0
@@ -26,10 +26,11 @@ v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 a
 
 ## Current Position
 
-Phase: Not started (defining requirements)
+Phase: 10 — Durable Safety State and Known Defects (not planned)
 Plan: —
-Status: Defining requirements
-Last activity: 2026-12-30 — Milestone v0.4 started
+Status: v0.4 roadmap approved by the maintainer on 2026-12-30 ("approve"; a receipt of the decision, not proof of identity, and not Gate A). Design and planning only; no Gate A or Gate B is open. Nothing pushed.
+Last activity: 2026-12-30 — v0.4 requirements and roadmap approved and committed locally
+Next action: plan Phase 10 (`/gsd-discuss-phase 10`), first settling its existing-test conflict (`create_genesis`) and how total loss of state differs from a first installation. Implementation waits for an explicit Gate A after plan review.
 
 
 ## Gate A — replay protection on the live path (granted 2026-12-30 by the maintainer)

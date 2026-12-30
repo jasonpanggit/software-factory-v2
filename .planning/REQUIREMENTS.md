@@ -244,6 +244,23 @@ HOST-01. The INTAKE-01 and HOST-02 texts above are unchanged.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
+| INTAKE-02 | Phase 12 | Pending (unmet) |
+| INTAKE-03 | Phase 12 | Pending (unmet) |
+| INTAKE-04 | Phase 12 | Pending (unmet) |
+| INTAKE-05 | Phase 12 | Pending (unmet) |
+| INTAKE-06 | Phase 12 | Pending (unmet) |
+| INTAKE-07 | Phase 12 | Pending (unmet) |
+| HOST-03 | Phase 11 | Pending (unmet) |
+| HOST-04 | Phase 11 | Pending (unmet) |
+| HOST-05 | Phase 11 | Pending (unmet) |
+| HOST-06 | Phase 10 | Pending (unmet) |
+| OPER-01 | Phase 11 | Pending (unmet) |
+| OPER-02 | Phase 11 | Pending (unmet) |
+| DASH-04 | Phase 12 | Pending (unmet) |
+| SAFE-01 | Phase 12 | Pending (unmet) |
+| SAFE-02 | Phase 12 | Pending (unmet) |
+
+**v0.4 coverage:** 15 requirements total; 15 mapped to Phases 10–12, each to exactly one; 0 unmapped. Phase 13 (conditional) maps none.
 
 ---
 *Requirements defined: 2026-12-21*
