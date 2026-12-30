@@ -1,7 +1,7 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v0.4",
+  "milestone": "v0.4 — Single-Host Intake and Controller Safety",
   "phases": [
     {
       "number": "1",
@@ -57,12 +57,32 @@
       "number": "9",
       "name": "Optional Controlled Live Proof (v0.3)",
       "status": "pending"
+    },
+    {
+      "number": "10",
+      "name": "Durable Safety State and Known Defects (v0.4)",
+      "status": "pending"
+    },
+    {
+      "number": "11",
+      "name": "Single-Host Controller Safety and Operator Exits (v0.4)",
+      "status": "pending"
+    },
+    {
+      "number": "12",
+      "name": "Connected Nomination Intake and Enforcement (v0.4)",
+      "status": "pending"
+    },
+    {
+      "number": "13",
+      "name": "Conditional Live Proof (v0.4)",
+      "status": "pending"
     }
   ],
   "next": {
-    "command": "/gsd-discuss-phase",
-    "label": "Discuss the first phase",
-    "reason": "Project initialized — plan your first phase"
+    "command": "/gsd-progress --next",
+    "label": "Advance to the next step (plan phase 10)",
+    "reason": "Phase 1 of 4 — needs a plan"
   },
-  "updated_at": "2026-12-30T02:37:36.518Z"
+  "updated_at": "2026-12-30T04:59:17.871Z"
 }

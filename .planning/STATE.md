@@ -5,15 +5,15 @@ milestone_name: Single-Host Intake and Controller Safety
 current_phase: 10
 current_phase_name: Durable Safety State and Known Defects
 status: planning
-stopped_at: "Phase 10 context gathered; next is /gsd-plan-phase 10 in a new session. No Gate A or Gate B is open."
-last_updated: "2026-12-30T04:09:12.518Z"
+stopped_at: "Phase 10 planned; waiting for the maintainer's plan review and Gate A. No Gate A or Gate B is open."
+last_updated: "2026-12-30T04:59:17.845Z"
 last_activity: 2026-12-30
-last_activity_desc: v0.4 requirements and roadmap approved and committed locally
-state_head: 541b9e88b09a4386adcbfd07a72e121b10cbbb8e
+last_activity_desc: Phase 10 planned and reviewed; awaiting Gate A
+state_head: 4c7f72e6938ec83af68393f690ec1e9256b56d1c
 progress:
   total_phases: 4
   completed_phases: 0
-  total_plans: 0
+  total_plans: 4
   completed_plans: 0
   percent: 0
 ---
@@ -31,11 +31,11 @@ v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 a
 
 ## Current Position
 
-Phase: 10 — Durable Safety State and Known Defects (not planned)
-Plan: —
+Phase: 10 (Durable Safety State and Known Defects) — PLANNED, AWAITING GATE A
+Plan: 0 of 4 executed
 Status: v0.4 roadmap approved by the maintainer on 2026-12-30 ("approve"; a receipt of the decision, not proof of identity, and not Gate A). Design and planning only; no Gate A or Gate B is open. Nothing pushed.
-Last activity: 2026-12-30 — v0.4 requirements and roadmap approved and committed locally
-Next action: plan Phase 10 (`/gsd-plan-phase 10`) using `.planning/phases/10-durable-safety-state-and-known-defects/10-CONTEXT.md`. Implementation waits for an explicit Gate A after plan review.
+Last activity: 2026-12-30 — Phase 10 planned (4 plans, 3 waves). Plan checker: 0 blockers, warnings fixed. Frontier review: REVISE; its one re-check also returned REVISE (2 blockers, 2 warnings). Those four were fixed afterwards and are NOT independently re-checked.
+Next action: the maintainer reviews the plans and the exact D-07 and D-08 test edits (in `10-01-PLAN.md`) and decides Gate A. Nothing is implemented before that.
 
 
 ## Gate A — replay protection on the live path (granted 2026-12-30 by the maintainer)
@@ -374,7 +374,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 Last offline verification: 2026-12-29 (08.2-02, 854 tests OK)
 Last session: 2026-12-30T04:09:12.484Z
-Stopped at: Phase 10 context gathered (2026-12-30). No Gate A or Gate B is open. Next: `/gsd-plan-phase 10` in a new session from branch `jasonpanggit-next-milestone-planning`, which holds the unpushed v0.4 commits.
+Stopped at: Phase 10 planned (2026-12-30). No Gate A or Gate B is open. Next: the maintainer's plan review and Gate A decision; then `/gsd-execute-phase 10`. The unpushed v0.4 commits and the plans are on branch `jasonpanggit-phase-10-planning`.
 Evidence: [08.2-02 summary](phases/08.2-operator-run-nomination-path-and-dashboard-view/08.2-02-SUMMARY.md)
 Resume file: .planning/phases/10-durable-safety-state-and-known-defects/10-CONTEXT.md
 
