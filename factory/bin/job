@@ -386,7 +386,8 @@ def require_confirmed_outcome(job):
 
 
 def running(jobs):
-    """Jobs holding a concurrency slot: every job not finished or waiting."""
+    """Jobs holding a concurrency slot: every job not finished or waiting, and a finished nomination-bound
+    job whose finish cannot be confirmed (see blocks_new_nomination). Unmarked jobs are never read for that."""
     busy = []
     seen = set()
     for job in jobs:
@@ -397,7 +398,8 @@ def running(jobs):
                 or not isinstance(stage, str) or not stage):
             raise Refused("invalid job capacity state; inspect before recovery")
         seen.add(job_id)
-        if stage not in TERMINAL | WAITING:
+        if stage not in TERMINAL | WAITING or (
+                stage in TERMINAL and "nomination" in job and blocks_new_nomination(job)):
             busy.append(job)
     return busy
 
@@ -986,7 +988,7 @@ def blocks_new_nomination(job):
         if read_durable_job(JOBS, job["id"]) != job:
             return True
         return job["stage"] == "cancelled" and publication(JOBS, job)["effect"] != "cancelled"
-    except (ValidationError, OSError, ValueError, KeyError, TypeError):
+    except Exception:  # whatever went wrong, the finish is not confirmed
         return True
 
 
@@ -1277,10 +1279,10 @@ def reconcile_interrupted_nomination(expected):
         job = read_job_record(JOBS / (STAGE_PREFIX + expected["action"]))
     if job is not None and "nomination" not in job:
         return
-    from _nomination_store import NominationStoreError, gate_store
+    from _nomination_store import gate_store
     try:
         gate_store().reconcile(creation_lock=_creation_lock, issue=expected["issue"], action=expected["action"])
-    except (NominationStoreError, ValidationError, OSError) as exc:
+    except Exception as exc:  # not BaseException: an interrupt is never contained
         if job is not None:
             raise Refused("nomination record cannot be reconciled; inspect before recovery") from exc
 
