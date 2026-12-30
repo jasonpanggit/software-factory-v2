@@ -11,6 +11,7 @@ The current v0.2 milestone adds a controlled, one-GitHub.com-repository design a
 - ✅ **v0.1 — Local Factory Proof** — Phases 1–3 completed; evidence retained below.
 - ✅ **v0.2 — Controlled Multi-Host Proof** — Phases 4–6 completed (Phase 6 passed, qualified). Closed with HOST-01, HOST-02 and INTAKE-01 carried forward as unmet.
 - ⚠️ **v0.3 — Durable Intake and Controller Safety** — Phases 7–9 executed; closed 2026-12-30 by the maintainer, **not fully verified**. INTAKE-01 and HOST-02 carried forward as unmet; HOST-01 stays deferred. Open items: `phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md`.
+- 🚧 **v0.4 Single-Host Intake and Controller Safety** — Phases 10–13 (13 is conditional). Roadmap created 2026-12-30; design and planning only; no Gate A or Gate B granted.
 
 ## v0.1 — Local Factory Proof
 
@@ -39,6 +40,13 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [~] **Phase 08.1: Nomination Lifecycle and Controller-Safety Gap Closure** - EXECUTED, NOT VERIFIED (2026-12-29, Gate A). Closes eight Phase 8 open items (O-01, O-02, O-07, O-09, O-14, O-15, O-16, O-18), each only within the limits in 08-OPEN-ITEMS.md, offline against fakes. INTAKE-01 and HOST-02 stay unmet.
 - [ ] **Phase 08.2: Operator-Run Nomination Path and Dashboard View** - EXECUTED, NOT VERIFIED (reduced slice; Gate A granted 2026-12-29; both plans executed; code review shallow, see 08.2-REVIEW.md). One operator command binds one issue's `/factory run` comment into the existing grant and job, the runner re-checks it before each effectful action, and the dashboard shows nominator, comment and "pause protection: unavailable". Offline against fakes; INTAKE-01 and HOST-02 stay unmet.
 - [ ] **Phase 9: Optional Controlled Live Proof** - Conditional. One separately authorized live scenario under an exact Gate B; otherwise recorded BLOCKED, SKIP, or UNKNOWN.
+
+## v0.4 — Single-Host Intake and Controller Safety
+
+- [x] **Phase 10: Durable Safety State and Known Defects** - Put safety state outside every checkout and close the known safety defects while the Phase 8 modules are still unconnected. (completed 2026-12-30)
+- [ ] **Phase 11: Single-Host Controller Safety and Operator Exits** - One controller per target for every run, recovery without replay, and logged operator actions to clear a pause or abandon a job.
+- [ ] **Phase 12: Connected Nomination Intake and Enforcement** - Connect durable intake and per-effect checks to the path that runs, with no command that bypasses them, and show job state on the dashboard.
+- [ ] **Phase 13: Conditional Live Proof** - Only under a separate Gate B. Maps no requirement; INTAKE-01 cannot be accepted without its live evidence.
 
 ## v0.1 — Local Factory Proof (Phase Details)
 
@@ -274,6 +282,95 @@ Plans:
   4. No scenario expects behavior that the live path does not have: webhook or scheduled delivery, delivery authentication, queued processing, controller claim, pause, resume or recovery protection, per-effect permission checks, or cross-host behavior.
 **Plans**: 0/0 — not yet planned
 
+## v0.4 — Single-Host Intake and Controller Safety (Phase Details)
+
+**Boundaries (every v0.4 phase):**
+- Design and planning only now. Implementation needs an explicit maintainer Gate A after plan review; earlier Gate A grants do not carry over.
+- Any model call, sandbox write or live GitHub validation needs a separate exact Gate B.
+- One machine and account only. The rest of HOST-02 (cross-host and Actions-host) and HOST-01 stay deferred and unmet. No production-readiness claim.
+
+**Proof obligations (every v0.4 phase):**
+- Offline evidence against fakes, reported PASS, FAIL, SKIP or UNKNOWN. Fakes do not prove GitHub behaviour.
+- Existing test files are never edited or weakened. A plan that cannot meet a requirement without doing so stops and asks the maintainer. Moving code to a file that an existing structural test does not scan is not an accepted way around it.
+- One independent review per phase. "Executed" is not "verified".
+- Lock semantics are verified on macOS before any claim is relied on (O-17).
+
+**Ordering rule:** state location and known safety defects first (Phase 10), then refusal-only controller safety (Phase 11), then intake (Phase 12). Phases 11 and 12 each switch their new behaviour on for all affected commands together, in their last plan; no partly connected path is left runnable.
+
+**Existing tests that may conflict** (read 2026-12-30, not run; settle with the maintainer before the affected phase is planned). Each forbids or assumes particular wiring, not every possible design; keep them unless the maintainer approves a change:
+- `tests/test_state_genesis.py` forbids any caller of `create_genesis` in `factory/bin` modules and `job`; HOST-06 needs an explicit operator action that creates state (Phase 10).
+- `tests/test_retry_budget.py` requires `_retry_budget` to have no consumer; HOST-05 needs a retry limit that survives restart (Phase 11).
+- HOST-03, HOST-04 and HOST-06 change ordinary runs. Existing tests run ordinary creation in temporary checkouts with no safety state, and require the effect checkpoint to do nothing for unmarked jobs (Phase 11).
+- `tests/test_recovery_gate.py` expects takeover to succeed once the old process is gone. "Takeover disabled" can only mean not enabled on the live path, not removed from the module (Phases 10 and 11).
+- `tests/test_nomination_tracer.py` expects a nomination against a finished job without the marker to be ignored (MD-1, accepted 2026-12-29). Jobs made by today's live path have no marker, so settle whether INTAKE-04 and OPER-02 cover them (Phase 12).
+- `tests/test_nomination_imports.py` lets only `job` and `_nominated_runner` import Phase 8 modules among the files it scans, and requires every module with a Phase 8 style name to be ranked in a test support file (Phases 11 and 12).
+- Added 2026-12-30: `tests/test_nomination_run.py` admits a job in a fresh HOME with no setup step and pins the replay ledger path, so never self-initializing state (HOST-06) conflicts with it (Phase 10). The maintainer allowed the Phase 10 plan to narrow the genesis-caller test and add the setup step here, with no assertion changes; see `phases/10-durable-safety-state-and-known-defects/10-CONTEXT.md`.
+
+### Phase 10: Durable Safety State and Known Defects
+**Goal**: The maintainer can rely on safety state that lives outside every checkout and is never silently lost or started afresh, and the known safety defects are closed before any Phase 8 module is connected.
+**Depends on**: Phase 9
+**Requirements**: HOST-06
+**Open items**: O-04, O-05, O-06, O-12, O-19, O-23, O-24, O-25 (O-17 as a proof obligation)
+**Success Criteria** (what must be TRUE):
+  1. Safety state is created only by an explicit operator action and lives outside every checkout, with a separate durable record that it exists. Cleaning, deleting or replacing a checkout, or using a second one, leaves it intact, and comments already recorded in the replay ledger stay refused (O-12).
+  2. When the state or its existence record is lost or unreadable, or a failure cannot be recorded, every operation that uses it stops with a reason and nothing recreates it. Absent state never initializes itself: a partial initialization, or the loss of state and existence record together, also stops until an explicit, logged operator action. This covers the replay ledger, which today is recreated silently when missing, and the loss of an authority record with its marker or of a counter file (O-04, O-06, O-19).
+  3. A shared-failure report that cannot be written, an unconfirmed terminal job state or an unexpected store error never lets recovery dispatch or frees a capacity slot (O-23, O-24, O-25).
+  4. Takeover stays disabled, or a new claim holder can only read back and reconcile until a separate upgrade, and a failed step does not leave the claim held (O-05).
+  5. A recorded, repeatable check on macOS and on the chosen state filesystem shows the lock behaviour the claim depends on, and no command has gained a new way to act on the target (O-17).
+**Notes**: HOST-06 is mapped here, but "the factory stays stopped" covers every command only once Phase 11 connects it; HOST-06 is not accepted before that is shown. The design must settle how total loss is told apart from a first installation, and the recovery procedure; if it cannot be, that limit is stated before HOST-06 is accepted. The final replay-ledger code was not independently re-reviewed (`quick/20261230-nomination-replay-ledger/SUMMARY.md`), so this phase's review includes it.
+**Plans**: 4/4 plans complete (Gate A granted 2026-12-30)
+
+Plans:
+**Wave 1**
+- [x] 10-01-PLAN.md — Safety state under HOME: explicit setup and reset, ledger never creates itself, re-check honors the cutoff (O-12)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 10-02-PLAN.md — Phase 8 module defects: witness and genesis guards, report barrier, releasing takeover entry (O-04, O-05, O-06, O-19, O-24)
+- [x] 10-03-PLAN.md — Capacity and intake recovery fail closed; operator documentation (O-23, O-25)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 10-04-PLAN.md — Lock semantics check and phase gates (O-17)
+
+### Phase 11: Single-Host Controller Safety and Operator Exits
+**Goal**: Only one controller at a time acts on a target on this machine and account, an interruption never leads to a blind replay, and the operator has a logged way out of every pause or stuck job.
+**Depends on**: Phase 10
+**Requirements**: HOST-03, HOST-04, HOST-05, OPER-01, OPER-02
+**Open items**: O-03, O-22
+**Success Criteria** (what must be TRUE):
+  1. While one controller acts on a target, a second one from any checkout, on an ordinary or a nominated run, defers without launching a model or changing job, pull-request, check or merge state; with safety state lost or unreadable, every acting command stops.
+  2. Concurrency is bounded and defaults to one; a job-local failure leaves other jobs able to run, and a shared-state or repository-safety failure pauses all affected jobs.
+  3. After a crash, restart or replacement nothing takes over until the previous process is ruled out, however long it has been; each in-flight effect is confirmed by read-back or stays UNKNOWN, late results are quarantined, nothing is replayed blindly, and the retry limit for confirmed pre-dispatch failures survives restart.
+  4. The operator can clear a pause, including one covering several jobs, by a logged action that is refused while any of those jobs has an unconfirmed effect (O-03).
+  5. The operator can abandon a failed, hand-merged, interrupted or stuck-UNKNOWN job by a logged action, which frees its slot and its hold on the issue and retires its job and branch identities; a late result from the old job cannot advance any other job, though it may still land on the old branch or pull request (accepted under P-03) (O-22).
+**Notes**: OPER-02 is mapped here, but its "nominate again" part needs the connected intake and is shown in Phase 12; OPER-02 is not accepted before that. Before planning, settle what "a controller" is when work is a series of short-lived commands, and how HOST-04 and HOST-05 apply to ordinary (unmarked) runs. The claim must not sit behind `git_guard_active()`, which ordinary launches do not set. Takeover may be enabled only if O-05 closed in Phase 10. Every module connected here is pinned as it is connected (O-11; SAFE-02 is accepted in Phase 12), and the claim binding left open by O-16 is passed. Durable nomination intake is not connected in this phase; the reduced operator-run path keeps its current checks.
+**Plans**: TBD
+
+### Phase 12: Connected Nomination Intake and Enforcement
+**Goal**: A maintainer's `/factory run` comment enters one durable, deduplicated intake on the path that runs, is re-checked before every protected effect, and cannot be bypassed by another command or a changed module.
+**Depends on**: Phase 11
+**Requirements**: INTAKE-02, INTAKE-03, INTAKE-04, INTAKE-05, INTAKE-06, INTAKE-07, DASH-04, SAFE-01, SAFE-02
+**Open items**: O-08, O-11, O-13
+**Success Criteria** (what must be TRUE):
+  1. Only a new, unedited comment that still matches when re-read, from an allowlisted author with current write, maintain or admin permission, admits a job that records the requester and comment; uncertainty refuses and labels grant nothing. An issue has at most one active or queued job from any checkout, a used comment never admits again, and a new comment can nominate the issue again after its job ends or is abandoned, under new job and branch identities.
+  2. A nomination with no free slot is queued, then re-validated and admitted oldest first, is never overtaken by a later one, and does not expire only because it waited (O-08).
+  3. Comment and eligibility are re-checked before model launch, push, pull-request creation, ready, merge and check or status publication; on loss or uncertainty nothing more is sent and the job pauses, resuming only from a fresh eligible comment after every in-flight outcome is confirmed, with no second job or slot. Effects inside a model role's process are checked only before and after and stay UNKNOWN (O-13).
+  4. The dashboard shows each nominated job as running, queued, paused with its reason, or UNKNOWN.
+  5. Every command that can act on the target is listed and each applies these checks or refuses; a run records the exact version of every enforcing module and refuses if one changed (O-11).
+**Notes**: Before planning, settle how queued admission fits the operator's grant and receipt steps, where the production acceptance record comes from (Phase 8 had a fixture-only one, P8-D1), and how the store's admission window applies to an operator-run command. "Paused with its reason" likely needs O-10 (not in the carried list): the authority records one generic reason today. The allowlist is a maintainer-owned file of numeric GitHub user IDs outside the repository (P-08).
+**Plans**: TBD
+**UI hint**: yes
+
+### Phase 13: Conditional Live Proof
+**Goal**: If separately authorized, live evidence shows what fakes cannot for the connected path; otherwise it is recorded accurately as not run.
+**Depends on**: Phase 12
+**Execution gate (B)**: Separate exact approval of target, identities, models, permissions, usage bound, triggers and permitted effects. No earlier grant carries over.
+**Requirements**: None — live evidence supports acceptance of INTAKE-01; it maps none of the 15 v0.4 requirements.
+**Success Criteria** (what must be TRUE):
+  1. Every live scenario reports PASS, FAIL, SKIP or UNKNOWN; skipped or ambiguous outcomes are never reported as passes.
+  2. Without a Gate B, or with a prerequisite unmet, the scenario is recorded BLOCKED, SKIP or UNKNOWN, the parts needing live evidence close as UNKNOWN, and INTAKE-01 is not accepted.
+  3. No cross-host, hosted-parity (HOST-01) or production-readiness guarantee is claimed.
+**Plans**: TBD
+
 ## Progress
 
 **Execution Order:**
@@ -292,3 +389,9 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 08.1. Nomination Lifecycle and Controller-Safety Gap Closure (v0.3) | 3/3 | Executed, not verified (2026-12-29, offline against fakes): 827 tests OK; see the "Phase 08.1 status" section of 08-OPEN-ITEMS.md; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
 | 08.2. Operator-Run Nomination Path and Dashboard View (v0.3) | 2/2 | Executed, not verified (reduced slice, 2026-12-29, offline against fakes): 854 tests OK, legacy tests byte-identical; code review shallow (08.2-REVIEW.md); runbook not executed live; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
 | 9. Optional Controlled Live Proof (v0.3) | 0/0 | Run 2026-12-29 (09-RUN.md): attempt 1 BLOCKED by an operator setup error; attempt 2 COMPLETE, PASS for the reduced operator-run path. Refusal cases not exercised live; INTAKE-01 and HOST-02 remain unmet | 2026-12-29 |
+| 10. Durable Safety State and Known Defects (v0.4) | 4/4 | Complete offline (verification passed, one override): 942 tests OK; Gate A used, no Gate B; HOST-06 not accepted until Phase 11 | 2026-12-30 |
+| 11. Single-Host Controller Safety and Operator Exits (v0.4) | 0/TBD | Not started; no gate granted | - |
+| 12. Connected Nomination Intake and Enforcement (v0.4) | 0/TBD | Not started; no gate granted | - |
+| 13. Conditional Live Proof (v0.4) | 0/TBD | Not started; needs a separate Gate B | - |
+
+**v0.4 execution order (2026-12-30):** 10 → 11 → 12 → 13. Phases 10–12 each need plan review and an explicit Gate A before implementation; Phase 13 needs a separate Gate B.

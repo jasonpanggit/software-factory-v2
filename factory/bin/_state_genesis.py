@@ -2,27 +2,28 @@
 
 One record under `<state root>/genesis/` names the local state tree that every
 other local record family (claim, nomination store, authority, attempt registry)
-must agree with. It answers one question for THIS CHECKOUT's local files: is the
-state in front of us the state that was started here, or a different or lost one?
+must agree with. It answers one question for this user account's local files: is
+the state in front of us the state that was started here, or a different or lost
+one?
 
 Scope, stated plainly:
 - LOCAL FILES ONLY. Genesis agreement between hosts, and divergence between hosts,
   need a shared canonical state source that does not exist and cannot be proven
   offline. They stay UNKNOWN (U-04). Complete HOST-02 stays unmet in v0.3.
-- The state tree sits inside the checkout (factory/.local-state/, gitignored).
-  `git clean -fdx` or deleting the checkout removes it. This module DETECTS that
-  as genesis loss (the record is absent) and pauses through an injected callable.
-  It does NOT recover: no function here recreates a lost record, and Phase 8
-  builds no way to recreate or abandon (P8-D3). A lost record stays lost.
+- The production state root is the fixed directory under HOME that
+  `_safety_state.state_directory()` names, outside every checkout. A lost or
+  altered record is DETECTED and refused, or paused on through an injected
+  callable. No function here recreates it: loss is recovered only by an approved
+  reset (`job state-setup --reset`), which starts a new state tree.
 - An absent record cannot tell "never created here" from "deleted"; both are
   refused for nomination-bound work. The consistency check of plan 08-06 task 2
   is where other families that still exist make the loss visible.
 
 Contract:
-- `create_genesis` is the ONLY writer. It is an explicit action: no code path in
-  factory/bin calls it (an AST test scans for that, with a positive control).
-  The write is exclusive and never replaces: a second or competing create is
-  refused even when its content would be identical.
+- `create_genesis` is the ONLY writer. It is an explicit action: its one caller in
+  factory/bin is the `job state-setup` command (an AST test scans for that, with
+  a positive control). The write is exclusive and never replaces: a second or
+  competing create is refused even when its content would be identical.
 - `verify` and `check_loss` never create, repair or rewrite anything.
 - The pause is an injected callable. This module ranks low (it imports only
   _validation_state) and never imports the claim, store, authority or fence.

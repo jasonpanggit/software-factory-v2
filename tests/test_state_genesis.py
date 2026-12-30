@@ -174,7 +174,8 @@ class GenesisTestCase(unittest.TestCase):
             references = genesis_creation_references(path.read_text())
             if references:
                 found[name] = references
-        self.assertEqual(found, {"_state_genesis": ["defines create_genesis", "names genesis.json"]})
+        self.assertEqual(found, {"_state_genesis": ["defines create_genesis", "names genesis.json"],
+                                 "job": ["imports create_genesis", "references create_genesis"]})
         with self.subTest("the genesis module itself never calls its own writer"):
             tree = ast.parse(bin_sources()["_state_genesis"].read_text())
             calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)

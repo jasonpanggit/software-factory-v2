@@ -463,3 +463,131 @@ other items above are therefore neither fixed nor exercised by it, and **all sta
   action may contain several remote effects.
 - Offline only; see `08.2-RUNBOOK.md` for the limits. The independent code review was shallow (`08.2-REVIEW.md`).
 - The per-action re-check does not look at whether the issue is still open. Preflight, publish and merge do.
+
+## Phase 10 status (recorded 2026-12-30, after plans 10-01 to 10-04)
+
+These results are offline, against fakes, on one host (macOS; the lock check in O-17 uses the real `flock`). Phase
+10 is **executed, not verified**, and has had no independent code review. HOST-06 is not accepted. Full suite at
+`f501ddf`: 939 tests, OK, no skips. Python 3.10 and Linux were not run. The entries above are unchanged; items not
+listed here are as they were.
+
+### O-04: authority loss is refused through an external witness
+
+- Changed: a witness under `witness/`, outside the authority directory, records each initialised authority. A lost
+  record, marker or authority directory is refused and not recreated (`2c1d0cb`).
+- Tests: `tests/test_safety_defects.py`, `AuthorityLossTests`.
+- Remains: deleting `witness/` together with the directory it witnesses is not detected (loss of the whole state
+  root is caught by genesis), and neither is a witness deleted together with its file. A record written before this
+  change has no witness until it is next loaded or written.
+
+### O-05: closed only for the new `take_over_or_release` wrapper
+
+- Changed: `RecoveryGate.take_over_or_release` releases the claim after a failed takeover step (`8791fdb`). It has
+  no caller.
+- Tests: `tests/test_safety_defects.py`, `TakeoverTests`.
+- Remains: a direct `take_over` with a failed spend still keeps the claim, because `tests/test_recovery_gate.py`
+  requires it. Roadmap criterion 4 is met on "takeover stays disabled" plus the releasing entry. The wrapper keeps
+  the new epoch; no reconciliation-only authority state was built. Nothing calls either on the live path.
+
+### O-06: authority mutators check genesis
+
+- Changed: no authority record is initialized, begun, settled or superseded after genesis loss; pause still works
+  (`2c1d0cb`).
+- Tests: `tests/test_safety_defects.py`, `GenesisLossTests`.
+- Remains: after genesis loss a recorded transition intent is left in place, so that job reads
+  `transition pending` and cannot be paused. It is already blocked.
+
+### O-12: the Phase 8 state root is the safety-state directory
+
+- Changed: account safety state is under HOME, created only by `job state-setup` (`e2f7705`, `32ebcd2`,
+  `d98a535`). The declared Phase 8 state root is `_safety_state.state_directory()`, never `factory/.local-state`.
+- Tests: `tests/test_safety_state.py`.
+- Remains: no production code builds a Phase 8 module, so this is a declared root only. Nothing is migrated; setup
+  refuses a checkout holding `factory/.local-state`. "Outside the checkout" is checked against the current checkout
+  only. Another HOME, user or host is not covered. `state-setup` has not been run against the real HOME. Phase 11
+  must:
+  - pass that directory as the state root to the claim, authority, fence, recovery and retry modules, and its
+    `nominations/` child to the store;
+  - call `require_state` before building any of them, because their constructors create missing directories;
+  - give the store its genesis check and the registry its genesis id;
+  - create the claim record and store header by an explicit logged action (setup does neither);
+  - add the operator clear for a barrier (OPER-01), covering both pending files and a mode 0 claim directory.
+
+### O-17: lock check on the state filesystem: PASS
+
+- Changed: `scripts/check-lock-semantics.py` repeats the `flock` probes (`25f6096`). Run once under the real HOME
+  with the maintainer's approval: nine probes `PASS` on Darwin 27.3.0, apfs, Python 3.14.7. Result: **PASS**. Record:
+  `../10-durable-safety-state-and-known-defects/10-LOCK-CHECK.md`.
+- Tests: `tests/test_state_lock_semantics.py`, including a no-op `flock` control that reports `FAIL`.
+- Remains: one host and one filesystem only. It does not cover another host, operating system, kernel or
+  filesystem, or a state directory later moved to another one.
+
+### O-19: lost counters and stamped registries are refused
+
+- Changed: recovery and retry counters and stamped attempt registries are witnessed or carry a genesis header; a
+  lost one is refused, not read as zero (`2c1d0cb`).
+- Tests: `tests/test_safety_defects.py`, `RegistryLossTests` and `CounterLossTests`.
+- Remains: these losses are not detected: `witness/` deleted together with the directory it witnesses; a witness
+  deleted together with its file; a deleted nomination-store record or tombstone, so the store could admit that
+  comment again; observation and quarantine files (evidence only); a headerless attempt registry, which has no
+  witness. A record, counter or stamped registry written before this change has no witness until it is next loaded
+  or written. Lock files carry no genesis header. `retry take` and the recovery counter's writer recreate their
+  empty directory and lock file before refusing; the count is not recreated.
+
+### O-23: an unconfirmed finish keeps its slot, for marked jobs only
+
+- Changed: capacity counts a terminal job that has the `nomination` key until its finish is confirmed durable
+  (`2618477`).
+- Tests: `tests/test_safety_job_defects.py`, `CapacityTests`.
+- Remains: live-path nomination jobs carry no `nomination` marker, so capacity for them is unchanged, and no
+  production code creates a marked job. A lasting sync or read error on a finished marked job keeps the slot taken
+  until it is fixed; no command overrides it.
+
+### O-24: a failure that cannot be recorded leaves a barrier
+
+- Changed: a pending file, or an inaccessible claim directory, blocks progress when a failure cannot be recorded,
+  including a job-local failure whose job does not read back as paused (`85bde5f`).
+- Tests: `tests/test_safety_defects.py`, `BarrierTests`.
+- Remains: shown only against fakes; the job-local rule was not independently checked. There is **no operator
+  clear**: no command removes a barrier, and `state-setup --reset` does not (it refuses healthy state; a reset made
+  for another reason retires the barrier with the state). The limits:
+  - restoring the claim directory's mode by hand, or deleting `shared-pause.json` or a pending file by hand,
+    removes that barrier;
+  - if neither the file nor the mode change can be made, or there is no claim directory yet, nothing durable
+    blocks beyond the jobs that could be paused;
+  - a transient failure to open the claim directory during a report leaves it at mode 0 until restored by hand;
+  - mode 0 does not stop a process running as root;
+  - a report that starts after a recovery's last read of the pause is not seen by that recovery, which may
+    dispatch; the effect checkpoint stops it (the O-15 window);
+  - a job-local failure writes its barrier only after the pause failed, so a crash in between leaves nothing;
+  - while any report is in progress, readers briefly see the pause as `unreadable`.
+
+### O-25: ordinary store errors are contained in intake recovery
+
+- Changed: any ordinary exception in interrupted-intake recovery refuses a marked job and never reaches a legacy
+  one (`2618477`).
+- Tests: `tests/test_safety_job_defects.py`, `RecoveryTests`.
+- Remains: `KeyboardInterrupt` and other `BaseException`s are not contained, by design. With no readable
+  `job.json` the error is quiet, not a refusal.
+
+## Phase 10 corrections (recorded 2026-12-30, after the independent code review)
+
+The review returned REVISE. These add to the O-19 and O-24 entries above and do not replace them.
+
+- O-24, fixed: an unexpected error from a job-local pause or read-back now leaves the barrier, and the mode 0
+  fallback is synced where it can be.
+- O-24, limit: the mode change may not survive a crash, and then no barrier is left, when its sync fails (the
+  error is ignored) or when the claim directory cannot be opened (the change is made by path and cannot be synced).
+- O-19, limit: a recovery, retry or attempt-registry record written before this phase gets a witness only when it
+  is next issued or taken, not when it is read or spent; until then its deletion reads as never written. A search
+  found no code in `factory/bin` or `scripts/` that calls `configure` or otherwise builds these records in
+  production. That is a statement about the current code; it does not show that no such file exists anywhere.
+
+Maintainer decision 2026-12-30: "fix_two_and_close" (a receipt, not proof of identity).
+
+- Accepted as limits: the barrier can be lost in a crash (the two O-24 cases above); loading a Phase 8 authority
+  record writes its witness, because "a read creates nothing" applies to the account safety state only.
+- Fixed: a clock that raises or returns a non-integer now leaves the barrier and pauses the jobs; the refusal
+  message says "the nomination path stays stopped".
+- For Phase 11: the genesis-loss guard (O-06) works only when the store is built with `genesis_check`; the
+  connecting code must require it.

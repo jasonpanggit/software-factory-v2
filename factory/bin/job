@@ -27,6 +27,9 @@ Usage:
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
   job sync <job>                 refresh reviews, gate and cost from the job's files
   job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
+  job state-setup ID OWNER/NAME [--reset APPROVAL]
+                                 create the account safety state for one repository, or replace it
+                                 with a maintainer's approval file (never automatic)
 
 <job> is a job id (004-dark-mode) or an issue number (12).
 """
@@ -383,7 +386,8 @@ def require_confirmed_outcome(job):
 
 
 def running(jobs):
-    """Jobs holding a concurrency slot: every job not finished or waiting."""
+    """Jobs holding a concurrency slot: every job not finished or waiting, and a finished nomination-bound
+    job whose finish cannot be confirmed (see blocks_new_nomination). Unmarked jobs are never read for that."""
     busy = []
     seen = set()
     for job in jobs:
@@ -394,7 +398,8 @@ def running(jobs):
                 or not isinstance(stage, str) or not stage):
             raise Refused("invalid job capacity state; inspect before recovery")
         seen.add(job_id)
-        if stage not in TERMINAL | WAITING:
+        if stage not in TERMINAL | WAITING or (
+                stage in TERMINAL and "nomination" in job and blocks_new_nomination(job)):
             busy.append(job)
     return busy
 
@@ -983,7 +988,7 @@ def blocks_new_nomination(job):
         if read_durable_job(JOBS, job["id"]) != job:
             return True
         return job["stage"] == "cancelled" and publication(JOBS, job)["effect"] != "cancelled"
-    except (ValidationError, OSError, ValueError, KeyError, TypeError):
+    except Exception:  # whatever went wrong, the finish is not confirmed
         return True
 
 
@@ -1054,6 +1059,54 @@ def nomination_published(nomination):
     gate_store().mark_published(nomination.key, creation_lock=_creation_lock)
 
 
+def cmd_state_setup(repository_id, repository, *, approval=None):
+    """The one command that creates the account safety state; `approval` names a maintainer's reset approval."""
+    import time
+
+    from _safety_state import (StateError, finish, locked, prepare_state_directory, read_reset_approval,
+                               require_fresh, retire, state_directory, use_reset_approval)
+    from _state_genesis import GenesisError, create_genesis, verify
+
+    require(type(repository_id) is int and repository_id > 0, "repository id must be a positive integer")
+    require(isinstance(repository, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository),
+            "repository must be owner/name")
+    require(not os.path.lexists(FACTORY / ".local-state"),
+            "this checkout holds earlier factory/.local-state; inspect it before state setup")
+    now = int(time.time())  # also the comment cutoff; nothing sets it to anything else
+    target = {"repository_id": repository_id, "repository": repository}
+    event = {"kind": "setup", "at": now, **target}
+    try:
+        with locked(exclusive=True):
+            if approval is None:
+                require_fresh(REPO)
+            else:
+                approved = read_reset_approval(approval, REPO, repository_id, repository)
+                use_reset_approval(approval, REPO, approved, verify_genesis=verify)
+                event.update(kind="reset", reason=approved["reason"], replaces=approved["replaces"],
+                             retired=retire(now))
+            prepare_state_directory()
+            genesis = create_genesis(state_directory(), target, clock=lambda: now)
+            finish({**target, "genesis_id": genesis["genesis_id"], "created_at": now, "comment_cutoff": now},
+                   {**event, "genesis_id": genesis["genesis_id"]})
+    except (StateError, GenesisError) as exc:
+        raise Refused(str(exc)) from None
+    print(f"safety state {event['kind']} done for {repository}; "
+          "/factory run comments created up to now are refused")
+
+
+def require_safety_state(block):
+    """A nomination is admitted only through existing, matching safety state."""
+    from _safety_state import StateError, require_newer, require_state  # nomination path only
+    from _state_genesis import verify
+
+    try:
+        require_newer(require_state(REPO, block["repository_id"], verify_genesis=verify), block["created_at"])
+    except StateError as exc:
+        # claim() runs the same check again and refuses a ledger problem with the ledger's own text.
+        if exc.category != "ledger unavailable":
+            raise Refused(str(exc)) from None
+
+
 def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_login=None,
                expected_policy=None, expected_issue_digest=None, expected_job_id=None, admission=None,
                *, nomination=None):
@@ -1097,6 +1150,8 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
 
     admitted = False  # true once the Phase 8 gate has admitted this creation's nomination
     try:
+        if admission is not None and "nomination" in grant:
+            require_safety_state(grant["nomination"])
         acquire_creation_lock()
         if nomination is not None:
             disposition = nomination_gate(nomination, number, admission[0]["action"])
@@ -1171,10 +1226,11 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
             os.fsync(directory)
         if "nomination" in grant:
             from _nominated_ledger import claim  # nomination path only
+            from _state_genesis import verify
 
             # The last step that can refuse: once publish() starts, the outcome may be uncertain.
             try:
-                claim(REPO, grant["nomination"], run["id"], job_id)
+                claim(REPO, grant["nomination"], run["id"], job_id, verify_genesis=verify)
             except ValidationError as exc:
                 if admitted:
                     settle_refused_admission(number, admission[0]["action"])
@@ -1223,10 +1279,10 @@ def reconcile_interrupted_nomination(expected):
         job = read_job_record(JOBS / (STAGE_PREFIX + expected["action"]))
     if job is not None and "nomination" not in job:
         return
-    from _nomination_store import NominationStoreError, gate_store
+    from _nomination_store import gate_store
     try:
         gate_store().reconcile(creation_lock=_creation_lock, issue=expected["issue"], action=expected["action"])
-    except (NominationStoreError, ValidationError, OSError) as exc:
+    except Exception as exc:  # not BaseException: an interrupt is never contained
         if job is not None:
             raise Refused("nomination record cannot be reconciled; inspect before recovery") from exc
 
@@ -1978,7 +2034,7 @@ def main(argv):
         return resolve_for_effect(args[0], cmd, args[1] if cmd == "advance" else None)
 
     try:
-        if cmd not in {"queue", "create", "summary"} and args:
+        if cmd not in {"queue", "create", "summary", "state-setup"} and args:
             subject = args[0]
             require_unprotected_effect(REPO, issue=int(subject) if subject.isdigit() else None,
                                        job_id=None if subject.isdigit() else subject)
@@ -2049,6 +2105,8 @@ def main(argv):
             print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {reviews}".rstrip())
         elif cmd == "summary":
             cmd_summary(args)
+        elif cmd == "state-setup" and len(args) in (2, 4) and args[0].isdigit() and args[2:3] in ([], ["--reset"]):
+            cmd_state_setup(int(args[0]), args[1], approval=args[3] if len(args) == 4 else None)
         else:
             die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
     except (Refused, ValueError, ValidationError) as e:

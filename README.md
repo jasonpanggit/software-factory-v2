@@ -121,6 +121,94 @@ The authorized synthetic proof passed both failure and success scenarios using
 a temporary Copilot home and synthetic-only hooks. This does not verify the
 normal hook configuration or establish production reliability.
 
+### Safety state (needed for nomination runs)
+
+A nomination run is one bound to a `/factory run` issue comment. It now needs
+safety state for your user account, kept directly under HOME and outside every
+checkout, in three records:
+
+| Path | What it holds |
+|---|---|
+| `~/.factory-safety-state/` | the state directory: genesis record and setup/reset log |
+| `~/.factory-nomination-ledger/` | the replay ledger: one entry per comment that admitted a job |
+| `~/.software-factory-record.json` | the existence record: target repository, setup time, `genesis_id` |
+
+(`~/.software-factory-state.lock` and, after a reset,
+`~/.software-factory-reset` sit beside them.) Nomination runs refuse until this
+command has been run once for the account, with the numeric repository id and
+`owner/name` that the nomination grant targets:
+
+```bash
+factory/bin/job state-setup REPOSITORY_ID OWNER/NAME
+```
+
+- Comments created at or before the setup time are refused, and there is no
+  option to change that. Post `/factory run` **after** setup.
+- Finish or cancel nomination runs started before this change first. Their
+  comments are older than any setup, so they cannot continue afterwards.
+- Setup refuses if the checkout still holds `factory/.local-state`, or if the
+  account already has safety state or part of it. A replay ledger written before
+  this change is adopted as it is; its entries are not read.
+
+**Refusals.** Admission refuses with
+`safety state refused: <category>; the nomination path stays stopped`, and the re-check
+before each later effectful action with `nomination check refused: ...`. A
+problem with the ledger itself is not refused by the first admission check: it
+is refused when the comment is claimed, before the job is published, with
+`nomination ledger is unavailable; this comment may now be used up`. The claim
+uses that text for any state refusal it meets (for example `busy` during a
+reset), even when no entry was written; post a new comment once the cause is
+fixed. Nothing is repaired automatically.
+
+**Reset.** Lost, partial or unreadable state, and switching to another target
+repository, need a maintainer's approved reset:
+
+```bash
+factory/bin/job state-setup REPOSITORY_ID OWNER/NAME --reset APPROVAL_FILE
+```
+
+The approval file is JSON, owner-only (`chmod 600`), outside the checkout, with
+exactly these keys:
+
+| Key | Value |
+|---|---|
+| `approved` | `true` |
+| `action` | `"state-reset"` |
+| `repository_id` | the number given to the command |
+| `repository` | the `owner/name` given to the command |
+| `replaces` | the `genesis_id` in the existence record, or `null` when the record cannot be read |
+| `reason` | 1 to 500 characters |
+| `no_factory_process_running` | `true` (your statement; nothing checks it) |
+
+A well-formed approval file is deleted when it is used, even if the reset is
+then refused. A reset is refused as `healthy` when the state is healthy for the
+same repository; on healthy state for another repository it is allowed. It
+keeps the ledger entries, retires the old state directory (renamed, not
+deleted), refuses comments created at or before the reset and rules out a later
+plain setup. A setup or reset that was interrupted leaves partial state, which
+only a reset recovers.
+
+**What this does not cover.**
+
+- HOST-06 (durable safety state) is **not accepted**.
+- Only nomination admission and the runner's re-check are stopped. Labeled-queue
+  runs, other runs without a nomination, and `publish`, merge or `dispatch`
+  commands run by hand are not.
+- Job records stay inside each checkout.
+- One target repository per user account.
+- If every local record is wiped together, the path stays refused but cannot
+  tell why: it looks like a first installation. On an account that ever had
+  state, use a reset, not setup.
+- Deleting a single ledger entry is not detected.
+- The location follows HOME. The same OS user is not defended against, nor is
+  another HOME, user or host covered.
+- Approval files are receipts, not proof of identity. One that was never run
+  stays usable while the state it names is unchanged, as does a copy of a
+  `replaces: null` approval if the record becomes unreadable again.
+- The comment cutoff trusts the local clock.
+- The Phase 8 modules are not connected; their limits are listed in the
+  [Phase 8 open items](.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md).
+
 ### Nominated-code validation report
 
 `tests/nominated_validation.py` is the separate real-code controller. In the

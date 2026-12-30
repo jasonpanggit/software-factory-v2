@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from _controller_claim import ClaimError, may_progress, require_held
-from _nomination_authority import STARTED, UNKNOWN, AuthorityError
+from _nomination_authority import STARTED, UNKNOWN, AuthorityError, record_witness, witness_present
 from _nomination_store import (CLAIM_NOT_BOUND, JOB_ID, NominationBindingError, NominationStoreError,
                                nomination_binding)
 from _validation_state import GENESIS_ID, ValidationError, open_directory, read_regular, write_private
@@ -368,7 +368,10 @@ class AttemptRegistry:
 
     issue and submit_result use a claim's epoch only when the claim is for this registry's state
     root and, when `claim_binding` is given (the store's verify_claim_binding), for that store's
-    target (O-16). A registry built WITHOUT a binding checks the root only."""
+    target (O-16). A registry built WITHOUT a binding checks the root only.
+
+    A registry built with a `genesis_id` records a witness when it issues, so its lost file or
+    directory is refused, never read as empty. A headerless registry has no witness."""
 
     def __init__(self, state_root, random_source=None, genesis_id=None, claim_binding=None):
         if genesis_id is not None and not (isinstance(genesis_id, str) and GENESIS_ID.fullmatch(genesis_id)):
@@ -415,8 +418,19 @@ class AttemptRegistry:
         self._require_binding(claim)
         return claim["epoch"]
 
+    def _witnessed(self, job_id):
+        """True when this stamped registry has issued an identity for the job before."""
+        if self.genesis_id is None:
+            return False
+        try:
+            return witness_present(self.state_root, f"i-{job_id}")
+        except OSError:
+            raise FenceError("registry unreadable") from None
+
     @contextmanager
     def _locked(self, job_id):
+        if not (self.state_root / FENCE_DIRECTORY).is_dir() and self._witnessed(job_id):
+            raise FenceError("registry unreadable")  # lost with its directory: never recreated
         with _directory(self.state_root, category="registry unreadable") as handle:
             lock = os.open(f".i-{job_id}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=handle)
             try:
@@ -451,7 +465,11 @@ class AttemptRegistry:
         return data
 
     def _registry(self, handle, job_id):
-        data = self._load(handle, f"i-{job_id}.json", _valid_registry, self._empty())
+        data = self._load(handle, f"i-{job_id}.json", _valid_registry, None)
+        if data is None:
+            if self._witnessed(job_id):
+                raise FenceError("registry unreadable")  # written before and lost: never read as empty
+            data = self._empty()
         if data.get("genesis_id") != self.genesis_id:
             raise FenceError("registry unreadable")  # another genesis, or a header this registry lacks
         return data
@@ -484,6 +502,8 @@ class AttemptRegistry:
         """The registry of a job without creating anything (a missing directory is an empty registry)."""
         job_id, _ = self._bound(job)
         if not (self.state_root / FENCE_DIRECTORY).is_dir():
+            if self._witnessed(job_id):
+                raise FenceError("registry unreadable")
             return self._empty()
         with _directory(self.state_root, create=False, category="registry unreadable") as handle:
             return self._registry(handle, job_id)
@@ -509,6 +529,9 @@ class AttemptRegistry:
             data["identities"][identity] = {"key_digest": key_digest, "action": action_id, "attempt": attempt,
                                             "epoch": epoch, "spent": False, "result": None}
             self._store(handle, f"i-{job_id}.json", data)
+            if self.genesis_id is not None:
+                # Before the identity is returned: a failed witness (refused by _locked) returns none.
+                record_witness(self.state_root, f"i-{job_id}")
         return identity
 
     def spend(self, job, identity):

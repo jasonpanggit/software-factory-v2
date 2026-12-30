@@ -203,6 +203,10 @@ class NominationRunTests(unittest.TestCase):
         environment = patch.dict(os.environ, self.tool_env, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
+        # Setup refuses comments created before it runs and the fixture comment is dated, so setup runs at epoch 1.
+        self.command("-c", "import runpy, sys, time; time.time = lambda: 1; sys.path.insert(0, 'factory/bin'); "
+                     f"sys.argv = ['job', 'state-setup', '{REPOSITORY_ID}', '{REPOSITORY}']; "
+                     "runpy.run_path('factory/bin/job', run_name='__main__')").check_returncode()
 
     def install_fakes(self):
         real_git = shutil.which("git")

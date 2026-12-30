@@ -1,34 +1,64 @@
 ---
 gsd_state_version: "1.0"
-milestone: v0.3
-milestone_name: Durable Intake and Controller Safety
+milestone: v0.4
+milestone_name: Single-Host Intake and Controller Safety
+current_phase: 11
+current_phase_name: Single-Host Controller Safety and Operator Exits
 status: planning
-last_updated: "2026-12-28T13:59:57.529Z"
-last_activity: 2026-12-28
+stopped_at: Phase 10 complete, ready to plan Phase 11
+last_updated: "2026-12-30T07:28:53.035Z"
+last_activity: 2026-12-30
+last_activity_desc: Phase 10 complete, transitioned to Phase 11
+state_head: 814535f9ac72fba61d6c3b3e9e9c48598b24dc09
 progress:
-  total_phases: 0
-  completed_phases: 0
-  total_plans: 0
-  completed_plans: 0
-  percent: 0
+  total_phases: 4
+  completed_phases: 1
+  total_plans: 4
+  completed_plans: 4
+  percent: 25
 ---
 
 # Project State
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-21)
+See: .planning/PROJECT.md (updated 2026-12-30)
 
 **Core value:** A maintainer can nominate a well-scoped issue and see it carried through implementation, verification, review, and an accurately reported merge outcome.
-**Current focus:** none. v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 and HOST-02 are carried forward as unmet. Open items are in `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md` (O-24 is rated a blocker before production use). No Gate A or Gate B is open. Next: `/gsd-new-milestone` when the maintainer chooses.
+**Current focus:** v0.4: single-host intake and controller safety on the path that runs (maintainer scope confirmation, 2026-12-30: option "A"). The Phase 10 Gate A is open (below); no Gate B is open.
+
+v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 and HOST-02 were carried forward as unmet. Open items are in `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md` (O-24 is rated a blocker before production use). `.planning/phases/` is kept in place, not archived.
 
 ## Current Position
 
-Phase: 7, 8, 8.1, 8.2 (reduced slice) and 9 executed; milestone closed
-Plan: all planned v0.3 plans executed
-Status: closed with gaps; Phase 8 is not verified and no code beyond the closed Gate A grants is authorized
-Last activity: 2026-12-30 — replay protection and the configuration activation committed and pushed (856 tests OK locally, Linux CI passed); v0.3 closed
-Previous activity: 2026-12-29 — Phase 8.1 executed under its own Gate A, then one approved review-fix round (offline, local commits): 835 tests OK, legacy tests byte-identical. The re-check says the three fixes are partial (O-23 to O-25 open; O-24 rated a blocker before production use). INTAKE-01 and HOST-02 remain unmet. Gate B not granted. Draft PR #3 holds the pre-8.1 state; 8.1 commits are not pushed.
+Phase: 11 — Single-Host Controller Safety and Operator Exits
+Plan: Not started
+Status: Ready to plan. v0.4 roadmap approved on 2026-12-30 (a receipt of the decision, not proof of identity). The Phase 10 Gate A below is used; no gate is open for Phase 11 and no Gate B is open. Nothing pushed.
+Last activity: 2026-12-30 — Phase 10 complete offline. Full suite 942 tests OK, no skips, temporary HOME. Lock check under the real HOME: PASS (approved once). Security check: 23 of 23 threats closed. Verification passed, 45/45 with one override. Maintainer decision "fix_two_and_close" (two fixes made, barrier crash limit and witness-on-load accepted); the fixes commit `814535f` had no independent code review. HOST-06 is NOT accepted: only nomination admission and the runner re-check stop until Phase 11.
+Next action: plan Phase 11 (`/gsd-plan-phase 11`, after its context is gathered). Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from this code refuse until that is approved; the branch is not pushed.
+
+
+## Phase 10 push and draft PR (authorized 2026-12-30 by the maintainer)
+
+Maintainer decision: "push_draft_pr" ("Approve: push and open a draft PR, then check CI"). This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** pushing `jasonpanggit-phase-10-planning`, opening a draft pull request against `master` and reading its CI result.
+
+**Not permitted:** merging; `state-setup` against the real HOME; live runs; factory model calls; Phase 11 implementation.
+
+Result: draft PR #4 opened. CI `offline-tests` on head `2b66cf4` (run 52703723155, `ubuntu-latest`, Python 3.14): `Ran 942 tests`, `OK`. This is CI test evidence, not a proof of lock semantics on Linux; Python 3.10 is still NOT RUN.
+
+Maintainer decision 2026-12-30, later: "merge" ("Approve: merge after CI passes"). Permitted: marking PR #4 ready and merging it into `master` once CI passes on its latest head. Not permitted: `state-setup` against the real HOME, live runs, Phase 11 implementation. Commit `814535f` had no independent code review; the maintainer was told this.
+
+## Gate A — Phase 10 (granted 2026-12-30 by the maintainer)
+
+Maintainer decision: "fix_and_gate_a" ("Approve: apply both fixes and grant Gate A; code review verifies them"). This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** running plans 10-01 to 10-04 offline on branch `jasonpanggit-phase-10-planning`: code, documentation, tests and local commits, with exactly the two existing-test edits shown in `10-01-PLAN.md` (D-07, D-08).
+
+**Not permitted:** push; PR; merge; model calls by the factory; GitHub or sandbox use; running `state-setup` against the real HOME. The lock check under the real HOME in plan 10-04 is asked separately. This is NOT Gate B.
+
+**Carried into the code review:** the two fixes applied after the extra plan check were not independently checked: (1) a job-local report leaves the barrier unless the job reads back as paused (10-02); (2) the narrowed crash-safety truth (10-01).
 
 ## Gate A — replay protection on the live path (granted 2026-12-30 by the maintainer)
 
@@ -97,7 +127,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 5 (v0.1)
+- Total plans completed: 9 (v0.1)
 - Average duration: N/A (not tracked)
 - Total execution time: N/A (not tracked)
 
@@ -108,6 +138,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 | 1. Planning & Validation Readiness | 1 | 1 | N/A |
 | 2. Single-Issue Pipeline & Dashboard | 1 | 1 | N/A |
 | 3. Automated End-to-End Validation | 3 | 3 | N/A |
+| 10 | 4 | - | - |
 
 **Recent Trend:**
 - Last 5 plans: durations not tracked
@@ -364,11 +395,11 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 ## Session Continuity
 
-Last offline verification: 2026-12-29 (08.2-02, 854 tests OK)
-Last session: 2026-12-29T12:30:00Z
-Stopped at: Phase 9 attempt 2 COMPLETE (09-RUN.md). Both Gate B grants are used; no further live action is authorized. Next is the maintainer's decision on closing v0.3 and PR #3.
-Evidence: [08.2-02 summary](phases/08.2-operator-run-nomination-path-and-dashboard-view/08.2-02-SUMMARY.md)
-Resume file: None
+Last offline verification: 2026-12-30 (Phase 10, 942 tests OK)
+Last session: 2026-12-30T04:09:12.484Z
+Stopped at: Phase 10 complete, ready to plan Phase 11
+Evidence: [Phase 10 verification](phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md)
+Resume file: .planning/phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md
 
 The frontier plan review flagged GSD's default commit behavior and a
 confirmation-before-presentation ordering risk. The maintainer's
