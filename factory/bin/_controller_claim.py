@@ -20,6 +20,12 @@ yet, only the job pauses that succeeded hold; deleting `shared-pause.json` or a
 pending file by hand, or restoring the directory's mode by hand, removes that
 barrier.
 
+A CONTROLLER SESSION (Phase 11, D-01) is a lasting claim held by a token across many processes. The same
+record carries it: `controller_id` is the SHA-256 digest of the token (the only stored form), with `checkout`,
+`released_at` and `pins`. Every command also holds `claim.lock` for its whole run (`command_lock`); a factory
+command it starts proves it belongs with a per-command nonce and holds `children.lock` shared, so no lock
+descriptor is passed to any process. Nothing here is released or moved because time passed.
+
 Scope, stated plainly: this is LOCAL SAME-HOST EXCLUSION ONLY. An advisory flock
 on a local file excludes another process on this machine that opens the same
 file. It says nothing about a second host (U-01), it is not a fence of any
@@ -49,15 +55,18 @@ No network, environment, subprocess or wall clock: the clock is injected.
 """
 
 import fcntl
+import hashlib
+import hmac
 import json
 import os
 import re
 import secrets
 import stat
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
-from _nomination_authority import AuthorityError
+from _nomination_authority import AuthorityError, record_witness, witness_present
 from _nomination_store import JOB_ID, NominationBindingError, NominationStoreError
 from _validation_state import GENESIS_ID, ValidationError, open_directory, read_regular, write_private
 
@@ -73,6 +82,15 @@ CONTROLLER_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RECORD_KEYS = frozenset({"version", "repository_id", "repository", "controller_id", "epoch", "acquired_at"})
 # Optional genesis header (plan 08-06): written only when initialize is given the genesis id.
 RECORD_OPTIONAL_KEYS = frozenset({"genesis_id"})
+# The session fields (D-01): all three or none, on either shape above.
+SESSION_KEYS = frozenset({"checkout", "released_at", "pins"})
+CHECKOUT_LIMIT = 1024
+CHILDREN_LOCK = "children.lock"
+NONCE_NAME = "command.nonce"
+TAKEOVER_RUN_NAME = "takeover-run.json"
+CLAIM_WITNESS = "claim"
+DIGEST = re.compile(r"[a-f0-9]{64}")
+STARTED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 SHARED_PAUSE_KEYS = frozenset({"version", "kinds", "at", "jobs"})
 # Set to a new random value on every report, so a repeated identical report still changes the record and a
 # value never comes back after a clear. Optional: a record without it (no production writer exists) still pauses.
@@ -93,7 +111,8 @@ AUTHORITY_PAUSE_REASON = "transition conflict"
 # Fixed categories a ClaimError can carry (nothing else, never free text).
 CATEGORIES = ("not initialized", "already initialized", "record unreadable", "target mismatch", "contended",
               "transfer not authorized", "not held", "claim lost", "invalid argument", "unclassified",
-              "unknown job", "recovery gate required")
+              "unknown job", "recovery gate required", "not holder", "released", "checkout mismatch",
+              "code changed", "shared pause")
 
 
 class ClaimError(Exception):
@@ -128,8 +147,24 @@ def _controller_id(controller_id):
     return controller_id
 
 
+def _digest_text(value):
+    return isinstance(value, str) and DIGEST.fullmatch(value) is not None
+
+
+def _checkout_text(value):
+    return isinstance(value, str) and len(value) <= CHECKOUT_LIMIT and os.path.isabs(value)
+
+
 def _valid_record(record):
-    if not (isinstance(record, dict) and set(record) in (RECORD_KEYS, RECORD_KEYS | RECORD_OPTIONAL_KEYS)
+    if not isinstance(record, dict):
+        return False
+    keys = set(record)
+    if keys >= SESSION_KEYS:
+        if not (_checkout_text(record["checkout"]) and _digest_text(record["pins"])
+                and (record["released_at"] is None or _int(record["released_at"]))):
+            return False
+        keys -= SESSION_KEYS
+    if not (keys in (RECORD_KEYS, RECORD_KEYS | RECORD_OPTIONAL_KEYS)
             and record["version"] == 1
             and _int(record["repository_id"]) and isinstance(record["repository"], str) and record["repository"]
             and type(record["epoch"]) is int and record["epoch"] >= 0):
@@ -412,6 +447,348 @@ def _verify_held_descriptor(held, directory, current):
         raise ClaimError("claim lost") from None
     except OSError:
         raise ClaimError("claim lost") from None
+
+
+# ---- the controller session (D-01) --------------------------------------------
+
+
+def new_token():
+    """A new session token. Only its digest is ever stored."""
+    return secrets.token_hex(32)
+
+
+def session_digest(token):
+    """The stored form of a token; anything but 64 lowercase hex characters is refused."""
+    if not _digest_text(token):
+        raise ClaimError("invalid argument")
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def code_digest(directory):
+    """What "pinned code" means (proposal Q4): one digest over the names and contents of the source files
+    directly in `directory` (regular, not dot-named, `.py` or without a suffix)."""
+    entries = []
+    try:
+        with os.scandir(directory) as found:
+            for entry in found:
+                if (entry.name.startswith(".") or os.path.splitext(entry.name)[1] not in (".py", "")
+                        or not entry.is_file(follow_symlinks=False)):
+                    continue
+                entries.append([entry.name, hashlib.sha256(Path(entry.path).read_bytes()).hexdigest()])
+    except OSError:
+        raise ClaimError("record unreadable") from None
+    return hashlib.sha256(json.dumps(sorted(entries)).encode()).hexdigest()
+
+
+def claim_recorded(state_root):
+    """False only when the ownership record was never created: no witness and no file. Anything that cannot
+    be ruled out counts as recorded, so the check that follows refuses it."""
+    try:
+        if witness_present(state_root, CLAIM_WITNESS):
+            return True
+        os.lstat(_directory_path(state_root) / RECORD_NAME)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def create_session_record(state_root, target, *, genesis_id):
+    """Create the ownership record and the files a session needs, once. The witness is made durable first, so a
+    record that is later lost is refused here and never created again (HOST-05)."""
+    target = _target(target)
+    if not (isinstance(genesis_id, str) and GENESIS_ID.fullmatch(genesis_id)):
+        raise ClaimError("invalid argument")
+    try:
+        if (witness_present(state_root, CLAIM_WITNESS)
+                and not os.path.lexists(_directory_path(state_root) / RECORD_NAME)):
+            raise ClaimError("record unreadable")
+        record_witness(state_root, CLAIM_WITNESS)
+    except OSError:
+        raise ClaimError("record unreadable") from None
+    record = initialize(state_root, target, genesis_id=genesis_id)
+    with _Directory(state_root) as directory:
+        try:
+            os.close(os.open(CHILDREN_LOCK, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                             dir_fd=directory))
+            write_private(directory, TAKEOVER_RUN_NAME, _encode({"version": 1, "id": secrets.token_hex(16)}),
+                          replace=False)
+        except (OSError, ValidationError):
+            raise ClaimError("record unreadable") from None
+    return record
+
+
+def _open_lock(directory, name):
+    """Open an existing owner-only lock file. Never creates it."""
+    try:
+        fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError:
+        raise ClaimError("record unreadable") from None
+    metadata = os.fstat(fd)
+    if not (stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid() and metadata.st_mode & 0o077 == 0):
+        os.close(fd)
+        raise ClaimError("record unreadable")
+    return fd
+
+
+def _flock(fd, operation):
+    try:
+        fcntl.flock(fd, operation | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ClaimError("contended") from None
+    except OSError:
+        raise ClaimError("record unreadable") from None
+
+
+def start_session(state_root, target, digest, *, clock, checkout, pins, may_start):
+    """Give an unclaimed or released target to the session `digest`, under `claim.lock`. `may_start(record)`
+    decides on the record read under that lock and must return exactly True. Nothing stays held afterwards."""
+    target = _target(target)
+    if not (_digest_text(digest) and _digest_text(pins) and _checkout_text(checkout) and callable(clock)
+            and callable(may_start)):
+        raise ClaimError("invalid argument")
+    now = clock()
+    if not _int(now):
+        raise ClaimError("invalid argument")
+    with _Directory(state_root) as directory:
+        _read_record(directory, target)
+        fd = _open_lock(directory, LOCK_NAME)
+        try:
+            _flock(fd, fcntl.LOCK_EX)
+            record = _read_record(directory, target)
+            try:
+                allowed = ((record["epoch"] == 0 or record.get("released_at") is not None)
+                           and may_start(dict(record)) is True)
+            except Exception:
+                allowed = False
+            if not allowed:
+                raise ClaimError("transfer not authorized")
+            new = {**record, "controller_id": digest, "epoch": record["epoch"] + 1, "acquired_at": now,
+                   "checkout": checkout, "released_at": None, "pins": pins}
+            content = _encode(new)
+            if len(content) > MAX_BYTES:
+                raise ClaimError("invalid argument")  # a record that cannot be read back is never written
+            try:
+                write_private(directory, RECORD_NAME, content, replace=True)
+            except (OSError, ValidationError):
+                raise ClaimError("record unreadable") from None
+        finally:
+            os.close(fd)
+    return new
+
+
+def session_record(state_root, target):
+    """The validated ownership record, read only."""
+    target = _target(target)
+    with _Directory(state_root) as directory:
+        return _read_record(directory, target)
+
+
+def require_session(record, digest, *, checkout, pins):
+    """Refuse unless `record` is held by the session `digest` in `checkout` with the pinned code; `pins`
+    None does not compare the code."""
+    if record.get("released_at") is not None:
+        raise ClaimError("released")
+    holder = record["controller_id"]
+    if not (isinstance(holder, str) and _digest_text(digest) and hmac.compare_digest(holder, digest)):
+        raise ClaimError("not holder")
+    if record.get("checkout") is None or record["checkout"] != str(checkout):
+        raise ClaimError("checkout mismatch")
+    if pins is not None and record.get("pins") != pins:
+        raise ClaimError("code changed")
+
+
+# ---- the per-command lock and the child lock ----------------------------------
+
+# Separate from _HELD: a command holds these descriptors for its own run only, reentrant in one process.
+_COMMAND = None
+
+
+def _command_held():
+    held = _COMMAND
+    return held if held is not None and held["pid"] == os.getpid() else None
+
+
+def _require_owner(directory):
+    """A shared probe of `claim.lock` must be refused: only its owner holds it exclusively. (A shared probe
+    never collides with the probe of a sibling child, so a dead owner is not mistaken for a living one.)"""
+    probe = _open_lock(directory, LOCK_NAME)
+    try:
+        fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    except OSError:
+        raise ClaimError("record unreadable") from None
+    else:
+        raise ClaimError("claim lost")
+    finally:
+        os.close(probe)
+
+
+def _write_nonce(directory, value):
+    """Atomic replace, owner-only, not synced: a nonce only has to outlive the processes that were given it."""
+    temporary = f".nonce-{secrets.token_hex(16)}"
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        try:
+            os.write(fd, value.encode())
+        finally:
+            os.close(fd)
+        os.replace(temporary, NONCE_NAME, src_dir_fd=directory, dst_dir_fd=directory)
+    except OSError:
+        raise ClaimError("record unreadable") from None
+
+
+def _require_nonce(directory, value):
+    try:
+        current = read_regular(directory, NONCE_NAME, 32, private=True)
+    except (OSError, ValidationError):
+        raise ClaimError("contended") from None
+    if not hmac.compare_digest(current, value.encode(errors="replace")):
+        raise ClaimError("contended")  # another command's nonce
+
+
+def _verify_command(held, target):
+    """A reentrant entry fails closed when a held lock file was removed or replaced, or the owner is gone."""
+    with _Directory(held["state_root"]) as directory:
+        _read_record(directory, target)
+        try:
+            current = os.stat(held["name"], dir_fd=directory, follow_symlinks=False)
+        except OSError:
+            raise ClaimError("claim lost") from None
+        descriptor = os.fstat(held["fd"])
+        if (current.st_dev, current.st_ino) != (descriptor.st_dev, descriptor.st_ino):
+            raise ClaimError("claim lost")
+        if held["name"] == CHILDREN_LOCK:
+            _require_owner(directory)
+        _require_nonce(directory, held["nonce"])
+
+
+@contextmanager
+def command_lock(state_root, target, *, nonce=None):
+    """The exclusion of one command, never waited for. Neither lock file is created here.
+
+    The owner (`nonce` None) holds `claim.lock` exclusively. It replaces the nonce while it still holds
+    `children.lock` exclusively, so a child of an earlier, killed command can take the child lock only before
+    that (and the owner is refused) or after the old nonce is gone (and the child is refused).
+
+    A factory child (`nonce` given) holds `children.lock` shared for the whole call, and needs a living owner
+    of `claim.lock` and the owner's nonce. It never takes `claim.lock`."""
+    global _COMMAND
+    target = _target(target)
+    root = os.path.abspath(state_root)
+    held = _command_held()
+    if held is not None:
+        if held["state_root"] != root or nonce not in (None, held["nonce"]):
+            raise ClaimError("contended")
+        _verify_command(held, target)
+        yield
+        return
+    name = LOCK_NAME if nonce is None else CHILDREN_LOCK
+    with _Directory(root) as directory:
+        _read_record(directory, target)
+        fd = _open_lock(directory, name)
+        try:
+            if nonce is None:
+                _flock(fd, fcntl.LOCK_EX)
+                children = _open_lock(directory, CHILDREN_LOCK)
+                try:
+                    _flock(children, fcntl.LOCK_EX)
+                    value = secrets.token_hex(16)
+                    _write_nonce(directory, value)
+                finally:
+                    os.close(children)
+            else:
+                _flock(fd, fcntl.LOCK_SH)
+                _require_owner(directory)
+                _require_nonce(directory, nonce)
+                value = nonce
+        except BaseException:
+            os.close(fd)
+            raise
+    try:
+        _COMMAND = {"pid": os.getpid(), "state_root": root, "name": name, "fd": fd, "nonce": value}
+        yield
+    finally:
+        _COMMAND = None
+        os.close(fd)
+
+
+def command_nonce():
+    """The nonce of the command this process is in, or None."""
+    held = _command_held()
+    return None if held is None else held["nonce"]
+
+
+@contextmanager
+def no_children(state_root):
+    """Hold `children.lock` exclusively: no factory child of any command is running (used by takeover)."""
+    with _Directory(state_root) as directory:
+        fd = _open_lock(directory, CHILDREN_LOCK)
+    try:
+        _flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+# ---- the session adopted in this process and the running command --------------
+
+_ADOPTED = None
+_COMMAND_STATE = None
+
+
+def adopt_session(state_root, target, digest, *, home):
+    """Name the session this process acts for, so the check needs no token or HOME from the environment.
+    Adopting again replaces it. It proves nothing by itself: the check still compares it with the record."""
+    global _ADOPTED
+    target = _target(target)
+    if not (_digest_text(digest) and os.path.isabs(home)):
+        raise ClaimError("invalid argument")
+    _ADOPTED = {"state_root": Path(os.path.abspath(state_root)), "target": target, "digest": digest,
+                "home": str(home)}
+
+
+def adopted_session():
+    return None if _ADOPTED is None else dict(_ADOPTED)
+
+
+def forget_session():
+    global _ADOPTED
+    _ADOPTED = None
+
+
+def set_command_state(state_root, record):
+    """Set by the composite check for the length of a command; `state_root` None clears it."""
+    global _COMMAND_STATE
+    _COMMAND_STATE = None if state_root is None else {"state_root": Path(state_root), "record": dict(record)}
+
+
+def active_command_state():
+    """{"state_root", "record": the safety existence record} inside a checked command, else None."""
+    return None if _COMMAND_STATE is None else dict(_COMMAND_STATE)
+
+
+def started_before(job, created_at):
+    """True when the job started before the safety state was created. A `started` that cannot be read counts
+    as earlier; an absent one is not judged; the same second counts as current."""
+    if "started" not in job:
+        return False
+    value = job["started"]
+    if not (isinstance(value, str) and STARTED.fullmatch(value)):
+        return True
+    try:
+        moment = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return True
+    return moment.timestamp() < created_at
+
+
+def predates_state(job):
+    """Inside a command: whether the job is older than the safety state. Outside one: False, reading nothing."""
+    state = active_command_state()
+    return state is not None and started_before(job, state["record"]["created_at"])
 
 
 # ---- failure scopes, the shared pause and may_progress (DR-08, AC-309) --------

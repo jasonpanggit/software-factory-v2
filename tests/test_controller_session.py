@@ -754,9 +754,6 @@ class RequireJobTests(SessionTestCase):
             for url in ("https://github.com/example/other-target/issues/1",
                         f"https://github.com/{safety.REPOSITORY}/pull/1", None):
                 job = self.job_record(issue_url=url)
-                if url is None:
-                    lease.require_job(job, command="advance")
-                    continue
                 self.assertJobRefused(lease, "not an issue of the state repository", job)
                 lease.require_job(job, command="abandon")
             # created_at is safety.SETUP_TIME, 1000 seconds after the epoch.
@@ -824,7 +821,8 @@ class LeaseTests(SessionTestCase):
         for changes, text in (({}, "shared pause"), ({"checkout": "/elsewhere"}, "checkout mismatch"),
                               ({"pins": "0" * 64}, "code changed")):
             with self.subTest(text):
-                path.unlink(missing_ok=True) if changes else None
+                if changes:
+                    path.unlink(missing_ok=True)
                 before = self.claim_record()
                 self.rewrite_claim(**changes)
                 self.assertRefused(text, self.lease())

@@ -52,16 +52,20 @@ class StateError(Exception):
         self.category = category
 
 
-def _home():
+def _home(home=None):
+    """The account's HOME, or the absolute `home` a caller already has (a controller command, which must
+    not fall back to the account database when HOME is unset)."""
+    if home is not None and not os.path.isabs(home):
+        raise StateError("unreadable")
     try:
-        return Path.home().resolve(strict=True)
+        return (Path.home() if home is None else Path(home)).resolve(strict=True)
     except (OSError, RuntimeError):
         raise StateError("unreadable") from None
 
 
-def state_directory():
+def state_directory(*, home=None):
     """The fixed owner-only state directory. It is also the state root of the Phase 8 modules."""
-    return _home() / STATE_DIRECTORY
+    return _home(home) / STATE_DIRECTORY
 
 
 def _digest(body):
@@ -96,10 +100,10 @@ def _owner_directory(path, missing, wrong):
 
 
 @contextmanager
-def locked(exclusive):
+def locked(exclusive, *, home=None):
     """The account-wide state lock, never waited for. Its file holds no data."""
     try:
-        with open_directory(_home()) as directory:
+        with open_directory(_home(home)) as directory:
             fd = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
     except OSError:
         raise StateError("unreadable") from None
@@ -115,9 +119,9 @@ def locked(exclusive):
         os.close(fd)
 
 
-def read_record():
+def read_record(*, home=None):
     """The valid existence record. Never creates anything."""
-    home = _home()
+    home = _home(home)
     try:
         with open_directory(home) as handle:
             record = json.loads(read_regular(handle, RECORD_NAME, MAX_BYTES, private=True))
@@ -135,14 +139,14 @@ def read_record():
     return record
 
 
-def require_state(root, repository_id, *, verify_genesis):
+def require_state(root, repository_id, *, verify_genesis, home=None):
     """The existence record, only when every part of the state agrees with it. Read only.
 
     `verify_genesis(state root, target)` is the genesis check, handed in by the caller."""
-    home = _home()
+    home = _home(home)
     state, ledger = home / STATE_DIRECTORY, home / LEDGER
     _require_outside(root, state, ledger, home / RECORD_NAME)
-    record = read_record()
+    record = read_record(home=home)
     if record["repository_id"] != repository_id:
         raise StateError("target mismatch")
     _owner_directory(state, "partial", "unreadable")
