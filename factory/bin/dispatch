@@ -88,6 +88,16 @@ def command(job, role, config):
         "earlier gate/review logs and feedback files; preserve completed work. "
         "Write only this role's required output. Do not advance job state or merge."
     )
+    role_context = (
+        "Shared rules for every Factory role:\n"
+        "- Follow the authorized issue, approved plan, role profile, allowed tools and Factory stage contract.\n"
+        "- Inspect the current worktree, relevant source and tests; reuse existing capability and implement only the authorized delta.\n"
+        "- Distinguish requirements, necessary decisions, assumptions and unknowns; verify material assumptions.\n"
+        "- Never invent credentials, environment values, test inputs, outputs or results to manufacture a pass.\n"
+        "- Before reporting a blocker, verify the failure and its effect, check prerequisites and alternatives, and continue unaffected work.\n"
+        "- Follow Factory state, review and authorization boundaries. Do not write job state directly or perform external effects outside authority.\n"
+    )
+    prompt = role_context + "\n" + prompt
     usage = folder / "usage" / f"{time.time_ns()}-{role}-round-{job['round']}.json"
     profile = f"factory-nominated-{role}" if job.get("pipeline") == "nominated" else f"factory-{role}"
     if job.get("pipeline") == "nominated" and role == "reviewer-code":

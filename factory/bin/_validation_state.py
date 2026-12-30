@@ -17,6 +17,7 @@ from _proof import evidence_digest
 
 MAX_RUN_BYTES = 8 * 1024 * 1024
 RUN_ID = re.compile(r"[0-9a-f]{32}")
+GENESIS_ID = re.compile(r"[0-9a-f]{32}")
 _PINNED_JOB_ID = re.compile(r"[0-9]{3,}-[a-z0-9-]+")
 ORDINARY = "ordinary"
 ACCEPTED_HOOKS = "accepted-hooks"
@@ -225,7 +226,7 @@ def matching_model_binding(run, evidence):
         return False
 
 
-def new_run(repository, operator, issue, model, base, check, *, mode=None):
+def new_run(repository, operator, issue, model, base, check, *, mode=None, genesis_id=None):
     require(isinstance(repository, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository),
             "repository must be owner/name")
     require(isinstance(operator, str) and bool(operator.strip()), "operator is required")
@@ -236,6 +237,8 @@ def new_run(repository, operator, issue, model, base, check, *, mode=None):
             and bool(check["name"].strip()) and type(check.get("app_id")) is int
             and check["app_id"] > 0, "required check and app are required")
     require(mode in (None, ORDINARY), "unknown validation mode")
+    require(genesis_id is None or (isinstance(genesis_id, str) and GENESIS_ID.fullmatch(genesis_id)),
+            "state genesis id is invalid")
     run = {
         "version": 2, "id": uuid.uuid4().hex,
         "repository": repository, "operator": operator, "issue": issue,
@@ -249,7 +252,21 @@ def new_run(repository, operator, issue, model, base, check, *, mode=None):
     }
     if mode == ORDINARY:
         run.update(mode=mode, scenario=mode, scenarios={mode: {"result": "UNKNOWN", "job": None}})
+    if genesis_id is not None:
+        # Optional run-level binding to the local state genesis (plan 08-06). A run built without it
+        # has exactly the keys it always had.
+        run["genesis_id"] = genesis_id
     return run
+
+
+def require_genesis(run, genesis_id):
+    """Refuse a run that is not bound to the given, already verified local state genesis id.
+
+    Only a nomination-bound caller asks; legacy runs never call this and are unchanged."""
+    require(isinstance(genesis_id, str) and GENESIS_ID.fullmatch(genesis_id) is not None,
+            "state genesis id is invalid")
+    require(isinstance(run, dict) and run.get("genesis_id") == genesis_id,
+            "run is not bound to the state genesis")
 
 
 def require_first_creation(run, operation):

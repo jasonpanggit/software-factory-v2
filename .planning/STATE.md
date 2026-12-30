@@ -1,21 +1,16 @@
 ---
 gsd_state_version: "1.0"
-milestone: v0.2
-milestone_name: Controlled Multi-Host Proof
-current_phase: 06
-current_phase_name: Optional Controlled Live Proof
-status: complete
-stopped_at: Phase 06 passed (qualified) on 2026-12-28 after one operator-nominated live run (sandbox issue 31) and independent re-review. HOST-01, HOST-02 and INTAKE-01 remain unaccepted, so the v0.2 milestone stays open.
-last_updated: "2026-12-28T20:58:00+08:00"
+milestone: v0.3
+milestone_name: Durable Intake and Controller Safety
+status: planning
+last_updated: "2026-12-28T13:59:57.529Z"
 last_activity: 2026-12-28
-last_activity_desc: Phase 06 verification re-run and passed (5/5, truth 3 qualified): issue 31 live run PASS (PR 32 merged, issue closed, required check success, dashboard PASS); open review items resolved by independent inspection
-state_head: 260576e096aab000e00150c24ae2e248a3a3401a
 progress:
-  total_phases: 3
-  completed_phases: 3
-  total_plans: 9
-  completed_plans: 9
-  percent: 100
+  total_phases: 0
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -25,18 +20,79 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-21)
 
 **Core value:** A maintainer can nominate a well-scoped issue and see it carried through implementation, verification, review, and an accurately reported merge outcome.
-**Current focus:** Phase 06 — Optional Controlled Live Proof (passed, qualified; v0.2 milestone open until HOST-01, HOST-02 and INTAKE-01 are accepted)
+**Current focus:** none. v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 and HOST-02 are carried forward as unmet. Open items are in `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md` (O-24 is rated a blocker before production use). No Gate A or Gate B is open. Next: `/gsd-new-milestone` when the maintainer chooses.
 
 ## Current Position
 
-Phase: 06 (Optional Controlled Live Proof) — PASSED (qualified)
-Plan: 06-01 reporting-only scope complete; 06-02 local Gate A implementation and offline verification complete; one operator-nominated live attempt (issue 31) completed under a separate exact Gate B per run, recorded in [06-03-LIVE-REPORT-R4.md](phases/06-optional-controlled-live-proof/06-03-LIVE-REPORT-R4.md); 06-VERIFICATION is `passed` (5/5, truth 3 qualified) as of 2026-12-28 after independent re-review resolved its open items; T005/T006 did not run and remain NOT_ELIGIBLE
-Status: Phases 04–06 are complete. Phase 06's single-issue live acceptance is evidenced and independently re-reviewed: sandbox PR 32 merged, issue 31 closed, required check success on the same head, role review PASS, approver APPROVE, dashboard PASS, with the operator's existing hooks intact and their effects uncontained. The caveats in the verification record stand. HOST-01/HOST-02 remain BLOCKED, INTAKE-01 remains PENDING_CONTROLLED_ACCEPTANCE (the run was operator-nominated, not automated intake), AC-08 remains INCOMPLETE, and the legacy suite and route probe remain UNKNOWN/unrun. Gate B is per-run: none is currently granted.
-Last activity: 2026-12-28 — Phase 06 re-verified and passed; issue 31 attempt PASS; jobs 003 and 004 archived and retired; one-run accepted-hooks mode implemented offline, independently reviewed and committed
+Phase: 7, 8, 8.1, 8.2 (reduced slice) and 9 executed; milestone closed
+Plan: all planned v0.3 plans executed
+Status: closed with gaps; Phase 8 is not verified and no code beyond the closed Gate A grants is authorized
+Last activity: 2026-12-30 — replay protection and the configuration activation committed and pushed (856 tests OK locally, Linux CI passed); v0.3 closed
+Previous activity: 2026-12-29 — Phase 8.1 executed under its own Gate A, then one approved review-fix round (offline, local commits): 835 tests OK, legacy tests byte-identical. The re-check says the three fixes are partial (O-23 to O-25 open; O-24 rated a blocker before production use). INTAKE-01 and HOST-02 remain unmet. Gate B not granted. Draft PR #3 holds the pre-8.1 state; 8.1 commits are not pushed.
 
-Progress: [██████████] 100% of v0.2 phases verified (3/3); v0.2 requirements HOST-01, HOST-02 and INTAKE-01 remain unaccepted, so the milestone is not closed; v0.1 phases 1–3 complete
+## Gate A — replay protection on the live path (granted 2026-12-30 by the maintainer)
 
-Phase 06 passed on 2026-12-28 with the stated caveats; its two planned scopes and the live attempt are complete.
+Maintainer decision: "Gate A: replay protection on the live path". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** a ledger outside the checkout so one `/factory run` comment admits one job, the O-20 fix, a short plan with independent review, offline implementation and tests.
+
+**Not permitted:** commit; push; merge; live runs; factory model calls; anything across hosts. INTAKE-01 stays unmet.
+
+Plan and outcome: `.planning/quick/20261230-nomination-replay-ledger/`.
+
+## Gate A — dashboard state fix (granted 2026-12-29 by the maintainer)
+
+Maintainer decisions: "Grant Gate A for the dashboard fix and PR update", then "Yes, include the in-progress states". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** keep the in-progress publication and merge values in the dashboard view; fix the report link contrast and the badge overflow; add a test; one independent review; commit, push to draft PR #3 and update its description.
+
+**Not permitted:** merging PR #3; live runs; model calls by the factory; editing legacy test files.
+
+## Gate B — Phase 9, second sandbox run (granted 2026-12-29 by the maintainer)
+
+Maintainer decision: "Grant a second run, and commit and push the records". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** one new run from a new runner checkout, reusing sandbox issue #33 and its comment; an environment test (git, push checks, gh account, Copilot CLI) before `init`; otherwise the same limits, per-step approvals, one-attempt stop rule and exclusions as the first Gate B below; committing the records and pushing them to draft PR #3.
+
+## Gate B — Phase 9, one sandbox run (granted 2026-12-29 by the maintainer)
+
+Maintainer decision: "Grant Gate B for one sandbox run as described". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** one supervised run in `jasonpanggit/software-factory-v2-sandbox` only; one synthetic issue and one `/factory run` comment; the job's branch and PR; its merge only on a separate approval; four role launches with `gpt-6-luna`, no new launch once recorded use reaches 70 AI credits; a sandbox PR adding factory files only if needed (it was not: a local runner checkout carries them). The session writes the grant, receipt and approval files from the maintainer's form answers and runs the commands.
+
+**Not permitted:** a second attempt or retry; factory code changes; merging PR #3; other repositories; sandbox settings changes.
+
+**Stop:** any block, unexpected sandbox state or hooks in the runner checkout ends the run.
+
+## Gate A — Phase 8.2 (granted 2026-12-29 by the maintainer)
+
+Maintainer decision: "Approve: commit the plans and grant Gate A for Phase 8.2". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** executing plans 08.2-01 and 08.2-02 in order — local code edits and the planning records the plans list, on branch `planning/v0.3-milestone`, offline tests only, local commits only.
+
+**Not permitted:** any push; merge; model call; sandbox or GitHub write or live read; Actions run; live runner or validation; network access; reading credentials. This is NOT Gate B.
+
+**Accepted limits:** reduced slice (no Phase 8 store, claim, genesis or checkpoint); a GitHub outage during a re-check ends the run; O-24 and other open items stay open; INTAKE-01 and HOST-02 stay unmet.
+
+## Gate A — Phase 8.1 (granted 2026-12-29 by the maintainer)
+
+Maintainer decision: "Approve: commit and grant Gate A, with defaults MD-1 to MD-4". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** executing plans 08.1-01 to 08.1-03 in order — local code edits under `factory/` and `tests/` on branch `planning/v0.3-milestone`, offline tests only, local commits only.
+
+**Not permitted:** any push; merge; model call; sandbox or GitHub write; Actions run; live runner or validation; network access; reading credentials. This is NOT Gate B.
+
+**Accepted defaults:** MD-1 a finished legacy (unmarked) job is not reopened by a nomination (`IGNORED_DUPLICATE`); MD-2 add a pause recheck in the recovery gate; MD-3 recheck only, no lock held across the write; MD-4 leave O-20 open. O-20 and O-22 are accepted as known limits of 8.1.
+
+## Gate A — Phase 8 (granted 2026-12-28 by the maintainer)
+
+Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 offline execution". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** executing Phase 8 plans 08-01 to 08-08 in order — local code edits under `factory/` and `tests/` on branch `planning/v0.3-milestone`, offline tests only, local commits only.
+
+**Not permitted (unchanged):** any push; any model call; any sandbox or GitHub write; any Actions run; any live runner or live validation; any merge; network access; reading credentials. This is NOT Gate B. Each plan's own stop rule applies: halt and report on any failing check; never weaken a test or check.
+
+**Maintainer decisions carried into the plans:** P8-D1 (fixture-only acceptance supplier; Phase 8 delivers the nomination contract against fakes, not a production path), P8-D2 (`cmd_publish` state machine and re-entry unchanged; checkpoint and ledger calls around its existing effects are in scope and flagged for the maintainer's confirmation), P8-D3 (abandon not built; retry budget unwired; E-14 NOT PRODUCED). P-08 (allowlist identity) remains open and injected.
 
 ## Performance Metrics
 
@@ -62,12 +118,16 @@ Phase 06 passed on 2026-12-28 with the stated caveats; its two planned scopes an
 | Plan | Duration | Tasks | Files |
 |------|----------|-------|-------|
 | v0.1 plans | not tracked | — | — |
+| Phase 08.2 P01 | 29min | 2 tasks | 9 files |
+| Phase 08.2 P02 | 2h20min | 3 tasks | 3 files |
 
 ## Accumulated Context
 
 ### Decisions
 
 - Phase 1 is limited to detailed planning/specification and validation readiness; it does not authorize implementation or live activity.
+- [Phase 08.2]: A nomination is re-checked before every operation not listed in the literal NOMINATION_READ_ONLY set; the check can only refuse, and a run without a nomination block reads no comment (08.2-01).
+- [Phase 08.2]: The re-check partition, post-merge behaviour, binding tamper, pins and dashboard read path are covered by offline tests with mutation checks; a cancelled job still blocks a new job for its issue in the same checkout (08.2-02).
 - Phase 2 requires explicit Gate A approval for offline implementation. Phase 3 requires explicit Gate B approval and resolution of all live readiness items.
 - Phase 2 delivers the single-issue pipeline and minimum dashboard together; Phase 3 automates the real end-to-end validation.
 - Use Copilot CLI and observed subscription entitlement; do not assume Claude/Copilot model equivalence.
@@ -304,10 +364,10 @@ Phase 06 passed on 2026-12-28 with the stated caveats; its two planned scopes an
 
 ## Session Continuity
 
-Last offline verification: 2026-12-22T11:02:10Z
-Last session: 2026-12-23T05:47:51.770Z
-Stopped at: Phase 3 live bounded proof PASS. Prior stopped runs are preserved and not replayable.
-Evidence: [03-02 live summary](phases/03-automated-end-to-end-validation/03-02-SUMMARY.md)
+Last offline verification: 2026-12-29 (08.2-02, 854 tests OK)
+Last session: 2026-12-29T12:30:00Z
+Stopped at: Phase 9 attempt 2 COMPLETE (09-RUN.md). Both Gate B grants are used; no further live action is authorized. Next is the maintainer's decision on closing v0.3 and PR #3.
+Evidence: [08.2-02 summary](phases/08.2-operator-run-nomination-path-and-dashboard-view/08.2-02-SUMMARY.md)
 Resume file: None
 
 The frontier plan review flagged GSD's default commit behavior and a

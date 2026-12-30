@@ -63,6 +63,11 @@ CONTROLLER_FILES = (
     "_proof.py", "_proof_cli.py", "_worktree.py", "_config.py",
     "_dashboard_proof.py", "_validation_report.py",
 )
+# Added only for a run whose grant binds a nomination; a run without one pins exactly what it did.
+NOMINATION_CONTROLLER_FILES = ("_nominated_comment.py", "_nomination_provenance.py", "_nominated_ledger.py")
+NOMINATION_FACTORY_FILES = ("nominate", "_nominated_comment.py", "_nomination_provenance.py",
+                            "_nominated_ledger.py", "_nominated_runner.py", "_nominated_grant.py",
+                            "_nominated_validation.py")
 
 
 def current_job(root, run):
@@ -125,6 +130,8 @@ def controller_names(run):
             names.append("_nominated_git_guard.py")
         if staged_run(run):
             names.append("_intake_admission.py")
+        if (run.get("grant") or {}).get("nomination"):
+            names.extend(NOMINATION_CONTROLLER_FILES)
     return names
 
 
@@ -214,6 +221,9 @@ def context(root, run, operation):
             factory / "bin" / "_intake_admission.py")
         result["factory_files"]["factory/bin/_nominated_git_guard.py"] = file_evidence(
             factory / "bin" / "_nominated_git_guard.py")
+    if (run.get("grant") or {}).get("nomination"):
+        for name in NOMINATION_FACTORY_FILES:
+            result["factory_files"][f"factory/bin/{name}"] = file_evidence(factory / "bin" / name)
     if (operation == "create" and run.get("mode") == ORDINARY
             and (staged_run(run) or (run.get("grant") or {}).get("hook_mode") == "local-risk")):
         target = run["grant"].get("target_job")

@@ -1,7 +1,7 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v0.2 — Controlled Multi-Host Proof",
+  "milestone": "v0.3 — Durable Intake and Controller Safety",
   "phases": [
     {
       "number": "1",
@@ -26,18 +26,38 @@
     {
       "number": "5",
       "name": "Offline Fixture Slice",
-      "status": "in_progress"
+      "status": "pending"
     },
     {
       "number": "6",
       "name": "Optional Controlled Live Proof",
       "status": "pending"
+    },
+    {
+      "number": "7",
+      "name": "Design & Readiness (v0.3)",
+      "status": "complete"
+    },
+    {
+      "number": "8",
+      "name": "Offline Intake and Controller-Safety Slice (v0.3)",
+      "status": "pending"
+    },
+    {
+      "number": "08.1",
+      "name": "Nomination Lifecycle and Controller-Safety Gap Closure (v0.3)",
+      "status": "pending"
+    },
+    {
+      "number": "9",
+      "name": "Optional Controlled Live Proof (v0.3)",
+      "status": "pending"
     }
   ],
   "next": {
-    "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 2 of 3 · 0% · executing"
+    "command": "/gsd-discuss-phase",
+    "label": "Discuss the first phase",
+    "reason": "Project initialized — plan your first phase"
   },
-  "updated_at": "2026-12-23T05:47:51.592Z"
+  "updated_at": "2026-12-29T08:08:04.220Z"
 }

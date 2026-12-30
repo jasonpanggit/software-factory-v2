@@ -45,6 +45,8 @@
   }
   .status.error { color: var(--human); }
   .status.error .dot { background: var(--human); }
+  #validation-summary { padding: 0 32px; font-size: 12px; }
+  #validation-summary a { color: var(--active); }
   .banner {
     margin: 12px 32px 0; padding: 10px 14px; border: 1px solid var(--human);
     border-radius: 8px; color: var(--human); font-family: var(--mono); font-size: 12px;
@@ -90,8 +92,8 @@
   }
   .card.done { opacity: .72; }
   .card.rejected .feature { text-decoration: line-through; text-decoration-color: var(--faint); }
-  .flag.wait { color: var(--changes); }
-  .card-top { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .flag.wait { color: var(--changes); white-space: normal; }
+  .card-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 4px; }
   .num { font-family: var(--mono); font-size: 12px; color: var(--muted); }
   .card-top .num { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pulse {
@@ -106,7 +108,7 @@
   .links { display: flex; gap: 10px; font-family: var(--mono); font-size: 11px; }
   .links a { color: var(--active); text-decoration: none; }
   .links a:hover { text-decoration: underline; }
-  .meta { display: flex; gap: 10px; margin-top: 8px; font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .meta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
   .meta .risk-high { color: var(--human); } .meta .risk-medium { color: var(--changes); }
   .chip.gate { flex: 0 0 38px; }
   .chip.FAIL { border: 1px solid transparent; color: var(--human); background: color-mix(in srgb, var(--human) 16%, transparent); }
@@ -131,11 +133,12 @@
     background: color-mix(in srgb, var(--changes) 16%, transparent);
   }
   .chip.bad { border: 1px solid var(--human); color: var(--human); }
-  .hint {
+  .hint, .nominator {
     margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line);
     font-family: var(--mono); font-size: 10.5px; color: var(--muted); line-height: 1.6;
     overflow-wrap: anywhere;
   }
+  .nominator a { color: var(--active); }
 
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
   @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
@@ -403,6 +406,26 @@ function links(job) {
   return out.join('')
 }
 
+// Snapshot mode only. "matched" compares the job record with the nomination stored at admission; the
+// view itself rechecks nothing on GitHub.
+function nominator(job) {
+  const who = job.nominator
+  if (!who || !scoped) return ''
+  const lines = []
+  if (who.admission_record === 'matched') {
+    const comment = `comment ${esc(who.comment_id)}`
+    const url = typeof who.comment_url === 'string' &&
+      /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/[1-9]\d*#issuecomment-[1-9]\d*$/
+        .test(who.comment_url) ? who.comment_url : null
+    lines.push(`Nominator: ${esc(who.actor_login)} (id ${esc(who.actor_id)})`, link(url, comment),
+      'job record matched the nomination recorded at admission (as of this snapshot; GitHub not rechecked)')
+  } else {
+    lines.push('job record does not match the nomination recorded at admission')
+  }
+  lines.push('pause protection: unavailable')
+  return `<div class="nominator">${lines.join('<br>')}</div>`
+}
+
 function card(job, rounds, currentGate = null) {
   const pub = job.candidate?.publication
   const merge = job.candidate?.merge
@@ -442,6 +465,7 @@ function card(job, rounds, currentGate = null) {
       </div>
       <p class="feature">${esc(job.title)}</p>
       <div class="links">${links(job)}</div>
+      ${nominator(job)}
       ${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : ''}
       <div class="meta">${meta}</div>
       ${job.pipeline === 'single-issue' || job.pipeline === 'nominated'

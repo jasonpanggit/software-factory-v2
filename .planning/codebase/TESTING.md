@@ -27,7 +27,7 @@ python -m unittest tests.test_factory.ConfigTests.test_rejects_claude_aliases_an
 ## Test File Organization
 
 **Location:**
-- `/tests/test_factory.py` — single test file at repo root
+- `/tests/test_factory.py` — one of many test modules under `tests/test_*.py`
 - Tests and implementation are separated (not co-located)
 
 **Naming:**

@@ -264,9 +264,21 @@ def sync_directory(path):
         os.close(descriptor)
 
 
+ROLE_CONTEXT = (
+    "Shared rules for every Factory role:\n"
+    "- Follow the authorized issue, approved plan, role profile, allowed tools and Factory stage contract.\n"
+    "- Inspect the current worktree, relevant source and tests; reuse existing capability and implement only the authorized delta.\n"
+    "- Distinguish requirements, necessary decisions, assumptions and unknowns; verify material assumptions.\n"
+    "- Never invent credentials, environment values, test inputs, outputs or results to manufacture a pass.\n"
+    "- Before reporting a blocker, verify the failure and its effect, check prerequisites and alternatives, and continue unaffected work.\n"
+    "- Follow Factory state, review and authorization boundaries. Do not write job state directly or perform external effects outside authority.\n"
+)
+
+
 def run_role(profile, prompt, writes, usage, model, remaining, continues):
     require(remaining > 0, "phase credit limit exhausted")
-    argv = ["copilot", "-p", prompt, "--mode", "autopilot", "--no-ask-user",
+    assembled_prompt = ROLE_CONTEXT + "\n" + prompt
+    argv = ["copilot", "-p", assembled_prompt, "--mode", "autopilot", "--no-ask-user",
             "--agent", profile, "--model", model, "--max-autopilot-continues", str(continues),
             "--max-ai-credits", str(remaining / decimal.Decimal(1_000_000_000)),
             "--usage-output-file", str(usage),
@@ -390,7 +402,7 @@ def run(grant_path, credits, continues):
         require(changed <= set(phase["write_paths"]), "phase changed an unauthorized path")
         before = snapshot()
         try:
-            checked = subprocess.run(["bash", str(checks)], cwd=ROOT, capture_output=True, timeout=600,
+            checked = subprocess.run(["bash", str(checks)], cwd=ROOT, capture_output=True, timeout=900,
                                      env={**os.environ, "FACTORY_PYTHON": sys.executable})
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise Refused("outer checks did not complete") from exc

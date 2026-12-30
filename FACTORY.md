@@ -38,10 +38,8 @@ diff. Its judgment is model-reported, not proof of effective isolation.
 
 ## Hooks and checks
 
-The `agentStop` hook runs `factory/checks.sh` at the initial stop and requests
-one continuation if it fails. On `stop_hook_active` it exits without blocking
-again. Hook failures or timeouts can be skipped by Copilot, so the hook is
-feedback only. The outer loop reruns `factory/checks.sh`, checks its exit
+No `agentStop` hook is configured, so `factory/checks.sh` does not run when an
+agent stops. The outer loop reruns `factory/checks.sh`, checks its exit
 status and checks that HEAD, Git-visible worktree state, and the check script did not
 change during the check. Ignored files and external dependencies are not
 covered. Checks execute project code, including candidate tests, on the host;

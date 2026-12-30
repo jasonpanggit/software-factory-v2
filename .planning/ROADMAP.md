@@ -9,7 +9,8 @@ The current v0.2 milestone adds a controlled, one-GitHub.com-repository design a
 ## Milestones
 
 - ✅ **v0.1 — Local Factory Proof** — Phases 1–3 completed; evidence retained below.
-- 🚧 **v0.2 — Controlled Multi-Host Proof** — Phases 4–6 planned; Phase 6 remains conditional on blockers and separate authorization.
+- ✅ **v0.2 — Controlled Multi-Host Proof** — Phases 4–6 completed (Phase 6 passed, qualified). Closed with HOST-01, HOST-02 and INTAKE-01 carried forward as unmet.
+- ⚠️ **v0.3 — Durable Intake and Controller Safety** — Phases 7–9 executed; closed 2026-12-30 by the maintainer, **not fully verified**. INTAKE-01 and HOST-02 carried forward as unmet; HOST-01 stays deferred. Open items: `phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md`.
 
 ## v0.1 — Local Factory Proof
 
@@ -30,6 +31,14 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 4: Design & Readiness** - Resolve or explicitly disposition cross-host design questions and produce reviewable Spec Kit planning plus a readiness proposal; no implementation or live activity.
 - [x] **Phase 5: Offline Fixture Slice** - Offline implementation and verification passed; the legacy regression remains UNKNOWN/unrun and is deferred to Phase 6.
 - [x] **Phase 6: Optional Controlled Live Proof** - Passed (qualified) on 2026-12-28: one operator-nominated issue completed on the same-Mac runner under a separate exact Gate B, with independent re-review; HOST-01, HOST-02 and INTAKE-01 remain unaccepted.
+
+## v0.3 — Durable Intake and Controller Safety
+
+- [x] **Phase 7: Design & Readiness** - Complete 2026-12-28: reviewable v0.3 design, Spec Kit specification and tasks, and a readiness proposal; maintainer accepted P-01 to P-07; P-08 (allowlist identity) open. No implementation or live activity.
+- [~] **Phase 8: Offline Intake and Controller-Safety Slice** - EXECUTED WITH OPEN ITEMS 2026-12-28 (not verified; two independent code reviews returned REVISE; see 08-OPEN-ITEMS.md). Offline, fixture-based implementation and verification of the local slice of durable nomination and single-controller safety; requires explicit Gate A after plan review.
+- [~] **Phase 08.1: Nomination Lifecycle and Controller-Safety Gap Closure** - EXECUTED, NOT VERIFIED (2026-12-29, Gate A). Closes eight Phase 8 open items (O-01, O-02, O-07, O-09, O-14, O-15, O-16, O-18), each only within the limits in 08-OPEN-ITEMS.md, offline against fakes. INTAKE-01 and HOST-02 stay unmet.
+- [ ] **Phase 08.2: Operator-Run Nomination Path and Dashboard View** - EXECUTED, NOT VERIFIED (reduced slice; Gate A granted 2026-12-29; both plans executed; code review shallow, see 08.2-REVIEW.md). One operator command binds one issue's `/factory run` comment into the existing grant and job, the runner re-checks it before each effectful action, and the dashboard shows nominator, comment and "pause protection: unavailable". Offline against fakes; INTAKE-01 and HOST-02 stay unmet.
+- [ ] **Phase 9: Optional Controlled Live Proof** - Conditional. One separately authorized live scenario under an exact Gate B; otherwise recorded BLOCKED, SKIP, or UNKNOWN.
 
 ## v0.1 — Local Factory Proof (Phase Details)
 
@@ -154,6 +163,117 @@ Plans:
 
 **Deferred v0.2 acceptance:** The local-first plan is supporting evidence only. HOST-01, HOST-02, and INTAKE-01 remain unmet and deferred; this phase does not close the v0.2 multi-host milestone or alter historical reports, T004 evidence, or legacy closure conditions.
 
+## v0.3 — Durable Intake and Controller Safety (Phase Details)
+
+### Phase 7: Design & Readiness
+**Goal**: The maintainer can review a bounded v0.3 design for durable nomination and single-controller safety, and know exactly which decisions and evidence are required before implementation or any live proof.
+**Depends on**: Phase 6
+**Requirements**: None — this is a planning/readiness prerequisite. Phase 8 can accept only the local slice of INTAKE-01 and HOST-02 on offline evidence; the complete requirements stay unmet in v0.3 (the cross-host and live-only parts are not provable offline), with optional live evidence in Phase 9.
+**Success Criteria** (what must be TRUE):
+  1. The maintainer can review a Spec Kit specification and sequenced tasks for INTAKE-01 and HOST-02 that build on the Phase 04 decisions (the `/factory run` comment trigger, eligibility re-check before each protected effect) and the Phase 06 local proof, with offline implementation and optional live proof clearly separated.
+  2. A reviewable decision record resolves or explicitly marks unresolved: durable nomination storage and deduplication, request/actor provenance, controller exclusivity, the external-effect fence, ambiguous-effect handling, bounded concurrency and recovery, and state genesis/divergence. Anything that depends on a second host is marked as such and not claimed.
+  3. The design states which existing code it extends (for example the maintainer-intake admission and the nominated runner) and which behaviors it must not change.
+  4. The readiness proposal lists the evidence needed to accept INTAKE-01 and HOST-02, keeps HOST-01 deferred, and states that plan review alone authorizes neither Gate A nor Gate B.
+**Plans**: 3/3 plans executed
+
+Plans:
+- [x] 07-01-PLAN.md — Ground the design in the existing code: cited inventory of existing, operator-manual and gap behaviors for INTAKE-01 and HOST-02
+- [x] 07-02-PLAN.md — Decision record (DR-01 to DR-13) and Spec Kit specification in specs/003-durable-intake-controller-safety/
+- [x] 07-03-PLAN.md — Sequenced Spec Kit tasks, Phase 7 readiness proposal, and cross-document audit
+
+**Artifacts**: Reviewable Spec Kit specification/tasks and a Phase 7 readiness proposal; no product-code changes or live actions.
+
+### Phase 8: Offline Intake and Controller-Safety Slice
+**Goal**: A maintainer nomination and the controller's claim and recovery behavior are proven offline against fixtures, so the local slice of INTAKE-01 and HOST-02 can be accepted on offline evidence for the local controller, within stated limits. The complete requirements stay unmet: the cross-host and live-only parts are not provable offline.
+**Depends on**: Phase 7
+**Execution gate (A)**: Offline only. Requires explicit maintainer approval for local implementation and offline tests after plan review. Gate A permits no model call, sandbox write, GitHub change, Actions run, or merge.
+**Requirements**: INTAKE-01, HOST-02
+**Success Criteria** (what must be TRUE) *(provisional; Phase 7 may refine)*:
+  1. Duplicate or concurrent nominations do not create duplicate jobs; an edited nomination is invalidated; labels never grant authority; uncertain permission fails closed.
+  2. A competing controller defers without dispatching model work or changing job, PR, check, or merge state; an ambiguous effect is never blindly replayed.
+  3. Stale revisions, late writes, and divergence are quarantined or refused, and a failed job does not stop unrelated jobs.
+  4. The existing offline suite (661 tests) and v0.1/v0.2 behavior still pass; local fakes are reported as offline evidence and not as proof of GitHub or Actions guarantees.
+**Plans**: 8/8 plans executed under Gate A (2026-12-28), plus remediation rounds A, B and C; verification not run — executed with open items (08-OPEN-ITEMS.md, 19 items)
+
+Plans:
+- [x] 08-01-PLAN.md — Baseline, then tracer (nomination through durable record, dedup, provenance re-fetch, the real publish and holds path with fixtures only), the durable-record, tombstone and audit contract (T301), and structural guards (wave 1)
+- [x] 08-02-PLAN.md — Provenance and eligibility matrix, active-nomination invalidation and the atomic authority transition (T302; wave 2)
+- [x] 08-03-PLAN.md — Shared per-effect checkpoint with call-site coverage guard (T303; wave 3)
+- [x] 08-04-PLAN.md — Target-wide controller claim, concurrency bound, failure scope and shared pause (T304; wave 4)
+- [x] 08-05-PLAN.md — Fence contract, ambiguous-effect handling, unique attempt identities and quarantine (T305; wave 5)
+- [x] 08-06-PLAN.md — Explicit sole state genesis, loss detection and local divergence pause (T306; wave 6)
+- [x] 08-07-PLAN.md — Recovery gating and resume contract against a fake executor, recovery-attempt bound, retry budget as an unwired standalone API (T307, T308; wave 7)
+- [x] 08-08-PLAN.md — Wake-up-only bounded queue pass with resume bypass, per-scenario report and exact-count full-suite regression (T309, T310; wave 8)
+
+**UI hint**: yes
+
+### Phase 08.1: Nomination Lifecycle and Controller-Safety Gap Closure (INSERTED)
+
+**Goal**: A nomination-bound job has a local lifecycle for its reachable terminal states (a terminal state starts retention, a fresh authorized nomination can then start a new job unless a known blocking case applies (O-20, O-22), and an interrupted admission is reconciled), and the remaining small gaps in the shared pause, claim binding, attempt accounting and call-site guard are closed, all shown offline against fakes. This is gap closure of the local slice; it accepts no requirement.
+**Depends on**: Phase 8
+**Requirements**: INTAKE-01, HOST-02 (traceability only; both stay unmet)
+**Execution gate (A)**: A NEW explicit maintainer Gate A after plan review. The Phase 8 Gate A covered only plans 08-01 to 08-08 and does not carry over. It permits local code under `factory/` and `tests/` and offline tests only: no model call, GitHub write, Actions run, live runner, merge, network access or push.
+**Source of scope**: `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md`, items O-01, O-02, O-07, O-09, O-14, O-15, O-16, O-18.
+**Success Criteria** (what must be TRUE):
+  1. After a nomination-bound job is terminal, a fresh authorized nomination for the same issue creates a second job, unless an earlier refusal between the nomination record write and publication left a blocking record (O-20, not fixed). An admitted job can become terminal only as merged by the factory or cancelled before work starts; a started job that fails, or whose PR a person merges on GitHub, keeps blocking the issue (O-22, not fixed). Legacy creation, an active job and a terminal job without a nomination marker still block (the last is the proposed default MD-1).
+  2. A durably saved terminal job starts retention for every nomination record of that job, never earlier; a missed start is recovered at a later admission; after the record is pruned, later ledger writes for that job fail closed (O-21).
+  3. Intake recovery settles the interrupted nomination record; jobs without the nomination marker behave as before, with legacy test files byte-identical to commit `0c96594`.
+  4. A shared pause recorded before an admission write or during a resume write stops it, within the stated check-then-write limit; fence reconciliation and attempt-identity use refuse a claim for another root or target; counted blocked polls never pass the attempt limit.
+  5. The call-site guard reports a swallowed checkpoint refusal and an unreachable confirmation, and accepts a repeated identical condition.
+  6. The full offline suite passes with the exact expected test count and no skips.
+**Out of scope (stay open)**: O-03, O-04, O-05, O-06, O-08, O-10, O-11, O-12, O-13, O-17 (CI evidence recorded only), O-19, and O-20, O-21, O-22 (found during 8.1 planning); Phase 9; Gate B; HOST-01; any cross-host claim.
+**Maintainer decisions (accepted with Gate A, 2026-12-29)**: MD-1 a legacy terminal job still blocks (IGNORED_DUPLICATE); MD-2 add the recovery-gate pause recheck; MD-3 recheck only for O-14; MD-4 leave the refusal window open as O-20.
+**Plans**: 3 plans, strictly ordered, all executed
+
+Plans:
+**Wave 1**
+- [x] 08.1-01-PLAN.md — Nomination job lifecycle: terminal retention, fresh same-issue nomination, intake reconciliation (O-01, O-02, O-09)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 08.1-02-PLAN.md — Shared pause at the write, claim binding in the fence, attempt cap (O-14, O-15, O-16, O-18)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 08.1-03-PLAN.md — Call-site guard shapes and the close-out record (O-07)
+
+### Phase 08.2: Operator-Run Nomination Path and Dashboard View (INSERTED)
+
+**Goal**: An operator runs one command for one issue: the `/factory run` comment is read with `gh` (read-only GET), validated with the existing provenance and eligibility code, and bound into the operator's draft grant, whose computed pins the same command fills; the operator writes the receipt; the existing init, preflight and separately approved create action admit the job into the EXISTING runner flow, the comment and eligibility are re-checked before each effectful action, and the dashboard shows who nominated, which comment, whether the job record matches the admission record, and "pause protection: unavailable". Operator-run, single host, shown offline against fakes.
+**Requirements**: INTAKE-01 (traceability only; stays unmet). HOST-02 is not addressed and stays unmet.
+**Depends on**: Phase 08.1
+**Execution gate (A)**: A NEW explicit maintainer Gate A after plan review. Earlier Gate A approvals do not carry over. It permits local code under `factory/` and `tests/`, offline tests, and the planning documents listed in the plans' files: no model call, GitHub write, Actions run, live runner, merge, network access or push.
+**Execution gate (B)**: Any live run needs a separate exact Gate B. This phase grants none.
+**Success Criteria** (what must be TRUE):
+  1. Against a fake `gh`, one command binds the validated comment into a draft grant and fills its pins; the unpatched init, drive and resume commands admit a job carrying that provenance and no Phase 8 `nomination` marker; grant, operator-written receipt, preflight and per-action approvals stay required.
+  2. A rendered dashboard shows the nominator's numeric id and observed login, the comment link, agreement with the admission record as of the snapshot (never "verified") and "pause protection: unavailable"; the read path writes nothing.
+  3. Before each effectful action the comment, permission and allowlist are re-checked; a failed or unavailable check does not dispatch the transition and cannot be replayed. Read-only recording of work already done, including verification of a confirmed merge, is not blocked by the re-check. A binding removed or altered after init refuses.
+  4. Runs with no nomination block or reference behave as before, legacy test files stay byte-identical to commit `0c96594`, and the full suite passes with the exact expected count and no skips.
+**Not used and left open**: the Phase 8 store, controller claim, genesis, effect checkpoint, fence, queue and recovery gate; O-24 and every other open item. No permission-checked-per-effect claim.
+**Approved defaults**: acceptance fields written by the operator into `intake_acceptance`, reference tied to the comment id; allowlist of numeric GitHub user ids in an owner-only file outside the repository, read at every check.
+**Limits**: the re-check is per action, not per remote effect, with a check-then-act window; it was added by the planning orchestrator; the revised plans were not re-reviewed and the code review was shallow (08.2-REVIEW.md). A failed check, including a transient outage, blocks the run for good (future item: a separately designed retryable refusal). A total `gh` outage still stops final verification. A grant written with neither the nomination block nor the reference is an ordinary run by definition. Offline stage tests substitute real role, publish and merge.
+**Live limit**: completing this phase does not make a live run possible by itself. Gate B also needs a Copilot environment with no configured hooks (the only hooks exception is limited to issue 31 and is not changed), a runner checkout with these files, a sandbox issue and declared live limits.
+**Plans**: 2 plans, strictly ordered
+
+Plans:
+**Wave 1**
+- [x] 08.2-01-PLAN.md — Tracer: comment to admitted job to dashboard against a fake gh, then fail-closed binding cases
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 08.2-02-PLAN.md — Re-check of effectful actions, post-merge, tamper and pin cases, dashboard read path, runbook and open-items record
+
+**UI hint**: yes
+
+### Phase 9: Optional Controlled Live Proof
+**Goal**: If separately authorized, one live scenario exercises the reduced operator-run nomination path built by Phase 08.2 (one comment bound into a grant, admission, per-action re-check, dashboard view; no controller claim or pause protection) on the real target; otherwise the result is recorded accurately as not run.
+**Depends on**: Phase 08.2
+**Execution gate (B)**: Separate exact approval defining the target, identities, models, permissions, usage bound, triggers, and permitted effects. Phase 8 or earlier grants do not carry over.
+**Requirements**: None — live evidence supplements the Phase 8 acceptance and does not replace it.
+**Success Criteria** (what must be TRUE):
+  1. Every live scenario reports PASS, FAIL, SKIP, or UNKNOWN; skipped or ambiguous outcomes are never reported as passes.
+  2. Without a Gate B, or with any unmet prerequisite, the scenario is recorded BLOCKED, SKIP, or UNKNOWN.
+  3. No hosted parity (HOST-01) or cross-host guarantee is claimed.
+  4. No scenario expects behavior that the live path does not have: webhook or scheduled delivery, delivery authentication, queued processing, controller claim, pause, resume or recovery protection, per-effect permission checks, or cross-host behavior.
+**Plans**: 0/0 — not yet planned
+
 ## Progress
 
 **Execution Order:**
@@ -167,3 +287,8 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 4. Design & Readiness | 4/4 | Verified complete (10/10 must-haves); HOST-01/HOST-02 remain blocked pending evidence | 2026-12-23 |
 | 5. Offline Fixture Slice | 2/2 | Offline verification passed (6/6); UAT accepted (6/6). Legacy regression remains UNKNOWN/unrun and deferred to Phase 06; no live acceptance. | 2026-12-23 |
 | 6. Optional Controlled Live Proof | 2/2 | Passed (qualified) 2026-12-28: one operator-nominated live attempt (issue 31, same-Mac runner, hooks intact) completed PASS and was independently re-reviewed; verification `passed` (5/5, truth 3 qualified). HOST-01, HOST-02 and INTAKE-01 remain unaccepted | 2026-12-28 |
+| 7. Design & Readiness (v0.3) | 3/3 | Complete: design documents written and independently reviewed; P-01 to P-07 accepted by the maintainer, P-08 open; no product code, no gate granted | 2026-12-28 |
+| 8. Offline Intake and Controller-Safety Slice (v0.3) | 8/8 | Executed with open items 2026-12-28 (not verified): 809 tests OK (661 baseline + 148 Phase 8), legacy tests byte-identical, two independent reviews returned REVISE, 19 open items in 08-OPEN-ITEMS.md; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
+| 08.1. Nomination Lifecycle and Controller-Safety Gap Closure (v0.3) | 3/3 | Executed, not verified (2026-12-29, offline against fakes): 827 tests OK; see the "Phase 08.1 status" section of 08-OPEN-ITEMS.md; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
+| 08.2. Operator-Run Nomination Path and Dashboard View (v0.3) | 2/2 | Executed, not verified (reduced slice, 2026-12-29, offline against fakes): 854 tests OK, legacy tests byte-identical; code review shallow (08.2-REVIEW.md); runbook not executed live; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
+| 9. Optional Controlled Live Proof (v0.3) | 0/0 | Run 2026-12-29 (09-RUN.md): attempt 1 BLOCKED by an operator setup error; attempt 2 COMPLETE, PASS for the reduced operator-run path. Refusal cases not exercised live; INTAKE-01 and HOST-02 remain unmet | 2026-12-29 |

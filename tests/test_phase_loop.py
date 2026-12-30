@@ -17,50 +17,6 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 LOOP = runpy.run_path(str(ROOT / "scripts" / "factory-loop.py"))
-HOOK = runpy.run_path(str(ROOT / ".github" / "hooks" / "agent-stop.py"))
-
-
-class StopHookTests(unittest.TestCase):
-    def invoke(self, event, result=0):
-        output = io.StringIO()
-        errors = io.StringIO()
-        with patch("sys.stdin", io.StringIO(event)), patch("sys.stdout", output), \
-                patch("sys.stderr", errors), \
-                patch.object(HOOK["subprocess"], "run",
-                             return_value=SimpleNamespace(returncode=result)) as run:
-            status = HOOK["main"]()
-        return status, output.getvalue(), errors.getvalue(), run
-
-    def test_initial_failure_blocks_once_without_output_leak(self):
-        status, output, _, run = self.invoke('{"stop_hook_active": false}', 1)
-        self.assertEqual(status, 0)
-        self.assertEqual(json.loads(output)["decision"], "block")
-        self.assertIn("checks failed", json.loads(output)["reason"])
-        self.assertEqual(run.call_count, 1)
-        self.assertEqual(run.call_args.kwargs["env"]["FACTORY_PYTHON"], sys.executable)
-
-    def test_continuation_does_not_run_checks_or_block_again(self):
-        status, output, _, run = self.invoke('{"stop_hook_active": true}', 1)
-        self.assertEqual((status, json.loads(output)), (0, {}))
-        run.assert_not_called()
-
-    def test_missing_active_flag_is_not_assumed_false(self):
-        status, _, error, run = self.invoke("{}")
-        self.assertEqual(status, 2)
-        self.assertEqual(error.strip(), "agent-stop: invalid event")
-        run.assert_not_called()
-
-    def test_check_timeout_gives_fixed_feedback(self):
-        output = io.StringIO()
-        timeout = HOOK["subprocess"].TimeoutExpired(["bash"], 1, output=b"fabricated-secret")
-        with patch("sys.stdin", io.StringIO('{"stop_hook_active": false}')), \
-                patch("sys.stdout", output), \
-                patch.object(HOOK["subprocess"], "run", side_effect=timeout):
-            self.assertEqual(HOOK["main"](), 0)
-        self.assertEqual(json.loads(output.getvalue())["decision"], "block")
-        self.assertNotIn("fabricated-secret", output.getvalue())
-
-
 class PhaseLoopTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -327,11 +283,19 @@ class PhaseLoopTests(unittest.TestCase):
                 LOOP["run"](self.receipt, 1.0, 15)
         self.assertEqual(calls, ["copilot", "copilot", "bash"])
 
-    def test_hook_config_uses_repo_hook(self):
+    def test_stop_hook_does_not_run_full_suite(self):
         config = json.loads((ROOT / ".github/hooks/hooks.json").read_text())
         self.assertEqual(config["version"], 1)
-        self.assertEqual(config["hooks"]["agentStop"][0]["bash"],
-                         "bash scripts/factory-python.sh .github/hooks/agent-stop.py")
+        self.assertEqual(config["hooks"]["agentStop"], [])
+        self.assertFalse((ROOT / ".github/hooks/agent-stop.py").exists())
+
+    def test_phase_loop_timeout_and_worker_context_are_bounded(self):
+        loop = (ROOT / "scripts/factory-loop.py").read_text()
+        dispatch = (ROOT / "factory/bin/dispatch").read_text()
+        self.assertIn("timeout=900", loop)
+        self.assertIn("ROLE_CONTEXT", loop)
+        self.assertIn("Shared rules for every Factory role", dispatch)
+        self.assertIn("Never invent credentials", loop)
 
     def test_python_launcher_skips_python39(self):
         bindir = self.root / "python-bin"

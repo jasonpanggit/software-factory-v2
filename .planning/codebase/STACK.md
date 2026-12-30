@@ -36,8 +36,8 @@
 - None (no web framework, no application framework). The "application" is a set of CLI scripts invoked by an external AI coding agent (GitHub Copilot CLI/App) and by a human operator.
 
 **Testing:**
-- Python `unittest` (stdlib), run via `python3 -m unittest discover -s tests -v` — see `factory/checks.sh`
-- Single test file: `tests/test_factory.py`, uses `runpy.run_path` to load `factory/bin/*` scripts into dict namespaces for testing without packaging them as importable modules, plus `unittest.mock.patch`/`Mock` for `gh`/`subprocess` boundaries and real temporary git repos for integration-style checks
+- Python `unittest` (stdlib), run via `PYTHONPATH=tests python3 -B -m unittest discover -s tests -q` or `factory/checks.sh`
+- Many test modules under `tests/test_*.py`, including unit, integration-style and nominated-runner coverage; `tests/test_factory.py` remains an important legacy suite but is not the only test file
 
 **Build/Dev:**
 - None. No bundler, transpiler, or build step. `factory/bin/*` scripts are run directly as executables (`#!/usr/bin/env python3` shebangs).

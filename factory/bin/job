@@ -52,9 +52,10 @@ from _proof import check_status, evidence_digest, usage_summary
 from _proof_cli import reported_credits
 from _worktree import (FAILURE_MARKER, FAILURE_MARKER_CONTENT, WorktreeError, commit_candidate,
                        snapshot_worktree, worktree_contents)
-from _validation_state import (PreDispatchRefused, ValidationError, open_directory, protected_capacity_subjects,
-                               require_unprotected_effect, require_unprotected_worktree, require_unretired_record,
-                               retired_issue_numbers, retired_job_numbers)
+from _validation_state import (MAX_RUN_BYTES, PreDispatchRefused, ValidationError, open_directory,
+                               protected_capacity_subjects, read_regular, require_unprotected_effect,
+                               require_unprotected_worktree, require_unretired_record, retired_issue_numbers,
+                               retired_job_numbers)
 
 REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
@@ -284,6 +285,31 @@ def save_durable(job, operation):
             os.close(directory)
     except (OSError, NotImplementedError) as exc:
         raise Refused(f"cannot persist operation {operation}; inspect before recovery") from exc
+    if job.get("stage") in {"merged", "rejected"}:
+        settle_nomination(job)  # only after the verified durable write above
+
+
+def settle_nomination(job):
+    """Start retention for a nomination-bound job that is confirmed terminal. Never raises Exception: a
+    missed mark is made by the store's sweep at a later admission. A job without the marker does nothing."""
+    if "nomination" not in job or job.get("stage") not in TERMINAL:
+        return
+    try:
+        from _nomination_store import gate_store
+        store = gate_store()
+        if _creation_lock is not None:
+            store.mark_job_terminal(job["id"], creation_lock=_creation_lock)
+            return
+        # Not acquire_creation_lock(): it refuses while a job lock is held. A non-blocking attempt
+        # cannot deadlock.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(FACTORY / ".creation.lock", flags, 0o666), "a") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise OSError("creation lock is not a regular file")
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            store.mark_job_terminal(job["id"], creation_lock=handle)
+    except Exception:
+        print("job: nomination retention start is deferred to the next admission", file=sys.stderr)
 
 
 def save_intent(job):
@@ -944,8 +970,95 @@ def creation_issue(number, nominated):
     return issue
 
 
+def blocks_new_nomination(job):
+    """True unless this job is finished AND nomination-bound, so a later nomination for its issue may create
+    another job. A finished job without the marker still blocks (MD-1), and so does a cancellation that is
+    not acknowledged, and a terminal state that cannot be confirmed durable. Decided from the job's own files:
+    a pruned nomination record must not block forever."""
+    marker = job.get("nomination")
+    if not (job.get("stage") in TERMINAL and isinstance(marker, dict) and set(marker) == {"key", "digest"}):
+        return True
+    from _nomination_store import read_durable_job  # marked jobs only; legacy jobs never reach this
+    try:
+        if read_durable_job(JOBS, job["id"]) != job:
+            return True
+        return job["stage"] == "cancelled" and publication(JOBS, job)["effect"] != "cancelled"
+    except (ValidationError, OSError, ValueError, KeyError, TypeError):
+        return True
+
+
+def nomination_gate(nomination, number, action):
+    """Phase 8 nomination gate. Runs under the creation lock, before the
+    existing-job refusal. The store comes from the persisting _nomination_store
+    module (this script is re-executed on every call, so it keeps no state);
+    job-namespace dependencies are passed as call arguments. `action` is the intake
+    action id, recorded with an admitted record so its recovery can find it."""
+    from _nomination_store import NominationRefused, NominationStoreError, gate_store
+    require(getattr(nomination, "issue", None) == int(number),
+            "the nomination does not match the requested issue")
+
+    def active_jobs(issue):
+        return [job["id"] for job in all_jobs() if job.get("issue") == issue and blocks_new_nomination(job)]
+
+    def capacity():
+        try:
+            require_slot(None)
+        except Refused as exc:
+            if str(exc).startswith("concurrency "):
+                return True
+            raise
+        return False
+
+    from _controller_claim import require_held  # nomination branch only; legacy jobs never import it
+    try:
+        token = getattr(nomination, "pass_token", None)
+        if token is not None:
+            # A queued nomination is promoted only by the claim-holder pass: the store accepts the token
+            # read from the Nomination object solely against the nonce _nomination_queue registered.
+            return gate_store().promote_queued(nomination, creation_lock=_creation_lock,
+                                               active_jobs=active_jobs, capacity=capacity,
+                                               claim_check=require_held, configured_concurrency=CONCURRENCY,
+                                               action=action)
+        return gate_store().admit(nomination, creation_lock=_creation_lock,
+                                  active_jobs=active_jobs, capacity=capacity,
+                                  claim_check=require_held, configured_concurrency=CONCURRENCY, action=action)
+    except NominationRefused as exc:
+        raise Refused(f"nomination refused: {exc.category}") from None
+    except NominationStoreError as exc:
+        raise Refused(f"nomination store refused: {exc}") from None
+
+
+def settle_refused_admission(number, action):
+    """Close the record of a creation refused before publication, so a new comment can be admitted (O-20).
+    If that fails, raise instead of reporting a refusal: the run stays unconfirmed and admission recovery
+    can still settle the record."""
+    from _nomination_store import NominationStoreError, gate_store
+    try:
+        gate_store().reconcile(creation_lock=_creation_lock, issue=int(number), action=action)
+    except (NominationStoreError, ValidationError, OSError) as exc:
+        raise ValidationError("nomination record could not be settled; recover the admission") from exc
+
+
+def nomination_bind(nomination, job_id):
+    """Bind the job id before staging; return the job.json marker."""
+    from _nomination_store import NominationStoreError, gate_store
+    try:
+        gate_store().bind_job(nomination.key, job_id, creation_lock=_creation_lock)
+    except NominationStoreError as exc:
+        raise Refused(f"nomination store refused: {exc}") from None
+    return {"key": nomination.key, "digest": nomination.digest}
+
+
+def nomination_published(nomination):
+    from _nomination_store import gate_store
+    gate_store().mark_published(nomination.key, creation_lock=_creation_lock)
+
+
 def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_login=None,
-               expected_policy=None, expected_issue_digest=None, expected_job_id=None, admission=None):
+               expected_policy=None, expected_issue_digest=None, expected_job_id=None, admission=None,
+               *, nomination=None):
+    if nomination is not None and admission is None:
+        raise Refused("a nomination is admitted only through the intake admission path")
     if admission is not None:
         run, action, grant = active_action(REPO, {"create"})
         require(admission == (identity(run, action), accepted_intake(grant))
@@ -982,11 +1095,19 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
             raise Refused(message)
         die(message)
 
+    admitted = False  # true once the Phase 8 gate has admitted this creation's nomination
     try:
         acquire_creation_lock()
+        if nomination is not None:
+            disposition = nomination_gate(nomination, number, admission[0]["action"])
+            if disposition != "ADMITTED":
+                return disposition
+            admitted = True
         existing = [j for j in all_jobs() if j["issue"] == int(number)]
+        # A nomination may also create a job when every job of the issue is finished and nomination-bound.
         if existing and not (nominated and retry_of and len(existing) == 1
-                             and existing[0]["id"] == retry_of):
+                             and existing[0]["id"] == retry_of) \
+                and not (nomination is not None and not any(map(blocks_new_nomination, existing))):
             unavailable(f"issue #{number} already has job {existing[0]['id']} ({existing[0]['stage']})")
         try:
             entries = list(JOBS.iterdir()) if JOBS.exists() else []
@@ -999,6 +1120,8 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
         except Refused as exc:
             unavailable(str(exc))
     except Refused as exc:
+        if admitted:
+            settle_refused_admission(number, admission[0]["action"])
         if admission is not None:
             raise PreDispatchRefused(str(exc)) from exc
         raise
@@ -1028,16 +1151,39 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
         job["admission"] = {"identity": expected, "effect": "not-started", "reason": None, "started_by": None}
         job["intake"] = {key: acceptance[key] for key in ("decision", "risk", "surfaces")}
         job["intake"].update(source="maintainer", reference=acceptance["reference"])
+        if "nomination" in grant:
+            from _nominated_grant import nomination_provenance  # nomination path only
+
+            # Part of the intent's initial binding, so publication() refuses a later change.
+            job["intake"]["provenance"] = nomination_provenance(grant["nomination"])
         job["updated"] = now()
+        if nomination is not None:
+            try:
+                job["nomination"] = nomination_bind(nomination, job_id)
+            except Refused as exc:
+                settle_refused_admission(number, admission[0]["action"])
+                raise PreDispatchRefused(str(exc)) from exc
         intake = (f"DECISION: ACCEPT\nRISK: {acceptance['risk']}\n"
                   f"SURFACES: {', '.join(acceptance['surfaces'])}\n\n"
                   f"Accepted by the maintainer at nomination ({acceptance['reference']}). "
                   "No intake model was launched.\n")
         with open_directory(FACTORY) as directory:
             os.fsync(directory)
+        if "nomination" in grant:
+            from _nominated_ledger import claim  # nomination path only
+
+            # The last step that can refuse: once publish() starts, the outcome may be uncertain.
+            try:
+                claim(REPO, grant["nomination"], run["id"], job_id)
+            except ValidationError as exc:
+                if admitted:
+                    settle_refused_admission(number, admission[0]["action"])
+                raise PreDispatchRefused(str(exc)) from exc
         publish(JOBS, expected, {"job.json": (json.dumps(job, indent=2) + "\n").encode(),
                                 "issue.md": issue_markdown(issue, operator_login).encode(),
                                 "intake.md": intake.encode()})
+        if nomination is not None:
+            nomination_published(nomination)
         return job_id
     job_dir(job_id).mkdir()
     write_issue_md(job, issue, operator_login)
@@ -1055,12 +1201,43 @@ def close_intake_locks():
         _creation_lock = None
 
 
+def read_job_record(folder):
+    """The job.json object in `folder`, read with no symlink following and a size bound, or None when
+    there is no readable one."""
+    try:
+        with open_directory(folder) as directory:
+            job = json.loads(read_regular(directory, "job.json", MAX_RUN_BYTES))
+    except (OSError, ValueError, ValidationError):
+        return None
+    return job if isinstance(job, dict) else None
+
+
+def reconcile_interrupted_nomination(expected):
+    """Settle the nomination record of an interrupted intake, under the creation lock and before recover()
+    (which raises when the intent is missing). Only the record bound to this intake action is settled; a store
+    without one is left untouched. A job without the marker never reaches the store; a marked job is refused
+    unless the store can settle it. With no readable job.json the intake may be a legacy one, so no store
+    error reaches it."""
+    job = read_job_record(job_dir(expected["job"]))
+    if job is None:
+        job = read_job_record(JOBS / (STAGE_PREFIX + expected["action"]))
+    if job is not None and "nomination" not in job:
+        return
+    from _nomination_store import NominationStoreError, gate_store
+    try:
+        gate_store().reconcile(creation_lock=_creation_lock, issue=expected["issue"], action=expected["action"])
+    except (NominationStoreError, ValidationError, OSError) as exc:
+        if job is not None:
+            raise Refused("nomination record cannot be reconciled; inspect before recovery") from exc
+
+
 def recover_intake(expected):
     acquire_creation_lock()
     if os.path.lexists(job_dir(expected["job"])):
         require((job_dir(expected["job"]) / "job.json").is_file(),
                 "intake publication destination is incomplete")
         load(expected["job"])
+    reconcile_interrupted_nomination(expected)
     if not recover(JOBS, expected):
         return False
     job = load(expected["job"])
@@ -1096,6 +1273,7 @@ def cancel_intake(expected, reason):
         job.update(stage="cancelled", ended=now())
         save_durable(job, "intake cancellation")
     acknowledge_cancel(JOBS, job)
+    settle_nomination(job)  # only an acknowledged cancellation is final
 
 
 def cmd_queue():
@@ -1451,6 +1629,7 @@ def cmd_inject_sandbox_failure(job, approval_path):
 
 
 def cmd_publish(job, approval_path):
+    from _effect_checkpoint import bind_digest, effect_checkpoint  # per-effect checkpoint (DR-04)
     require(job.get("pipeline") == "nominated" and job["stage"] == "build",
             "publish requires a nominated job in the build stage")
     candidate = job.get("candidate") or {}
@@ -1502,6 +1681,9 @@ def cmd_publish(job, approval_path):
         require(not remote_branch, "the branch already exists on origin; inspect it before proceeding")
     body = job_dir(job["id"]) / "publication-body.md"
     body.write_text(f"Closes #{job['issue']}\n\nSee the factory build report for details.\n")
+    push_digest = bind_digest("push", job["id"], {"head": candidate["head"], "branch": job["branch"],
+                                                   "repository": repository})
+    effect_checkpoint(job, "push", push_digest, "before")
     candidate["publication"] = "push-started"
     save_intent(job)
     git(job, "push", "origin", f"{candidate['head']}:refs/heads/{job['branch']}")
@@ -1509,7 +1691,11 @@ def cmd_publish(job, approval_path):
                     f"refs/heads/{job['branch']}").stdout.split()
     require(len(published) == 2 and published[0] == candidate["head"],
             "pushed candidate head is unconfirmed; inspect before recovery")
+    effect_checkpoint(job, "push", push_digest, "confirm")
     if not previous_head:
+        pr_digest = bind_digest("pr_create", job["id"], {"head": candidate["head"], "branch": job["branch"],
+                                                          "base": BASE, "repository": repository})
+        effect_checkpoint(job, "pr_create", pr_digest, "before")
         candidate["publication"] = "pr-started"
         save_intent(job)
         gh("pr", "create", "--repo", repository, "--draft", "--base", BASE, "--head", job["branch"],
@@ -1520,6 +1706,8 @@ def cmd_publish(job, approval_path):
             and prs[0]["headRefOid"] == candidate["head"]
             and prs[0]["baseRefName"] == BASE and prs[0]["isCrossRepository"] is False,
             "PR creation is unconfirmed or the PR head/base differs; inspect before recovery")
+    if not previous_head:
+        effect_checkpoint(job, "pr_create", pr_digest, "confirm")
     job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
     candidate["publication"] = "confirmed"
     save_confirmation(job)
@@ -1527,6 +1715,7 @@ def cmd_publish(job, approval_path):
 
 
 def cmd_merge_nominated(job, approval_path):
+    from _effect_checkpoint import bind_digest, effect_checkpoint  # per-effect checkpoint (DR-04)
     require(job.get("pipeline") == "nominated" and job["stage"] == "approve",
             "nominated merge requires a job in the approval stage")
     candidate = job.get("candidate") or {}
@@ -1573,9 +1762,16 @@ def cmd_merge_nominated(job, approval_path):
     save_intent(job)
     pr = gh_json("pr", "view", str(job["pr"]), "--repo", repository, "--json", "isDraft")
     if pr["isDraft"]:
+        ready_digest = bind_digest("pr_ready", job["id"], {"pr": job["pr"], "head": candidate["head"],
+                                                            "repository": repository})
+        effect_checkpoint(job, "pr_ready", ready_digest, "before")
         gh("pr", "ready", str(job["pr"]), "--repo", repository)
+        effect_checkpoint(job, "pr_ready", ready_digest, "confirm")
     verify_previous_retry(job)
     check_nominated_remote(job)
+    merge_digest = bind_digest("merge", job["id"], {"pr": job["pr"], "head": candidate["head"],
+                                                     "repository": repository, "method": CONFIG["merge_method"]})
+    effect_checkpoint(job, "merge", merge_digest, "before")
     candidate["merge"] = "started"
     if "action_id" in approval:
         candidate["merge_intent"] = evidence_digest(approval)
@@ -1587,6 +1783,7 @@ def cmd_merge_nominated(job, approval_path):
     require(result["state"] == "MERGED" and result["headRefOid"] == candidate["head"]
             and result["baseRefName"] == BASE,
             "GitHub did not confirm the intended merge; inspect before recovery")
+    effect_checkpoint(job, "merge", merge_digest, "confirm")
     candidate["merge"] = "confirmed"
     if "action_id" in approval:
         candidate["merge_acknowledgement"] = evidence_digest(approval)

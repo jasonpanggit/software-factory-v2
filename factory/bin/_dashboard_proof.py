@@ -41,6 +41,33 @@ def dashboard_asset():
         return read_regular(fd, DASHBOARD.name, MAX_SOURCE)
 
 
+def _nominator(run, block, intake):
+    """What the view may say about a bound nomination, and the provenance it may keep.
+
+    "matched" means only that the job record captured in this snapshot equals the block stored in run
+    state at init: the view reads no grant file and no GitHub."""
+    from _nominated_grant import LOGIN, nomination_provenance  # nomination path only
+
+    view = {"pause_protection": "unavailable"}
+    provenance = (intake.get("provenance")
+                  if isinstance(intake, dict) and intake.get("source") == "maintainer" else None)
+    try:
+        bound = nomination_provenance(block)
+    except (KeyError, TypeError):
+        return {**view, "admission_record": "differs"}, None
+    if not (all(positive(bound[key]) for key in
+                ("repository_id", "issue", "comment_id", "author_id", "created_at"))
+            and matches(LOGIN, bound["author_login"]) and matches(REPO, run.get("repository"))
+            and isinstance(provenance, dict)
+            and json.dumps(provenance, sort_keys=True) == json.dumps(bound, sort_keys=True)):
+        return {**view, "admission_record": "differs"}, None
+    url = (f"https://github.com/{run['repository']}/issues/{bound['issue']}"
+           f"#issuecomment-{bound['comment_id']}")
+    return {**view, "admission_record": "matched", "actor_id": bound["author_id"],
+            "actor_login": bound["author_login"], "comment_id": bound["comment_id"],
+            "comment_url": url}, bound
+
+
 def _safe_job(source, run, job_id):
     if not isinstance(source, dict) or (source.get("id"), source.get("pipeline")) != (
             job_id, "nominated"):
@@ -62,6 +89,11 @@ def _safe_job(source, run, job_id):
         effect = admission.get("effect") if isinstance(admission, dict) else None
         if effect in ("not-started", "started", "cancelled"):
             fields["admission"] = {"effect": effect}
+    block = (run.get("grant") or {}).get("nomination")
+    if block is not None:
+        fields["nominator"], provenance = _nominator(run, block, intake)
+        if provenance is not None:
+            fields["intake"]["provenance"] = provenance
     for key, route in (("issue", "issues"), ("pr", "pull")):
         if positive(source.get(key)):
             fields[key] = source[key]
@@ -73,8 +105,9 @@ def _safe_job(source, run, job_id):
         fields["candidate"] = {}
         if matches(HEAD, candidate.get("head")):
             fields["candidate"]["head"] = candidate["head"]
-        for key, allowed in (("publication", ("confirmed",)),
-                             ("merge", ("confirmed", "not attempted"))):
+        # In-progress values are kept: dropping one hides an interrupted push or merge.
+        for key, allowed in (("publication", ("not-started", "push-started", "pr-started", "confirmed")),
+                             ("merge", ("ready-started", "started", "confirmed", "not attempted"))):
             if candidate.get(key) in allowed:
                 fields["candidate"][key] = candidate[key]
     reviews = source.get("reviews")
@@ -162,6 +195,10 @@ def _route_bytes(run, record):
         snapshot = record["ui_snapshot"]
         checkpoint = record["checkpoint"]
         require(checkpoint in checkpoints_for(run), "invalid dashboard checkpoint")
+    elif (run.get("mode") == ORDINARY and (run.get("grant") or {}).get("nomination")
+          and run["scenarios"][ORDINARY].get("job")):
+        # A nominated job is shown before any checkpoint, from a capture of its record now.
+        snapshot, checkpoint = capture_ui_snapshot(run["checkout"], run, "none"), "none"
     else:
         snapshot, checkpoint = {"job_ids": [], "jobs": {}}, "none"
     ids = snapshot["job_ids"]
