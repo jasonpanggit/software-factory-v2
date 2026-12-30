@@ -42,6 +42,7 @@ import stat
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
@@ -2022,6 +2023,289 @@ def cmd_summary(args):
         if operation:
             print(f"{job['id']}: {operation} outcome unconfirmed (in progress or interrupted); do not retry")
     print("Per-job billing unavailable; use Copilot /usage and GitHub billing.")
+
+
+# ---- the controller session (Phase 11, D-01 to D-04, D-06) -------------------
+# main() does not dispatch these commands yet.
+
+CONTROLLER_ROLES = ("intake", "spec-writer", "builder", "reviewer-code", "reviewer-security", "reviewer-ux",
+                    "reviewer-ui", "approver", "github-write")
+
+
+def epoch_seconds():
+    return int(datetime.now(timezone.utc).timestamp())
+
+
+def controller_home():
+    """HOME from the environment only, never from the account database."""
+    home = os.environ.get("HOME")
+    require(home and os.path.isabs(home), "controller commands need HOME")
+    return home
+
+
+@contextmanager
+def controller_refusals():
+    from _controller_claim import ClaimError
+    from _safety_state import StateError
+
+    try:
+        yield
+    except (ClaimError, StateError, ValidationError) as exc:
+        raise Refused(str(exc)) from None
+
+
+@contextmanager
+def controller_state():
+    """(home, state root, target, genesis id) of valid safety state, held under the shared state lock so that
+    no reset runs beside the caller. A HOME without state is refused before the lock and gets no lock file."""
+    from _safety_state import locked, read_record, require_state, state_directory
+    from _state_genesis import verify
+
+    home = controller_home()
+    with controller_refusals():
+        read_record(home=home)  # creates nothing
+        with locked(exclusive=False, home=home):
+            record = read_record(home=home)
+            require_state(REPO, record["repository_id"], verify_genesis=verify, home=home)
+            target = {"repository_id": record["repository_id"], "repository": record["repository"]}
+            yield home, state_directory(home=home), target, record["genesis_id"]
+
+
+def print_session_token(token):
+    print(f"prefix every factory command of this session with FACTORY_CONTROLLER={token}")
+
+
+def unconfirmed_write(job):
+    """Whether `job` records a write that is still intended. Writes that cannot be read count."""
+    writes = job.get("writes", [])
+    return not isinstance(writes, list) or any(
+        not isinstance(entry, dict) or entry.get("state") == "intended" for entry in writes)
+
+
+def unfinished_jobs(checkout):
+    """Read only: what is unfinished or unconfirmed among the jobs of `checkout` (D-04). Whatever cannot be read
+    counts. An intake staging folder alone does not: a pending attempt is a hold, a closed one keeps its folder
+    for good, and a folder without an intent can never be published."""
+    jobs = Path(checkout) / "factory" / "jobs"
+    try:
+        if not stat.S_ISDIR(os.lstat(jobs).st_mode):
+            return ["factory/jobs cannot be read"]
+        paths = sorted(jobs.iterdir())
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return ["factory/jobs cannot be read"]
+    found, records = [], {}
+    for path in paths:
+        name = path.name
+        if name.startswith(("proof-", ".")):
+            continue
+        numbered = job_number(name) is not None
+        try:
+            mode = os.lstat(path).st_mode
+            if stat.S_ISDIR(mode) and not numbered:
+                os.lstat(path / "job.json")  # a folder without a record is not a job
+        except FileNotFoundError:
+            continue
+        except OSError:
+            found.append(name)
+            continue
+        if not stat.S_ISDIR(mode):
+            if numbered or stat.S_ISLNK(mode):
+                found.append(name)
+            continue
+        job = read_job_record(path)
+        if job is None or job.get("id") != name:
+            found.append(name)
+            continue
+        records[name] = job
+        stage = job.get("stage")
+        if stage != "abandoned" and (not isinstance(stage, str) or stage not in TERMINAL or unconfirmed_write(job)
+                                     or unconfirmed_operation(job)):
+            found.append(name)
+    try:
+        pending = holds(jobs, records)
+    except Exception:  # an intake state that cannot be read is not "no unfinished work"
+        found.append("intake state cannot be read")
+    else:
+        found.extend(target["job"] for target in pending if target["job"] not in found)
+    return found
+
+
+def require_previous_checkout(recorded, override, target):
+    """D-04: refuse unless the claim may leave the checkout it records. Nothing is consumed: the override
+    approval is returned when it is what allows the move, else None."""
+    from _safety_state import read_approval
+
+    if recorded is None or recorded == str(REPO):
+        return None
+    try:
+        present = stat.S_ISREG(os.stat(os.path.join(recorded, "factory", "bin", "job")).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        present = False
+    except OSError:
+        raise Refused(f"previous checkout {recorded} cannot be inspected") from None
+    if present:
+        found = unfinished_jobs(recorded)
+        require(not found, f"previous checkout {recorded} has unfinished or unconfirmed work: {', '.join(found)}")
+        return None
+    require(override is not None,
+            f"previous checkout {recorded} is gone; a claim-override approval naming it is needed")
+    approval = read_approval(override, REPO, action="claim-override", extra_keys=("checkout",))
+    require(approval["repository_id"] == target["repository_id"] and approval["repository"] == target["repository"],
+            "claim-override approval names another repository")
+    require(approval["checkout"] == recorded, "claim-override approval names another checkout")
+    return approval
+
+
+def cmd_controller_init():
+    """Create the ownership record of this account's target, once."""
+    from _controller_claim import create_session_record
+    from _safety_state import write_event
+
+    with controller_state() as (home, state_root, target, genesis_id):
+        create_session_record(state_root, target, genesis_id=genesis_id)
+        write_event(home, {"kind": "controller-init", "at": epoch_seconds(), **target})
+    print(f"controller record created for {target['repository']}")
+
+
+def print_controller_status(home, record):
+    from _controller_claim import ClaimError, barrier_report, claim_recorded, session_record
+    from _safety_state import StateError, state_directory, unfinished_actions
+
+    def show(name, value):
+        print(f"{name}: {json.dumps(value)}")
+
+    state_root = state_directory(home=home)
+    target = {"repository_id": record["repository_id"], "repository": record["repository"]}
+    show("repository_id", target["repository_id"])
+    show("repository", target["repository"])
+    report = barrier_report(state_root)
+    if report["barrier"]:
+        print(f"barrier: {report['barrier']}")
+    if report["barrier"] == "mode 0":
+        print("open it with: factory/bin/job controller-takeover (no approval; nothing is removed or taken over)")
+    else:
+        try:
+            claim = session_record(state_root, target)
+        except ClaimError as error:
+            if error.category == "not initialized" and not claim_recorded(state_root):
+                print("claim: not initialized; run factory/bin/job controller-init")
+            else:
+                print(f"claim: {error.category}; only the approved state reset recovers it")
+        else:
+            released = claim["epoch"] == 0 or claim.get("released_at") is not None
+            show("replaces", None if released else claim["controller_id"])
+            show("checkout", claim.get("checkout"))
+            show("epoch", claim["epoch"])
+            pause = report["record"]
+            if pause == "unreadable":
+                print("pause: unreadable record; only the approved state reset recovers it")
+            else:
+                pause = pause or {}
+                show("generation", pause.get("generation"))
+                show("kinds", pause.get("kinds", []))
+                show("jobs", pause.get("jobs", []))
+    try:
+        actions = unfinished_actions(home)
+    except StateError:
+        print("unfinished_actions: unreadable")
+    else:
+        show("unfinished_actions", [{key: item.get(key) for key in ("name", "action", "subject", "reason", "at")}
+                                    for item in actions])
+
+
+def cmd_controller_status():
+    """Read only, without a token: what an approval needs and what an interrupted operator action left."""
+    from _safety_state import read_record
+
+    home = controller_home()
+    with controller_refusals():
+        print_controller_status(home, read_record(home=home))
+
+
+def cmd_controller_claim(override=None):
+    """Hold the target for a new session and print its token once (D-01, D-04, D-06)."""
+    from _controller_claim import ClaimError, code_digest, new_token, session_digest, start_session
+    from _nominated_runner import require_state_origin
+    from _safety_state import StateError, finish_action, start_action, use_approval, write_event
+
+    with controller_state() as (home, state_root, target, _):
+        require_state_origin(REPO, target["repository"])
+        token = new_token()
+        refusal, started = [], []
+
+        def may_start(claim):
+            """Runs under claim.lock on the record read there."""
+            try:
+                allowed = require_previous_checkout(claim.get("checkout"), override, target)
+                write_event(home, {"kind": "controller-claim", "at": epoch_seconds(), "checkout": str(REPO)})
+                if allowed:
+                    started.append(start_action(home, "claim-override", subject=None, at=epoch_seconds(),
+                                                fields=allowed))
+                    use_approval(override)
+            except (Refused, StateError) as exc:
+                refusal.append(str(exc))
+                return False
+            return True
+
+        try:
+            start_session(state_root, target, session_digest(token), clock=epoch_seconds, checkout=str(REPO),
+                          pins=code_digest(BIN), may_start=may_start)
+        except ClaimError as error:
+            if refusal:
+                raise Refused(refusal[0]) from None
+            if error.category == "transfer not authorized":
+                raise Refused("the target is held by another session; it releases at a clean finish, or "
+                              "job controller-takeover needs the maintainer's approval") from None
+            raise
+        for name in started:
+            finish_action(home, name, at=epoch_seconds())
+    print_session_token(token)
+
+
+def cmd_controller_check(subject=None, role=None):
+    """What the factory skill runs before it spawns an agent or writes to GitHub (D-05)."""
+    from _nominated_runner import controller_command
+
+    require((subject is None and role is None) or (subject is not None and role in CONTROLLER_ROLES),
+            f"controller check takes a job and a role together; the role is one of {', '.join(CONTROLLER_ROLES)}")
+    with controller_refusals():
+        with controller_command(REPO, command="controller-check", environment=os.environ,
+                                verify_origin=True) as lease:
+            if subject is not None:
+                job = resolve(subject)
+                lease.require_job(job, command="controller-check", role=role)
+                require_confirmed_outcome(job)
+                require(not unconfirmed_write(job), "a write outcome is unconfirmed; inspect before recovery")
+    print("controller check: ok")
+
+
+def cmd_controller_release():
+    """Give the target up at a clean finish (D-03). The record keeps its checkout."""
+    from _controller_claim import release_session
+    from _nominated_runner import controller_command
+    from _safety_state import finish_action, start_action
+
+    with controller_refusals():
+        with controller_command(REPO, command="controller-release", environment=os.environ) as lease:
+            jobs = all_jobs()
+            live = [job for job in jobs if job.get("stage") != "abandoned"]
+            busy = [job["id"] for job in running(live)]
+            require(not busy, f"release refused; jobs hold a slot: {', '.join(busy)}")
+            pending = [target["job"] for target in holds(JOBS, {job["id"]: job for job in jobs})]
+            require(not pending, f"release refused; intake is pending: {', '.join(pending)}")
+            unsettled = [job["id"] for job in live
+                         if unconfirmed_write(job) or unconfirmed_operation(job)
+                         or job["stage"] not in TERMINAL and "resume_check" in job
+                         and not (isinstance(job["resume_check"], dict) and job["resume_check"].get("passed") is True)]
+            require(not unsettled, f"release refused; unconfirmed work: {', '.join(unsettled)}")
+            started = start_action(lease.home, "controller-release", subject=None, at=epoch_seconds(),
+                                   fields={"reason": "clean finish"})
+            target = {key: lease.record[key] for key in ("repository_id", "repository")}
+            release_session(lease.state_root, target, lease.claim["controller_id"], clock=epoch_seconds)
+            finish_action(lease.home, started, at=epoch_seconds())
+    print("controller released")
 
 
 def main(argv):

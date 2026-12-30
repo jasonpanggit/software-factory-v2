@@ -1092,6 +1092,24 @@ def shared_pause_record(state_root):
         return "unreadable"
 
 
+def barrier_report(state_root):
+    """What `job controller-status` shows, read only: {"barrier": None, "mode 0", "marker" or "pending report",
+    "record": the validated pause record, None, or "unreadable"}. Unlike the readers that decide anything, it
+    reads the record also behind a marker or a pending report, because an approved clear names its generation."""
+    if _is_closed_directory(state_root):
+        return {"barrier": "mode 0", "record": "unreadable"}
+    barrier = "marker" if os.path.lexists(Path(os.path.abspath(state_root)) / BARRIER_MARKER) else None
+    try:
+        with _Directory(state_root) as directory:
+            if barrier is None and any(name.startswith(PENDING_PREFIX) and name.endswith(PENDING_SUFFIX)
+                                       for name in os.listdir(directory)):
+                barrier = "pending report"
+            record = _read_shared_pause(directory)
+    except (ClaimError, OSError):
+        record = "unreadable"
+    return {"barrier": barrier, "record": record}
+
+
 def clear_shared_pause(state_root, may_clear):
     """Clear the shared pause record under `shared-pause.lock`, the lock every report holds while it merges
     (remediation C, C2). Under the lock the record is read with the strict validator, `may_clear(record)` is
