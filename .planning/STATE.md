@@ -5,15 +5,15 @@ milestone_name: Single-Host Intake and Controller Safety
 current_phase: 11
 current_phase_name: Single-Host Controller Safety and Operator Exits
 status: planning
-stopped_at: Phase 11 context gathered
-last_updated: "2026-12-30T08:08:40.002Z"
+stopped_at: Phase 11 planned, awaiting plan review and Gate A
+last_updated: "2026-12-30T15:06:33.437Z"
 last_activity: 2026-12-30
-last_activity_desc: Phase 11 context gathered
-state_head: 637fd6d7f6595ef3abd529406317a36bf802efbb
+last_activity_desc: Phase 11 planned (9 plans); Gate A not granted
+state_head: 0fd18d1996dc232898ffbbf7b171f08947c60846
 progress:
   total_phases: 4
   completed_phases: 1
-  total_plans: 4
+  total_plans: 13
   completed_plans: 4
   percent: 25
 ---
@@ -32,10 +32,10 @@ v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 a
 ## Current Position
 
 Phase: 11 — Single-Host Controller Safety and Operator Exits
-Plan: Not started
-Status: Ready to plan. v0.4 roadmap approved on 2026-12-30 (a receipt of the decision, not proof of identity). The Phase 10 Gate A below is used; no gate is open for Phase 11 and no Gate B is open. Nothing pushed.
-Last activity: 2026-12-30 — Phase 10 complete offline. Full suite 942 tests OK, no skips, temporary HOME. Lock check under the real HOME: PASS (approved once). Security check: 23 of 23 threats closed. Verification passed, 45/45 with one override. Maintainer decision "fix_two_and_close" (two fixes made, barrier crash limit and witness-on-load accepted); the fixes commit `814535f` had no independent code review. HOST-06 is NOT accepted: only nomination admission and the runner re-check stop until Phase 11.
-Next action: plan Phase 11 (`/gsd-plan-phase 11`); its context was gathered on 2026-12-30. Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from this code refuse until that is approved; the branch is not pushed.
+Plan: 9 plans written (11-01 to 11-09); none executed
+Status: Planned, awaiting plan review and Gate A. No Gate A or Gate B is open for Phase 11; the Phase 10 Gate A below is used.
+Last activity: 2026-12-30 — Phase 11 context, research and 9 plans. Three independent plan-check rounds: the third found 0 blockers and 4 warnings; warnings 1, 2 and 4 were then fixed in the plan text, and warning 3 (an exception to ROADMAP criterion 1) goes to the maintainer with Gate A. No test of product code was run for these plans beyond the planner's and checkers' prototypes in temporary copies.
+Next action: independent frontier review of the plans, then ask for Gate A. Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from the merged code refuse until that is approved.
 
 
 ## Phase 10 push and draft PR (authorized 2026-12-30 by the maintainer)
@@ -419,7 +419,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 Last offline verification: 2026-12-30 (Phase 10, 942 tests OK)
 Last session: 2026-12-30T08:08:39.938Z
-Stopped at: Phase 11 context gathered
+Stopped at: Phase 11 planned, awaiting plan review and Gate A
 Evidence: [Phase 10 verification](phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md)
 Resume file: .planning/phases/11-single-host-controller-safety-and-operator-exits/11-CONTEXT.md
 
