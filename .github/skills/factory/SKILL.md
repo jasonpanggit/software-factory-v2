@@ -418,6 +418,21 @@ new feature, ask.
 - Before the first run, require a GitHub-backed git checkout and run
   `factory/bin/doctor --repo`. A folder-only App session cannot run GitHub jobs.
   Do not initialize git, create a remote, or enable auto_merge just to proceed.
+
+### Safety state (nomination runs)
+
+See "Safety state (needed for nomination runs)" in `README.md`.
+
+- Run `factory/bin/job state-setup` or a reset (`--reset`) only after the
+  maintainer approves it in a form.
+- Write the reset approval file only from that answer, immediately before the
+  reset, and delete it if the reset is not run.
+- On `safety state refused`, or `nomination ledger is unavailable`, stop and
+  report the category or message.
+- Never delete or edit state, record, marker or ledger files, never run setup to
+  get past a refusal, and never lower the comment cutoff (by editing the record,
+  changing the clock or calling setup from code) without the maintainer's
+  explicit approval for that.
 - Read/write/edit tool aliases are capability filters, not path isolation.
   Intake writes only intake.md; reviewers only their review file. Execute
   tools in other roles are not a sandbox. Preserve host permissions; never
