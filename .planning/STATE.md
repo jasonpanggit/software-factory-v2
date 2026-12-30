@@ -25,7 +25,7 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-30)
 
 **Core value:** A maintainer can nominate a well-scoped issue and see it carried through implementation, verification, review, and an accurately reported merge outcome.
-**Current focus:** v0.4, design and planning only: single-host intake and controller safety on the path that runs (maintainer scope confirmation, 2026-12-30: option "A"). No Gate A or Gate B is open.
+**Current focus:** v0.4: single-host intake and controller safety on the path that runs (maintainer scope confirmation, 2026-12-30: option "A"). The Phase 10 Gate A is open (below); no Gate B is open.
 
 v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 and HOST-02 were carried forward as unmet. Open items are in `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md` (O-24 is rated a blocker before production use). `.planning/phases/` is kept in place, not archived.
 
