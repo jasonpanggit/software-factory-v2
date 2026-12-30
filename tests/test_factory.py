@@ -17,6 +17,7 @@ import unittest
 import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
+import controller_fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
@@ -92,6 +93,8 @@ class LocalFactoryTests(unittest.TestCase):
         self.ns["operator"] = lambda: "operator"
         self.ns["gh"] = Mock(return_value="")
         self.ns["gh_json"] = Mock()
+        controller_fixtures.github_origin(self.repo, "example/project", push_url=self.origin)
+        controller_fixtures.hold_controller(self, checkout=self.repo, repository="example/project")
 
     def tearDown(self):
         for lock in self.ns["_locks"].values():
