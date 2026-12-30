@@ -10,7 +10,7 @@ The current v0.2 milestone adds a controlled, one-GitHub.com-repository design a
 
 - ✅ **v0.1 — Local Factory Proof** — Phases 1–3 completed; evidence retained below.
 - ✅ **v0.2 — Controlled Multi-Host Proof** — Phases 4–6 completed (Phase 6 passed, qualified). Closed with HOST-01, HOST-02 and INTAKE-01 carried forward as unmet.
-- 🚧 **v0.3 — Durable Intake and Controller Safety** — Phases 7–9 planned; scoped to INTAKE-01 and HOST-02. HOST-01 is deferred. Phase 7 is design only; Phase 8 needs explicit Gate A; Phase 9 is conditional on a separate Gate B.
+- ⚠️ **v0.3 — Durable Intake and Controller Safety** — Phases 7–9 executed; closed 2026-12-30 by the maintainer, **not fully verified**. INTAKE-01 and HOST-02 carried forward as unmet; HOST-01 stays deferred. Open items: `phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md`.
 
 ## v0.1 — Local Factory Proof
 

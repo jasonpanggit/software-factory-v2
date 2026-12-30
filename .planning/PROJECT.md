@@ -50,6 +50,10 @@ A maintainer can nominate a well-scoped issue and see it carried through impleme
 
 ## Current Milestone: v0.3 — Durable Intake and Controller Safety
 
+**Closed 2026-12-30 by the maintainer, not fully verified.** Delivered: an offline Phase 8 slice with open items
+(unwired), the reduced operator-run nomination path with one passing live sandbox run, a dashboard view and local
+replay protection. INTAKE-01 and HOST-02 are carried forward as unmet. No next milestone is defined.
+
 **Goal:** Design and plan a bounded proof of durable maintainer nomination (INTAKE-01) and single-controller safety with external-effect fencing and safe recovery (HOST-02), building on the v0.2 Phase 04 design decisions and the Phase 06 local proof.
 
 **Target features:**
@@ -80,6 +84,7 @@ A maintainer can nominate a well-scoped issue and see it carried through impleme
 | Treat HOST-01 and HOST-02 as blocked requirements until their explicit proof obligations are met. | A state writer or state-ref CAS does not by itself establish a compliant Actions publication path or fence in-flight external effects. | — Accepted baseline |
 | Close v0.2 with HOST-01, HOST-02 and INTAKE-01 carried forward; start v0.3 scoped to INTAKE-01 and HOST-02 and defer HOST-01. | INTAKE-01 and HOST-02 can be designed and proven offline; HOST-01 depends on external prerequisites (Actions publication identity, required-check trigger path) that do not yet exist. | — Accepted (maintainer, 2026-12-28) |
 | Keep Gate A (offline implementation) separate from Gate B (live validation). | Planning approval is not authorization for code changes, model calls, sandbox writes, or GitHub/Actions effects. | — Accepted |
+| Close v0.3 with INTAKE-01 and HOST-02 carried forward as unmet. | The planned phases were executed; the remaining work is new scope and, for cross-host safety, needs a second host. | — Accepted (maintainer, 2026-12-30) |
 
 ## Evolution
 

@@ -20,14 +20,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-21)
 
 **Core value:** A maintainer can nominate a well-scoped issue and see it carried through implementation, verification, review, and an accurately reported merge outcome.
-**Current focus:** v0.3 — Durable Intake and Controller Safety. Phase 7 (design and readiness) is complete (P-01 to P-07 accepted by the maintainer; P-08, the allowlist identity, open). Phase 8 (offline local slice) is executed under Gate A with open items and is NOT verified: 809 tests OK, two independent code reviews returned REVISE, 19 open items are recorded in `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md`. INTAKE-01 and HOST-02 remain unmet. Next: the maintainer decides how to handle the open items and whether to plan Phase 9. No live activity without a separate Gate B.
+**Current focus:** none. v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 and HOST-02 are carried forward as unmet. Open items are in `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md` (O-24 is rated a blocker before production use). No Gate A or Gate B is open. Next: `/gsd-new-milestone` when the maintainer chooses.
 
 ## Current Position
 
-Phase: 8, 8.1 and 8.2 (reduced slice) executed, not verified; Phase 9 not started
-Plan: 8/8 for Phase 8 (plus remediation A, B, C), 3/3 for Phase 8.1, 2/2 for Phase 8.2
-Status: 08.2-01 and 08.2-02 executed offline under Gate A; 08.2 code reviewed (shallow, no blocker named, see 08.2-REVIEW.md), not verified; open items remain in 08-OPEN-ITEMS.md; Gate B not granted
-Last activity: 2026-12-29 — 08.2-02 executed (offline, local commits ec80ef5, 2b30100, ceca255): 854 tests OK, legacy tests byte-identical, no factory code changed, runbook written and NOT executed live, nothing pushed. Two intermittent test failures are unexplained (08.2-02-SUMMARY.md). Later that day the code was pushed, CI passed, and a review was recorded (08.2-REVIEW.md). INTAKE-01 and HOST-02 remain unmet.
+Phase: 7, 8, 8.1, 8.2 (reduced slice) and 9 executed; milestone closed
+Plan: all planned v0.3 plans executed
+Status: closed with gaps; Phase 8 is not verified and no code beyond the closed Gate A grants is authorized
+Last activity: 2026-12-30 — replay protection and the configuration activation committed and pushed (856 tests OK locally, Linux CI passed); v0.3 closed
 Previous activity: 2026-12-29 — Phase 8.1 executed under its own Gate A, then one approved review-fix round (offline, local commits): 835 tests OK, legacy tests byte-identical. The re-check says the three fixes are partial (O-23 to O-25 open; O-24 rated a blocker before production use). INTAKE-01 and HOST-02 remain unmet. Gate B not granted. Draft PR #3 holds the pre-8.1 state; 8.1 commits are not pushed.
 
 ## Gate A — replay protection on the live path (granted 2026-12-30 by the maintainer)

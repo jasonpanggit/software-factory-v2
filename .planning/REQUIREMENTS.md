@@ -160,8 +160,8 @@ phase's verification accepts them; Phase 7 is design only and accepts nothing.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| INTAKE-01 | Phase 8 (offline local slice); Phase 9 optional live evidence | Pending (unmet); Phase 8 can accept only the local slice, and live-only parts (delivery authenticity, permission timing, edit-marker reliability) stay UNKNOWN |
-| HOST-02 | Phase 8 (offline local slice); Phase 9 optional live evidence | Pending (unmet); Phase 8 can accept only the local slice; the cross-host part needs a second host and is not claimable from offline fixtures |
+| INTAKE-01 | Phase 8 (offline local slice); Phases 8.2 and 9 reduced operator-run path | **Carried forward (unmet)** at the v0.3 close, 2026-12-30: one live run of the reduced path and local replay protection; no queued processing, controller claim or per-effect check on the live path |
+| HOST-02 | Phase 8 (offline local slice) | **Carried forward (unmet)** at the v0.3 close, 2026-12-30: offline modules exist and no production path uses them; the cross-host part needs a second host |
 | HOST-01 | Deferred beyond v0.3 | **Deferred (unmet)**; blocked pending an eligible Actions publication identity and the normal required-check trigger path |
 
 **v0.3 coverage:** 3 requirements carried; 2 mapped to v0.3 phases; 1 deferred; 0 unmapped.
