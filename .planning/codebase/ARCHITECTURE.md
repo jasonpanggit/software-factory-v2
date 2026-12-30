@@ -147,7 +147,7 @@
 - Responsibilities: see Component Responsibilities table above
 
 **Toolkit's own self-check:**
-- Location: `factory/checks.sh` → `tests/test_factory.py`
+- Location: `factory/checks.sh` → `tests/test_*.py`
 - Triggers: `bash factory/checks.sh`, or indirectly via `factory/bin/gate` when this repo is (unusually) its own install target
 - Responsibilities: validates config rejection rules and simulated job lifecycle against temporary local git repos with mocked `gh`/`subprocess` calls — no live network or model calls
 
