@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import _controller_claim
 import test_operator_exits as exits  # a module import: its TestCases must not be collected here
 import test_safety_state as safety
+from _nominated_runner import controller_command
 from _validation_state import ValidationError
 
 Interrupted = exits.Interrupted
@@ -100,10 +101,10 @@ class WriteTestCase(exits.OperatorTestCase):
         assert verb == "view", args
         fields = args[args.index("--json") + 1].split(",")
         known = dict(self.hub.pr) if kind == "pr" else self.issue(int(number))
-        if "comments" in fields:
+        if "comments" in fields and number in self.hub.comments:
             known["comments"] = [{"body": body, "author": {"login": "operator"}, "createdAt": "2026-01-01"}
                                  for body in self.hub.comments[number]]
-        if "labels" in fields:
+        if "labels" in fields and number in self.hub.labels:
             known["labels"] = [{"name": name} for name in sorted(self.hub.labels[number])]
         return json.dumps({field: known[field] for field in fields})
 
@@ -437,6 +438,264 @@ class WriteIntentTests(WriteTestCase):
         result = self.ns()["advance"](job, "build")
         self.assertNotIn("writes", result)
         self.assertEqual(result["stage"], "build")
+
+    def test_an_unconfirmed_write_keeps_the_slot_until_it_is_settled_or_abandoned(self):
+        self.interrupted("issue-comment", 1, "body", when="before")
+        self.assertEqual([job["id"] for job in self.ns()["running"]([self.stored()])], ["001-job"])
+        self.create_refused("concurrency 1 reached", 2)
+        self.abandon("001-job")
+        self.assertTrue(self.create(2).startswith("002-"))
+
+
+# ---- the ordinary retry limit (D-11) ------------------------------------------
+
+# A new process: argv: code directory, state root, job id, effect name.
+TAKE = """
+import sys
+code, state_root, job_id, name = sys.argv[1:]
+sys.path.insert(0, code)
+from _retry_budget import OrdinaryRetries, RetryError
+from _validation_state import PreDispatchRefused
+budget = OrdinaryRetries(state_root, retry_limit=2)
+print(budget.used(job_id, name))
+try:
+    budget.take(job_id, name, PreDispatchRefused("not sent"))
+except RetryError as error:
+    print(error.category)
+"""
+
+
+class RetryLimitTests(WriteTestCase):
+    def setUp(self):
+        super().setUp()
+        self.put_job()
+
+    def not_sent(self, text="was not sent"):
+        self.fault(SPAWN, "before")
+        self.refused_write(text, "issue-comment", 1, "body")
+
+    def counts(self):
+        return json.loads((self.state / "retry" / "o-001-job.json").read_text())["retries"]
+
+    def test_the_first_and_second_retry_are_allowed_and_the_third_refused_also_after_a_restart(self):
+        self.not_sent()  # the first send is not a retry
+        self.assertFalse((self.state / "retry").exists())
+        [first] = self.entries()
+        for used in (1, 2):
+            self.not_sent()
+            [(name, count)] = self.counts().items()
+            self.assertEqual(count, used)
+        self.hub.fault = None
+        self.refused_write("retry limit reached", "issue-comment", 1, "body")
+        self.assertEqual(self.entries(), [first])  # one entry, still not sent
+        self.assertEqual(len(self.hub.sent), 3)
+        self.namespaces.clear()  # a new job script, as after a restart
+        self.wrapped.clear()
+        self.refused_write("retry limit reached", "issue-comment", 1, "body")
+        self.assertEqual(len(self.hub.sent), 3)
+        result = subprocess.run([sys.executable, "-B", "-c", TAKE, str(exits.session.CODE), str(self.state),
+                                 "001-job", name], env=self.child_env(None), capture_output=True, text=True,
+                                timeout=60)
+        self.assertEqual(result.stdout.split("\n")[:2], ["2", "retry limit reached"], result.stderr)
+
+    def test_a_retry_sends_the_same_entry(self):
+        self.not_sent()
+        [first] = self.entries()
+        self.write("issue-comment", 1, "body")
+        self.assertEqual(self.entries(), [{**first, "state": "confirmed"}])
+        self.assertEqual(self.hub.comments["1"],
+                         [f"<!-- factory -->\n<!-- factory-write: {first['id']} -->\nbody"])
+        self.assertEqual(list(self.counts().values()), [1])
+
+    def test_a_retried_write_that_is_interrupted_is_read_back(self):
+        self.not_sent()
+        self.interrupted("issue-comment", 1, "body")
+        self.assertEqual(self.states(), [("issue-comment", "intended")])
+        self.reconcile()
+        self.assertEqual((self.states(), len(self.hub.comments["1"])), ([("issue-comment", "confirmed")], 1))
+
+    def test_without_a_controller_command_nothing_is_sent_again(self):
+        self.not_sent()
+        job = self.stored()
+        with self.assertRaises(self.ns()["Refused"]) as caught:
+            self.call("write_once", job, copy.deepcopy(job), "t", "issue-comment", 1, "body")
+        self.assertIn("retry", str(caught.exception))
+        self.assertEqual((len(self.hub.sent), self.states()), (1, [("issue-comment", "not-sent")]))
+
+    def test_a_lost_or_damaged_count_is_refused_and_never_read_as_zero(self):
+        self.not_sent()
+        self.not_sent()
+        path = self.state / "retry" / "o-001-job.json"
+        good = json.loads(path.read_text())
+        self.assertTrue((self.state / "witness" / "o-001-job").is_file())
+        [name] = good["retries"]
+        damaged = {"missing": None, "a boolean count": {**good, "retries": {name: True}},
+                   "a float count": {**good, "retries": {name: 1.0}},
+                   "a text count": {**good, "retries": {name: "1"}},
+                   "a negative count": {**good, "retries": {name: -1}},
+                   "a boolean version": {**good, "version": True},
+                   "a genesis header": {**good, "genesis_id": "0" * 32}}
+        for label, value in damaged.items():
+            with self.subTest(label):
+                if value is None:
+                    path.unlink()
+                else:
+                    path.write_text(json.dumps(value))
+                    path.chmod(0o600)
+                self.refused_write("state unreadable", "issue-comment", 1, "body")
+        self.assertEqual(len(self.hub.sent), 2)
+
+    def test_only_a_confirmed_pre_dispatch_refusal_spends_a_retry(self):
+        from _retry_budget import OrdinaryRetries, RetryError
+        from _validation_state import PreDispatchRefused
+
+        budget = OrdinaryRetries(self.state, retry_limit=2)
+        for error in (None, ValidationError("generic"), TimeoutError(), "absent"):
+            with self.subTest(error=repr(error)), self.assertRaises(RetryError) as caught:
+                budget.take("001-job", "label-add-1", error)
+            self.assertEqual(caught.exception.category, "not retry-eligible")
+        self.assertEqual(budget.used("001-job", "label-add-1"), 0)
+        self.assertFalse((self.state / "retry").exists())
+        for job_id, name in (("job", "a"), ("001-job", "Not An Effect"), (None, "a")):
+            with self.subTest(job=job_id, name=name), self.assertRaises(RetryError):
+                budget.take(job_id, name, PreDispatchRefused("x"))
+        for limit in (0, -1, True, 2.0, "2", None):
+            with self.subTest(limit=limit), self.assertRaises(RetryError):
+                OrdinaryRetries(self.state, retry_limit=limit)
+
+
+# ---- the takeover builder check (D-09) ----------------------------------------
+
+READY = "STATUS: READY\n\n# Build\n\n## Summary\n- done\n\n## Log\n### Round 1\nfirst\n\n### Round 2\nsecond\n"
+FLAG = {"at": "2026-01-02T03:04:05Z", "round": 2, "passed": False}
+
+
+class BuilderCheckTests(WriteTestCase):
+    def setUp(self):
+        super().setUp()
+        self.repository()
+        self.world()
+
+    def world(self, **changes):
+        self.hub.__init__()
+        self.hub.pr["headRefOid"] = self.head()
+        self.put_job(**{"round": 2, "resume_check": dict(FLAG), "pr": None, "pr_url": None, **changes})
+        self.report(READY)
+
+    def report(self, text):
+        (self.jobs() / "001-job" / "build.md").write_text(text)
+
+    def advance(self, stage="gate"):
+        try:
+            self.operate("advance", self.stored(), stage, command="advance")
+        finally:
+            self.script()["close_intake_locks"]()
+
+    def advanced(self, stage="gate"):
+        """advance does not save; the returned job is what would be saved."""
+        return self.ns()["advance"](self.stored(), stage)
+
+    def refused_both(self):
+        for step in (self.advance, self.reconcile):
+            with self.assertRaises(self.ns()["Refused"]) as caught:
+                step()
+            self.assertIn("UNKNOWN", str(caught.exception))
+            self.assertIn("abandon", str(caught.exception))
+        self.assertEqual((self.stored()["stage"], self.stored()["resume_check"]), ("build", FLAG))
+
+    def test_a_finished_and_pushed_build_moves_on_and_drops_the_check(self):
+        result = self.advanced()
+        self.assertEqual((result["stage"], result["pr"]), ("gate", 7))
+        self.assertNotIn("resume_check", result)
+        self.world(pr=7)
+        self.assertNotIn("resume_check", self.advanced())
+
+    def test_every_missing_piece_of_evidence_refuses(self):
+        def commit_and_push():
+            self.commit()
+            self.git("push", "-q", "origin", BRANCH, cwd=self.work)
+
+        def unpushed():
+            self.commit()
+            self.hub.pr["headRefOid"] = self.head()
+
+        stale = self.head()
+        other = {**self.hub.pr, "number": 8}
+        cases = {
+            "no build.md": lambda: (self.jobs() / "001-job" / "build.md").unlink(),
+            "blocked": lambda: self.report(READY.replace("READY", "BLOCKED")),
+            "only an earlier round in the log": lambda: self.report(READY.replace("### Round 2", "### Round 1")),
+            "another round's number": lambda: self.report(READY.replace("### Round 2", "### Round 20")),
+            "the round outside the log": lambda: self.report(
+                READY.replace("### Round 2", "### Round 1").replace("- done", "### Round 2")),
+            "a dirty tree": lambda: (self.work / "new-file").write_text("x"),
+            "the branch on origin is behind": unpushed,
+            "the pull request head is behind": lambda: (commit_and_push(), self.hub.pr.update(headRefOid=stale)),
+            "no open pull request": lambda: setattr(self.hub, "open_prs", []),
+            "two open pull requests": lambda: setattr(self.hub, "open_prs", [self.hub.pr, other]),
+            "a fork's pull request": lambda: self.hub.pr.update(isCrossRepository=True),
+            "origin cannot be read": lambda: self.git("remote", "set-url", "origin", str(self.tools / "none"),
+                                                      cwd=self.work),
+        }
+        for label, damage in cases.items():
+            with self.subTest(label):
+                self.git("remote", "set-url", "origin", str(self.bare), cwd=self.work)
+                (self.work / "new-file").unlink(missing_ok=True)
+                self.git("push", "-q", "origin", BRANCH, cwd=self.work)
+                self.world()
+                damage()
+                self.refused_both()
+        self.git("remote", "set-url", "origin", str(self.bare), cwd=self.work)
+        (self.work / "new-file").unlink(missing_ok=True)
+        self.git("push", "-q", "origin", BRANCH, cwd=self.work)
+        self.world(pr=9)  # the one open pull request is not the job's
+        with self.assertRaises(self.ns()["Refused"]):
+            self.advance()
+
+    def test_a_flagged_build_cannot_go_to_needs_human(self):
+        self.report("STATUS: BLOCKED\n\n## Blocked\nno\n")
+        with self.assertRaises(self.ns()["Refused"]) as caught:
+            self.advance("needs-human")
+        self.assertIn("abandon", str(caught.exception))
+        self.world(resume_check={**FLAG, "passed": True})
+        self.report("STATUS: BLOCKED\n\n## Blocked\nno\n")
+        with self.assertRaises(self.ns()["Refused"]):
+            self.advance("needs-human")
+        self.assertEqual((self.stored()["stage"], self.hub.sent), ("build", []))
+
+    def test_reconcile_records_a_passed_check_during_a_pause_without_advancing(self):
+        pause = self.pause("001-job")
+        self.reconcile()
+        stored = self.stored()
+        self.assertEqual((stored["stage"], stored["resume_check"]), ("build", {**FLAG, "passed": True}))
+        with controller_command(self.root, command="reconcile", environment=self.env(self.token)) as lease:
+            with self.assertRaises(ValidationError) as caught:
+                lease.require_job(stored, command="reconcile", role="builder")
+        self.assertIn("resume check", str(caught.exception))
+        with self.assertRaises(ValidationError):
+            self.advance()  # still paused
+        self.operate("cmd_clear_pause", self.approval("clear-pause", generation="0" * 32), command="clear-pause")
+        self.assertFalse(pause.exists())
+        self.assertEqual(self.hub.sent, [])
+
+    def test_advance_runs_the_check_again_after_reconcile(self):
+        self.reconcile()
+        (self.work / "new-file").write_text("x")
+        with self.assertRaises(self.ns()["Refused"]) as caught:
+            self.advance()
+        self.assertIn("UNKNOWN", str(caught.exception))
+        (self.work / "new-file").unlink()
+        self.assertNotIn("resume_check", self.advanced())
+
+    def test_a_flag_that_cannot_be_read_is_not_a_passed_check(self):
+        self.world(resume_check="junk")
+        self.reconcile()
+        self.assertEqual(self.stored()["resume_check"], {"passed": True})
+        self.world(resume_check="junk")
+        self.report("STATUS: BLOCKED\n")
+        with self.assertRaises(self.ns()["Refused"]):
+            self.reconcile()
+        self.assertEqual(self.stored()["resume_check"], "junk")
 
 
 if __name__ == "__main__":
