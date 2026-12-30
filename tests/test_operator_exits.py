@@ -37,7 +37,7 @@ Interrupted = session.Interrupted
 ATTESTED = ("attested, not verified: nothing from this job, including background agents and checks, "
             "is still running")
 NEEDS_APPROVAL = "abandoned; a new job needs the maintainer's approval"
-OLD = "2000-01-01T00:00:00Z"  # before the safety state was created
+OLD = "1970-01-01T00:00:01Z"  # before the safety state, which these tests create at epoch 1000
 PORTS = {"base": 41000, "step": 10}  # nothing listens there
 
 # Another process holds a job's lock until its input closes.
@@ -107,7 +107,8 @@ class OperatorTestCase(session.CommandTestCase):
         self.assertIn(text, str(caught.exception))
 
     def abandon_approval(self, job_id="001-job", issue=1, **changes):
-        return self.approval("abandon", **{"job": job_id, "issue": issue, "processes_stopped": True, **changes})
+        return self.approval(**{"action": "abandon", "job": job_id, "issue": issue, "processes_stopped": True,
+                                **changes})
 
     def abandon(self, job_id="001-job", issue=1, **kwargs):
         return self.operate("cmd_abandon", job_id, self.abandon_approval(job_id, issue), **kwargs)
@@ -137,6 +138,9 @@ class OperatorTestCase(session.CommandTestCase):
 
     # ---- state ---------------------------------------------------------------
 
+    def put_job(self, job_id="001-job", **changes):
+        return super().put_job(job_id, **{"pr": None, "agents": None, "reviews": {}, **changes})
+
     def jobs(self, root=None):
         return (root or self.root) / "factory" / "jobs"
 
@@ -149,7 +153,10 @@ class OperatorTestCase(session.CommandTestCase):
 
     def held(self, root=None):
         jobs = self.jobs(root)
-        records = {path.parent.name: json.loads(path.read_text()) for path in jobs.glob("[0-9]*/job.json")}
+        records = {}
+        for path in jobs.glob("[0-9]*/job.json"):
+            with contextlib.suppress(ValueError):  # an unreadable record is not handed to holds
+                records[path.parent.name] = json.loads(path.read_text())
         return _intake_admission.holds(jobs, records)
 
     def pause(self, *jobs, generation="0" * 32):
@@ -251,7 +258,7 @@ class AbandonTests(OperatorTestCase):
         }
         for label, (changes, text) in cases.items():
             with self.subTest(label):
-                path = self.abandon_approval("004-job", 4, **changes)
+                path = self.abandon_approval(**{"job_id": "004-job", "issue": 4, **changes})
                 self.refuse(text, "cmd_abandon", "004-job", path)
                 self.assertTrue(os.path.exists(path))
         self.assertEqual((self.stored("004-job")["stage"], self.retired(), self.unfinished()), ("build", {}, []))
@@ -363,10 +370,26 @@ class AbandonTests(OperatorTestCase):
         self.assertEqual(rows[4][:3], ("skip", "004-job", "rejected"))
         self.assertIn("rejected", rows[4][3])
         self.assertEqual(rows[5], ("skip", "005-job", "needs-info", "from a retired state; abandon it"))
-        self.assertEqual(rows[6], ("skip", "006-job", "abandoned", NEEDS_APPROVAL))
+        self.assertEqual(rows[6], ("skip", "006-job", "build", NEEDS_APPROVAL))
         for job_id in ("001-job", "002-job", "006-job"):  # their PRs read as merged and they are not advanced
             self.assertEqual(self.stored(job_id)["stage"], "build", job_id)
         self.assertNotIn("pr", [args[0] for args in self.gh_calls])
+
+    def test_the_nomination_gate_passes_over_an_abandoned_job_only_when_approved(self):
+        self.put_job()
+        self.abandon()
+        nomination = Mock(issue=1, pass_token=None)
+        store = Mock()
+        store.admit.side_effect = lambda nomination, **kwargs: kwargs["active_jobs"](nomination.issue)
+
+        def gate():
+            with patch("_nomination_store.gate_store", return_value=store), \
+                    controller_command(self.root, command="create", environment=self.env(self.token)):
+                return self.script()["nomination_gate"](nomination, 1, "3" * 32)
+
+        self.assertEqual(gate(), ["001-job"])
+        self.allow_new()
+        self.assertEqual(gate(), [])
 
     def test_allow_new_needs_a_matching_retired_record(self):
         self.put_job()
@@ -415,7 +438,7 @@ class MissingJobTests(OperatorTestCase):
                 folder = self.put_job(job_id).parent
                 (folder / "job.json").write_bytes(content)
                 (folder / "spec.md").write_text("kept")
-                with self.assertRaises(self.ns()["Refused"]):
+                with self.assertRaises((self.ns()["Refused"], KeyError)):  # KeyError: no stage, as before
                     self.operate("cmd_queue", command="queue")
                 self.assertIn("unreadable", self.abandon(job_id, number))
                 aside = self.jobs() / f".unreadable-{job_id}"

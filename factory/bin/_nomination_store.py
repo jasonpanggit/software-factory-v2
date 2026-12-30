@@ -44,7 +44,7 @@ ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID = "admitted-unpublished", "clo
 DISPOSITIONS = (ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE, ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID)
 NON_FINAL = (QUEUED, ADMITTED_UNPUBLISHED)
 # The job stages that are final for a job (the same set as job.TERMINAL; a test asserts they stay equal).
-TERMINAL_STAGES = ("merged", "rejected", "cancelled")
+TERMINAL_STAGES = ("merged", "rejected", "cancelled", "abandoned")
 TRANSITION = "authority transition"
 # A queued nomination that waited at least the long-wait threshold (plan 08-08): a fixed category and
 # the nomination key only (stable ids; never a body or a login).

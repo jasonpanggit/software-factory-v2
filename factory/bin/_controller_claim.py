@@ -73,9 +73,10 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from _nomination_authority import AuthorityError, record_witness, witness_present
+from _nomination_authority import WITNESS_DIRECTORY, AuthorityError, record_witness, witness_present
 from _nomination_store import JOB_ID, NominationBindingError, NominationStoreError
-from _validation_state import GENESIS_ID, ValidationError, open_directory, read_regular, write_private
+from _validation_state import (GENESIS_ID, ValidationError, open_directory, read_regular, read_run,
+                               write_private)
 
 CLAIM_DIRECTORY = "controller"
 RECORD_NAME = "claim.json"
@@ -836,6 +837,221 @@ def predates_state(job):
     """Inside a command: whether the job is older than the safety state. Outside one: False, reading nothing."""
     state = active_command_state()
     return state is not None and started_before(job, state["record"]["created_at"])
+
+
+# ---- retired job identities (D-13, D-14) --------------------------------------
+# Kept in safety state, not in the job folder: they outlive the folder and apply in every checkout.
+
+RETIRED_DIRECTORY = "retired"
+RETIRED_WITNESS = "r-"
+RETIRED_KEYS = frozenset({"version", "job", "repository_id", "issue", "branch"})
+SET_ASIDE = ".retired-"  # a reset renames the old state directory to <name>.retired-*
+EVENTS_DIRECTORY = "events"
+
+
+def _retired_path(state_root):
+    return Path(os.path.abspath(state_root)) / RETIRED_DIRECTORY
+
+
+def _read_retired_file(state_root, name):
+    """The object in retired/`name`, or None when there is no such file. Anything else is refused."""
+    try:
+        with open_directory(_retired_path(state_root)) as directory:
+            value = json.loads(read_regular(directory, name, MAX_BYTES, private=True))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, ValidationError):
+        raise ClaimError("record unreadable") from None
+    if not isinstance(value, dict):
+        raise ClaimError("record unreadable")
+    return value
+
+
+def _write_retired_file(state_root, name, value):
+    """Write retired/`name` durably, once. An identical file is fine; another one is never replaced."""
+    try:
+        path = _retired_path(state_root)
+        path.mkdir(mode=0o700, exist_ok=True)
+        with open_directory(path) as directory:
+            metadata = os.fstat(directory)
+            if metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+                raise ClaimError("record unreadable")
+            try:
+                write_private(directory, name, _encode(value), replace=False)
+            except FileExistsError:
+                if _read_retired_file(state_root, name) != value:
+                    raise ClaimError("record unreadable") from None
+            os.fsync(directory)
+        with open_directory(state_root) as directory:
+            os.fsync(directory)
+    except (OSError, ValidationError):
+        raise ClaimError("record unreadable") from None
+
+
+def _retired_identity(state_root, job_id):
+    """The validated record of one retired job, without its allowance; None when there is no file."""
+    if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id)):
+        raise ClaimError("invalid argument")
+    record = _read_retired_file(state_root, f"{job_id}.json")
+    if record is None:
+        return None
+    if not (set(record) == RETIRED_KEYS and record["version"] == 1 and record["job"] == job_id
+            and (record["repository_id"] is None or _int(record["repository_id"])) and _int(record["issue"])
+            and isinstance(record["branch"], str) and record["branch"]):
+        raise ClaimError("record unreadable")
+    return {key: record[key] for key in ("repository_id", "issue", "branch")}
+
+
+def _retired_allowed(state_root, job_id):
+    allowed = _read_retired_file(state_root, f"{job_id}.allowed.json")
+    if allowed not in (None, {"version": 1, "job": job_id}):
+        raise ClaimError("record unreadable")
+    return allowed is not None
+
+
+def retired_known(state_root, job_id):
+    """Whether retiring `job_id` was ever started here: a witness or a record file."""
+    try:
+        return (witness_present(state_root, RETIRED_WITNESS + job_id)
+                or os.path.lexists(_retired_path(state_root) / f"{job_id}.json"))
+    except OSError:
+        raise ClaimError("record unreadable") from None
+
+
+def retired_record(state_root, job_id):
+    """{"repository_id", "issue", "branch", "allowed"} of one retired job, or None when it was never retired.
+    A witnessed but missing record, or one that does not validate, is refused."""
+    record = _retired_identity(state_root, job_id)
+    allowed = _retired_allowed(state_root, job_id)
+    if record is None:
+        if allowed or retired_known(state_root, job_id):
+            raise ClaimError("record unreadable")
+        return None
+    return {**record, "allowed": allowed}
+
+
+def _retired_ids(state_root):
+    """Every job id that is witnessed or has a record file."""
+    found = set()
+    for directory, prefix, suffix in ((Path(os.path.abspath(state_root)) / WITNESS_DIRECTORY, RETIRED_WITNESS, ""),
+                                      (_retired_path(state_root), "", ".json")):
+        try:
+            with open_directory(directory) as handle:
+                names = os.listdir(handle)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise ClaimError("record unreadable") from None
+        for name in names:
+            if name.startswith(prefix) and name.endswith(suffix):
+                job_id = name[len(prefix):len(name) - len(suffix)]
+                if JOB_ID.fullmatch(job_id):
+                    found.add(job_id)
+    return sorted(found)
+
+
+def retired_records(state_root):
+    """Every retired job by id. One that is lost or damaged refuses all of them."""
+    return {job_id: retired_record(state_root, job_id) for job_id in _retired_ids(state_root)}
+
+
+def record_retired(state_root, job_id, *, repository_id, issue, branch):
+    """Retire a job's number and branch, and hold its issue (`repository_id` None: it holds no issue). The
+    witness is made durable first, so a record that is later lost is refused and not read as never retired."""
+    if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id) and (repository_id is None or _int(repository_id))
+            and _int(issue) and isinstance(branch, str) and branch):
+        raise ClaimError("invalid argument")
+    try:
+        record_witness(state_root, RETIRED_WITNESS + job_id)
+    except OSError:
+        raise ClaimError("record unreadable") from None
+    _write_retired_file(state_root, f"{job_id}.json", {"version": 1, "job": job_id, "repository_id": repository_id,
+                                                       "issue": issue, "branch": branch})
+
+
+def allow_retired(state_root, job_id):
+    """Record the maintainer's approval of a new job for a retired job's issue. Again is fine."""
+    if retired_record(state_root, job_id) is None:
+        raise ClaimError("record unreadable")
+    _write_retired_file(state_root, f"{job_id}.allowed.json", {"version": 1, "job": job_id})
+
+
+def active_retired_records():
+    """Inside a command: every retired job, with `issue` None when it holds no issue of the current repository
+    (its number stays retired in every case). Outside one: empty, reading nothing."""
+    state = active_command_state()
+    if state is None:
+        return {}
+    try:
+        records = retired_records(state["state_root"])
+    except ClaimError as error:
+        raise ValidationError(f"retired job records: {error}") from None
+    current = state["record"]["repository_id"]
+    return {job_id: {**record, "issue": record["issue"] if record["repository_id"] == current else None}
+            for job_id, record in records.items()}
+
+
+def carry_retired(state_root):
+    """Copy the retired records and approvals of every set-aside state directory beside `state_root` that this
+    state does not have yet (used by the reset, plan 11-08). Nothing in an old directory changes. Returns the
+    job ids that are witnessed or present there but cannot be read, and the name of a set-aside directory that
+    cannot be listed."""
+    root = Path(os.path.abspath(state_root))
+    try:
+        names = sorted(os.listdir(root.parent))
+    except OSError:
+        raise ClaimError("record unreadable") from None
+    unread = set()
+    for name in names:
+        if not name.startswith(root.name + SET_ASIDE):
+            continue
+        old = root.parent / name
+        try:
+            jobs = _retired_ids(old)
+        except ClaimError:
+            unread.add(name)
+            continue
+        for job_id in jobs:
+            try:
+                record = _retired_identity(old, job_id)
+                if record is None:
+                    unread.add(job_id)
+                    continue
+                if _retired_identity(root, job_id) is None:
+                    record_retired(root, job_id, **record)
+                if _retired_allowed(old, job_id) and _retired_identity(root, job_id) == record:
+                    allow_retired(root, job_id)
+            except ClaimError:
+                unread.add(job_id)
+    return sorted(unread)
+
+
+def require_intact(state_root, target):
+    """Read only: refuse (ClaimError) when session or retired state that was recorded is lost or damaged (used
+    before a reset, plan 11-08). A claim never created passes, and so do a barrier and a mode-0 directory:
+    takeover and clear handle those."""
+    target = _target(target)
+    root = Path(os.path.abspath(state_root))
+    if not _is_closed_directory(root):
+        if claim_recorded(root):
+            session_record(root, target)
+            with _Directory(root) as directory:
+                for name in (LOCK_NAME, CHILDREN_LOCK):
+                    os.close(_open_lock(directory, name))
+            try:
+                read_run(_directory_path(root) / TAKEOVER_RUN_NAME)
+            except (OSError, ValidationError):
+                raise ClaimError("record unreadable") from None
+        if os.path.lexists(_directory_path(root)):
+            with _Directory(root) as directory:
+                _read_shared_pause(directory)
+    retired_records(root)
+    try:
+        events = os.lstat(root / EVENTS_DIRECTORY)
+    except OSError:
+        raise ClaimError("record unreadable") from None
+    if not stat.S_ISDIR(events.st_mode):
+        raise ClaimError("record unreadable")
 
 
 # ---- failure scopes, the shared pause and may_progress (DR-08, AC-309) --------
