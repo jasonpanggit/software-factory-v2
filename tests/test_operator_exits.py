@@ -1,4 +1,5 @@
-"""Operator exits: abandon, approved replacement and the retired records (OPER-02, HOST-04; plan 11-03).
+"""Operator exits: abandon, approved replacement, clear and the retired records (OPER-01, OPER-02, HOST-04;
+plan 11-03).
 
 Offline. Every test sets HOME to a temporary directory, creates real safety state and a real session, and calls the
 functions of a checkout copy's real job script inside a real controller command. `gh` is a fake that answers only
@@ -6,6 +7,7 @@ reads. main() dispatches none of these commands yet.
 """
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -22,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
 import _controller_claim
+import _dashboard_proof
 import _intake_admission
 import _safety_state
 import _validation_state
@@ -758,6 +761,263 @@ class RetiredRecordTests(session.SessionTestCase):
         self.assertEqual(_controller_claim.carry_retired(self.state), ["003-job", "004-job"])  # again is fine
         self.assertEqual(_controller_claim.retired_records(self.state), carried)
         self.assertTrue((old / "retired" / "001-job.json").is_file())  # nothing is moved
+
+
+# ---- clear a pause -------------------------------------------------------------
+
+
+class ClearPauseTests(OperatorTestCase):
+    def clear_approval(self, generation="0" * 32, **changes):
+        return self.approval(**{"action": "clear-pause", "generation": generation, **changes})
+
+    def clear(self, path, token=None):
+        """`cmd_clear_pause` opens its own controller command."""
+        try:
+            return self.call("cmd_clear_pause", path, token=token or self.token)
+        finally:
+            self.script()["close_intake_locks"]()
+
+    def refused_clear(self, text, path=None, token=None):
+        """Refused: the claim directory and the marker are as they were and no approval is consumed."""
+        path = path or self.clear_approval()
+        before, actions = self.barrier_files(), self.actions()
+        with self.assertRaises(self.ns()["Refused"]) as caught:
+            self.clear(path, token)
+        self.assertIn(text, str(caught.exception))
+        self.assertEqual((self.barrier_files(), self.actions()), (before, actions))
+        self.assertTrue(os.path.exists(path))
+
+    def barrier_files(self):
+        found = {path.name: path.read_bytes() for path in self.claim_directory.iterdir()
+                 if path.name not in ("command.nonce", "shared-pause.lock")}
+        return found, (self.state / "controller.barrier").exists()
+
+    def paused(self):
+        return _controller_claim.shared_pause_state(self.state)
+
+    def test_a_pause_naming_two_jobs_clears_only_when_both_are_settled(self):
+        self.put_job("001-job", writes=[{"state": "intended"}])
+        self.put_job("002-job", pipeline="nominated", candidate={"publication": "push-started"})
+        self.pause("001-job", "002-job")
+        self.refused_clear("001-job")
+        self.put_job("001-job", writes=[{"state": "confirmed"}])
+        self.refused_clear("002-job")
+        self.abandon("002-job", 2)
+        path = self.clear_approval()
+        output = self.clear(path)
+        self.assertIn("cleared", output)
+        self.assertEqual((self.paused(), os.path.exists(path)), (None, False))
+        self.assertEqual(self.actions()[-2:], [("clear-pause", "started"), ("clear-pause", "done")])
+        started = [event for event in self.events() if event.get("action") == "clear-pause"][0]
+        self.assertEqual((started["reason"], started["fields"]["generation"]), ("the maintainer said so", "0" * 32))
+        self.assertEqual(self.claim_record()["controller_id"], _controller_claim.session_digest(self.token))
+        self.assertEqual(self.stored("002-job")["candidate"], {"publication": "push-started"})  # stays UNKNOWN
+
+    def test_every_named_and_every_unfinished_job_must_be_settled(self):
+        self.pause("001-job")
+        cases = {
+            "an intended write on a named finished job": ("001-job", {"stage": "merged",
+                                                                      "writes": [{"state": "intended"}]}),
+            "an unconfirmed merge": ("001-job", {"pipeline": "nominated", "stage": "approve",
+                                                 "candidate": {"publication": "confirmed", "merge": "started"}}),
+            "an open resume check": ("001-job", {"resume_check": {"at": "x", "round": 1, "passed": False}}),
+            "writes that cannot be read": ("001-job", {"writes": "?"}),
+            "an intended write on an unnamed unfinished job": ("003-job", {"writes": [{"state": "intended"}]}),
+        }
+        for label, (job_id, changes) in cases.items():
+            with self.subTest(label):
+                self.drop_jobs()
+                self.put_job("001-job", stage="merged")
+                self.put_job(job_id, **changes)
+                self.refused_clear(job_id)
+        self.drop_jobs()
+        self.put_job("001-job", stage="merged")
+        self.put_job("003-job", resume_check={"at": "x", "round": 1, "passed": True})
+        (self.put_job("004-job")).write_text("{")  # an unnamed record that cannot be read
+        self.refused_clear("004-job")
+        self.abandon("004-job", 4)
+        self.clear(self.clear_approval())
+        self.assertIsNone(self.paused())
+
+    def test_a_named_job_that_is_missing_clears_after_it_is_abandoned(self):
+        self.pause("001-gone")
+        self.refused_clear("001-gone")
+        self.abandon("001-gone", 1)
+        self.clear(self.clear_approval())
+        self.assertIsNone(self.paused())
+
+    def test_an_approval_must_name_the_current_pause(self):
+        self.pause()
+        cases = {
+            "another generation": {"generation": "1" * 32},
+            "no generation": {"generation": None},
+            "another repository": {"repository": "example/other"},
+            "another repository id": {"repository_id": safety.OTHER_ID},
+            "another action": {"action": "abandon"},
+        }
+        for label, changes in cases.items():
+            with self.subTest(label):
+                text = ("another repository" if label.startswith("another repo")
+                        else "approval invalid" if label == "another action" else "generation")
+                self.refused_clear(text, self.clear_approval(**changes))
+        self.assertEqual(self.paused(), "active")
+        with self.assertRaises(self.ns()["Refused"]):
+            self.call("cmd_clear_pause", self.clear_approval(), token=session.TOKEN_B)
+        self.assertEqual(self.paused(), "active")
+
+    def test_a_report_in_progress_and_an_unreadable_record_are_not_cleared(self):
+        self.pause()
+        handle = os.open(self.state, os.O_RDONLY)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            self.refused_clear("in progress")
+        finally:
+            os.close(handle)
+        (self.claim_directory / "shared-pause.json").write_text("{")
+        self.refused_clear("state reset")
+        self.assertEqual(self.paused(), "unreadable")
+
+    def test_a_pending_report_is_cleared_under_the_same_rule(self):
+        (self.claim_directory / f"shared-report-{'a' * 32}.pending").touch(mode=0o600)
+        self.put_job("001-job", writes=[{"state": "intended"}])
+        self.refused_clear("001-job", self.clear_approval(None))
+        self.assertEqual(self.paused(), "unreadable")
+        self.abandon()
+        self.clear(self.clear_approval(None))
+        self.assertIsNone(self.paused())
+
+    def test_a_mode_0_barrier_of_a_lost_session_is_cleared_after_a_takeover(self):
+        self.pause("001-job")
+        self.put_job("001-job", writes=[{"state": "intended"}])
+        self.claim_directory.chmod(0)
+        self.call("cmd_controller_takeover")  # no approval: the barrier becomes the marker
+        status = self.status()
+        path = self.approval("controller-takeover", replaces=status["replaces"], checkout=status["checkout"],
+                             old_session_stopped=True)
+        token = self.token_of(self.call("cmd_controller_takeover", path))
+        self.refused_clear("001-job", token=token)
+        self.assertEqual(self.paused(), "unreadable")
+        self.put_job("001-job")
+        self.clear(self.clear_approval(), token)
+        self.assertIsNone(self.paused())
+        self.assertFalse((self.state / "controller.barrier").exists())
+
+    def test_the_holder_clears_from_mode_0_and_a_refusal_still_blocks(self):
+        self.put_job("001-job", writes=[{"state": "intended"}])
+        self.claim_directory.chmod(0)
+        with self.assertRaises(self.ns()["Refused"]):
+            self.clear(self.clear_approval(None))
+        self.assertEqual(self.paused(), "unreadable")
+        self.abandon()
+        self.clear(self.clear_approval(None))
+        self.assertIsNone(self.paused())
+
+    def stop_after(self, name):
+        real = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            real(path, *args, **kwargs)
+            if os.path.basename(str(path)) == name:
+                raise Interrupted
+
+        return patch.object(os, "unlink", side_effect=unlink)
+
+    def test_an_interrupted_clear_is_listed_and_completed_by_a_new_approval(self):
+        pending = f"shared-report-{'a' * 32}.pending"
+        steps = ("the started event", "the approval", pending, "shared-pause.json", "controller.barrier",
+                 "the clear")
+        for step in steps:
+            with self.subTest(after=step):
+                self.pause()
+                (self.claim_directory / pending).touch(mode=0o600)
+                (self.state / "controller.barrier").touch(mode=0o600)
+                path = self.clear_approval()
+                if step == "the started event":
+                    fault = patch.object(_safety_state, "use_approval", side_effect=Interrupted)
+                elif step == "the clear":
+                    fault = patch.object(_safety_state, "finish_action", side_effect=Interrupted)
+                else:
+                    fault = self.stop_after(Path(path).name if step == "the approval" else step)
+                with fault, self.assertRaises(Interrupted):
+                    self.clear(path)
+                self.assertEqual(self.unfinished(), [("clear-pause", None, "the maintainer said so")])
+                generation = self.status()["generation"]
+                self.assertEqual(generation is None, step in ("shared-pause.json", "controller.barrier", "the clear"))
+                self.clear(self.clear_approval(generation))  # also when nothing is left to remove
+                self.assertEqual((self.unfinished(), self.paused()), ([], None))
+
+    def test_a_removal_that_fails_leaves_the_barrier(self):
+        self.pause()
+        real = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path == "shared-pause.json":
+                raise OSError("injected")
+            real(path, *args, **kwargs)
+
+        with patch.object(os, "unlink", side_effect=unlink), self.assertRaisesRegex(self.ns()["Refused"],
+                                                                                    "still blocks"):
+            self.clear(self.clear_approval())
+        self.assertEqual(self.paused(), "active")
+        self.assertEqual(len(self.unfinished()), 1)
+
+
+# ---- the dashboard ------------------------------------------------------------
+
+# Runs the page's own loadJobs and render. argv: the page, then {url: body}.
+PAGE = r"""
+const fs = require('fs')
+const [page, files] = [process.argv[1], JSON.parse(process.argv[2])]
+const script = fs.readFileSync(page, 'utf8').split('<script>')[1].split('</script>')[0]
+const elements = {}
+globalThis.document = { getElementById: (id) => (elements[id] ||= {}) }
+globalThis.DOMParser = class {
+  parseFromString(text) {
+    return { querySelectorAll: () => JSON.parse(text).map((href) => ({ getAttribute: () => href })) }
+  }
+}
+globalThis.fetch = async (url) => ({ ok: url in files, status: url in files ? 200 : 404, text: async () => files[url] })
+const body = script.split('const snapshotPath')[0] +
+  'return (async () => { jobs = await loadJobs(); await render(); return jobs })()'
+new Function(body)().then((jobs) =>
+  console.log(JSON.stringify({ jobs, board: elements.board.innerHTML, banner: elements.banner.innerHTML })))
+"""
+
+
+class DashboardTests(OperatorTestCase):
+    def test_the_snapshot_projection_keeps_the_stage(self):
+        source = {"id": "001-job", "pipeline": "nominated", "stage": "abandoned"}
+        safe = _dashboard_proof._safe_job(source, {"repository": safety.REPOSITORY}, "001-job")
+        self.assertEqual(safe["stage"], "abandoned")
+
+    @unittest.skipUnless(shutil.which("node"), "node runs the page script")
+    def test_the_page_lists_abandoned_jobs_with_the_finished_ones(self):
+        self.admitted("002-intake", issue=2, started=True)
+        self.abandon("002-intake", 2)
+        self.admitted("003-intake", issue=3)
+        shutil.rmtree(self.jobs() / "003-intake")  # abandoned without a folder
+        self.abandon("003-intake", 3)
+        (self.put_job("004-job")).write_text("{")  # set aside
+        self.abandon("004-job", 4)
+        self.pending_intake(job_id="005-intake")  # its staging folder stays
+        self.abandon("005-intake", 2)
+        entries = sorted(self.jobs().iterdir())
+        files = {"jobs/": json.dumps([path.name + ("/" if path.is_dir() else "") for path in entries])}
+        for path in self.jobs().rglob("*"):
+            if path.is_file():
+                files[f"jobs/{path.relative_to(self.jobs()).as_posix()}"] = path.read_text()
+        result = subprocess.run(["node", "-e", PAGE, str(ROOT / "factory" / "dashboard.html"), json.dumps(files)],
+                                capture_output=True, text=True, timeout=60,
+                                env={"HOME": str(self.home), "PATH": os.environ["PATH"]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = json.loads(result.stdout)
+        self.assertEqual([(job["id"], job["stage"]) for job in page["jobs"]], [("002-intake", "abandoned")])
+        self.assertEqual(page["banner"], "")
+        [done] = [part for part in page["board"].split("<section") if "merged-col" in part]
+        for text in ('data-job="002-intake"', ">abandoned<", "rejected · cancelled · abandoned"):
+            self.assertIn(text, done)
+        self.assertEqual(page["board"].count("data-job="), 1)
+        self.assertNotIn("unconfirmed", page["board"])
 
 
 if __name__ == "__main__":
