@@ -30,6 +30,16 @@ Status: 08.2-01 and 08.2-02 executed offline under Gate A; 08.2 code reviewed (s
 Last activity: 2026-12-29 — 08.2-02 executed (offline, local commits ec80ef5, 2b30100, ceca255): 854 tests OK, legacy tests byte-identical, no factory code changed, runbook written and NOT executed live, nothing pushed. Two intermittent test failures are unexplained (08.2-02-SUMMARY.md). Later that day the code was pushed, CI passed, and a review was recorded (08.2-REVIEW.md). INTAKE-01 and HOST-02 remain unmet.
 Previous activity: 2026-12-29 — Phase 8.1 executed under its own Gate A, then one approved review-fix round (offline, local commits): 835 tests OK, legacy tests byte-identical. The re-check says the three fixes are partial (O-23 to O-25 open; O-24 rated a blocker before production use). INTAKE-01 and HOST-02 remain unmet. Gate B not granted. Draft PR #3 holds the pre-8.1 state; 8.1 commits are not pushed.
 
+## Gate A — replay protection on the live path (granted 2026-12-30 by the maintainer)
+
+Maintainer decision: "Gate A: replay protection on the live path". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** a ledger outside the checkout so one `/factory run` comment admits one job, the O-20 fix, a short plan with independent review, offline implementation and tests.
+
+**Not permitted:** commit; push; merge; live runs; factory model calls; anything across hosts. INTAKE-01 stays unmet.
+
+Plan and outcome: `.planning/quick/20261230-nomination-replay-ledger/`.
+
 ## Gate A — dashboard state fix (granted 2026-12-29 by the maintainer)
 
 Maintainer decisions: "Grant Gate A for the dashboard fix and PR update", then "Yes, include the in-progress states". This is a receipt of the operator's decision, not proof of identity.

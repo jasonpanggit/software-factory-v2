@@ -64,9 +64,10 @@ CONTROLLER_FILES = (
     "_dashboard_proof.py", "_validation_report.py",
 )
 # Added only for a run whose grant binds a nomination; a run without one pins exactly what it did.
-NOMINATION_CONTROLLER_FILES = ("_nominated_comment.py", "_nomination_provenance.py")
+NOMINATION_CONTROLLER_FILES = ("_nominated_comment.py", "_nomination_provenance.py", "_nominated_ledger.py")
 NOMINATION_FACTORY_FILES = ("nominate", "_nominated_comment.py", "_nomination_provenance.py",
-                            "_nominated_runner.py", "_nominated_grant.py", "_nominated_validation.py")
+                            "_nominated_ledger.py", "_nominated_runner.py", "_nominated_grant.py",
+                            "_nominated_validation.py")
 
 
 def current_job(root, run):

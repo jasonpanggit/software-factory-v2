@@ -1028,6 +1028,17 @@ def nomination_gate(nomination, number, action):
         raise Refused(f"nomination store refused: {exc}") from None
 
 
+def settle_refused_admission(number, action):
+    """Close the record of a creation refused before publication, so a new comment can be admitted (O-20).
+    If that fails, raise instead of reporting a refusal: the run stays unconfirmed and admission recovery
+    can still settle the record."""
+    from _nomination_store import NominationStoreError, gate_store
+    try:
+        gate_store().reconcile(creation_lock=_creation_lock, issue=int(number), action=action)
+    except (NominationStoreError, ValidationError, OSError) as exc:
+        raise ValidationError("nomination record could not be settled; recover the admission") from exc
+
+
 def nomination_bind(nomination, job_id):
     """Bind the job id before staging; return the job.json marker."""
     from _nomination_store import NominationStoreError, gate_store
@@ -1084,12 +1095,14 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
             raise Refused(message)
         die(message)
 
+    admitted = False  # true once the Phase 8 gate has admitted this creation's nomination
     try:
         acquire_creation_lock()
         if nomination is not None:
             disposition = nomination_gate(nomination, number, admission[0]["action"])
             if disposition != "ADMITTED":
                 return disposition
+            admitted = True
         existing = [j for j in all_jobs() if j["issue"] == int(number)]
         # A nomination may also create a job when every job of the issue is finished and nomination-bound.
         if existing and not (nominated and retry_of and len(existing) == 1
@@ -1107,6 +1120,8 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
         except Refused as exc:
             unavailable(str(exc))
     except Refused as exc:
+        if admitted:
+            settle_refused_admission(number, admission[0]["action"])
         if admission is not None:
             raise PreDispatchRefused(str(exc)) from exc
         raise
@@ -1143,13 +1158,27 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
             job["intake"]["provenance"] = nomination_provenance(grant["nomination"])
         job["updated"] = now()
         if nomination is not None:
-            job["nomination"] = nomination_bind(nomination, job_id)
+            try:
+                job["nomination"] = nomination_bind(nomination, job_id)
+            except Refused as exc:
+                settle_refused_admission(number, admission[0]["action"])
+                raise PreDispatchRefused(str(exc)) from exc
         intake = (f"DECISION: ACCEPT\nRISK: {acceptance['risk']}\n"
                   f"SURFACES: {', '.join(acceptance['surfaces'])}\n\n"
                   f"Accepted by the maintainer at nomination ({acceptance['reference']}). "
                   "No intake model was launched.\n")
         with open_directory(FACTORY) as directory:
             os.fsync(directory)
+        if "nomination" in grant:
+            from _nominated_ledger import claim  # nomination path only
+
+            # The last step that can refuse: once publish() starts, the outcome may be uncertain.
+            try:
+                claim(REPO, grant["nomination"], run["id"], job_id)
+            except ValidationError as exc:
+                if admitted:
+                    settle_refused_admission(number, admission[0]["action"])
+                raise PreDispatchRefused(str(exc)) from exc
         publish(JOBS, expected, {"job.json": (json.dumps(job, indent=2) + "\n").encode(),
                                 "issue.md": issue_markdown(issue, operator_login).encode(),
                                 "intake.md": intake.encode()})

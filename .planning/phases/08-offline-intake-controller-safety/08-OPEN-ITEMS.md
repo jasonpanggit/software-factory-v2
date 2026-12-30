@@ -243,6 +243,10 @@ not for the offline suite. Recommendations are advice for the maintainer, not de
 - Risk: the issue can never be nominated again without editing state by hand. It fails closed (no second job).
 - Recommendation: fix before any production use. Plan 08.1 does not fix it (MD-4, a proposed default awaiting
   Gate A).
+- **Fixed 2026-12-30** (Gate A, replay protection): a creation refused before publication now settles its record
+  as closed-unpublished, so a new comment is admitted. Offline test:
+  `test_gap_o20_a_refused_creation_does_not_block_the_issue`. A crash or I/O error instead leaves an unconfirmed
+  run, which admission recovery settles. Not covered: a settle that itself fails leaves the record as before.
 
 ## O-21 A pruned record makes later ledger writes fail closed (found during 8.1 planning, not fixed)
 

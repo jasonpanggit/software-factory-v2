@@ -525,6 +525,51 @@ class NominationTracerTests(CheckoutMixin, unittest.TestCase):
                     outcomes, error = self.attempt(fresh, name="run2", issue_number=301, target=TARGET)
                     self.assertEqual((outcomes, error), ([TARGET], None))
 
+    def test_gap_o20_a_refused_creation_does_not_block_the_issue(self):
+        def closed_then_fresh(store, nomination):
+            record = store.read_record(nomination.key)
+            self.assertEqual((record["disposition"], record["terminal_at"]), (CLOSED_UNPUBLISHED, self.clock.now))
+            fresh = fixture_nomination(5002, created_at=self.clock.now)
+            outcomes, error = self.attempt(fresh, name="run2", issue_number=301, target=TARGET)
+            self.assertEqual((outcomes, error), ([TARGET], None))
+
+        with self.subTest("a refusal settles the record at once"):
+            store = self.checkout_with_gate()
+            nomination = fixture_nomination(5001, created_at=self.clock.now)
+            outcomes, error = self.attempt(nomination, name="run1", issue_number=301, target="009-stale-target")
+            self.assertEqual(outcomes, [])
+            self.assertIsInstance(error, ValidationError)
+            closed_then_fresh(store, nomination)
+
+        with self.subTest("a failed settle stays unconfirmed, and recovery then settles it"):
+            store = self.checkout_with_gate()
+            self.jobs.mkdir(exist_ok=True)  # recovery expects the job directory of a used checkout
+            nomination = fixture_nomination(5001, created_at=self.clock.now)
+            with patch.object(NominationStore, "reconcile", side_effect=OSError("simulated")):
+                outcomes, error = self.attempt(nomination, name="run1", issue_number=301,
+                                               target="009-stale-target")
+            self.assertIn("create was not confirmed", str(error))
+            self.assertEqual(store.read_record(nomination.key)["disposition"], ADMITTED_UNPUBLISHED)
+            with self.assertRaisesRegex(ValidationError, "intake admission intent is missing"):
+                recover_admission(self.directory / "run1.json", self.root)
+            closed_then_fresh(store, nomination)
+
+        with self.subTest("an I/O failure is left to admission recovery, which settles it"):
+            store = self.checkout_with_gate()
+            nomination = fixture_nomination(5001, created_at=self.clock.now)
+            real_fsync = os.fsync
+
+            def fsync(fd):
+                if os.path.samestat(os.fstat(fd), os.stat(self.root / "factory")):
+                    raise OSError("simulated sync failure")
+                real_fsync(fd)
+
+            state = self.interrupted(nomination, patch("os.fsync", fsync))
+            self.assertEqual(store.read_record(nomination.key)["disposition"], ADMITTED_UNPUBLISHED)
+            with self.assertRaisesRegex(ValidationError, "intake admission intent is missing"):
+                recover_admission(state, self.root)
+            closed_then_fresh(store, nomination)
+
     def test_gap_o09_legacy_and_unconfigured_recovery_is_unchanged(self):
         refused_message = "nomination record cannot be reconciled; inspect before recovery"
         rename_fails = lambda: patch("_intake_admission._publish_exclusive", side_effect=OSError("simulated"))

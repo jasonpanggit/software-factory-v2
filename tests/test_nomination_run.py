@@ -992,6 +992,80 @@ class NominationRunTests(unittest.TestCase):
                 served = json.loads(routes[f"jobs/{JOB}/job.json"][1])
                 self.assertEqual(served["candidate"], {"head": head, **progress})
 
+    def test_a_used_comment_cannot_create_a_second_job(self):
+        jobs = self.root / "factory" / "jobs"
+        ledger = Path.home() / ".factory-nomination-ledger"
+        self.assertTrue(ledger.is_relative_to(self.tools))  # the fixture's HOME, never the operator's
+        self.admitted()
+        [entry] = ledger.glob("c-*.json")
+        self.assertEqual(entry.name, f"c-{REPOSITORY_ID}-{COMMENT_ID}.json")
+        self.assertEqual((stat.S_IMODE(ledger.stat().st_mode), stat.S_IMODE(entry.stat().st_mode)),
+                         (0o700, 0o600))
+        recorded = entry.read_bytes()
+
+        def refused(name, message):
+            shutil.rmtree(jobs)  # stands for another, fresh checkout
+            state, _, provider, _ = self.admission(name=name)
+            drive(state, self.root, perform, read_provider=provider)
+            with self.assertRaisesRegex(ValidationError, message):
+                execute(state, self.root, self.approved(state, "create"), perform, read_provider=provider)
+            self.assertEqual(self.last_step(read_run(state)), ("create", "refused"))
+            self.assertEqual(list(jobs.glob("[0-9]*")), [])
+
+        refused("second", "nomination comment was already used")
+        self.assertEqual(entry.read_bytes(), recorded)
+
+        ledger.chmod(0o750)
+        entry.unlink()
+        refused("shared", "nomination ledger is unavailable")
+        self.assertEqual(list(ledger.glob("c-*.json")), [])
+        ledger.chmod(0o700)
+
+        real_fsync = os.fsync
+
+        def fail_on_parent(fd):
+            if os.path.samestat(os.fstat(fd), os.stat(ledger.parent)):
+                raise OSError("simulated sync failure")
+            real_fsync(fd)
+
+        with patch("os.fsync", fail_on_parent):
+            refused("unsynced", "nomination ledger is unavailable")
+        self.assertEqual(list(ledger.glob("c-*.json")), [])
+
+        def fail_on_ledger(fd):
+            if os.path.samestat(os.fstat(fd), os.stat(ledger)):
+                raise OSError("simulated sync failure after the entry")
+            real_fsync(fd)
+
+        with patch("os.fsync", fail_on_ledger):
+            refused("linked", "this comment may now be used up")
+        refused("after", "nomination comment was already used")
+
+    def test_a_comment_claimed_before_an_interrupted_publication_stays_used(self):
+        jobs = self.root / "factory" / "jobs"
+
+        def create(name, message, patcher):
+            state, _, provider, _ = self.admission(name=name)
+            drive(state, self.root, perform, read_provider=provider)
+            with patcher, self.assertRaisesRegex(ValidationError, message):
+                execute(state, self.root, self.approved(state, "create"), perform, read_provider=provider)
+            self.assertEqual(list(jobs.glob("[0-9]*")), [])
+
+        create("interrupted", "create was not confirmed",
+               patch("_intake_admission.publish", side_effect=OSError("simulated")))
+        create("again", "nomination comment was already used", contextlib.nullcontext())
+
+    def test_changed_ledger_module_refuses(self):
+        state, provider = self.admitted()
+        drive(state, self.root, perform, read_provider=provider)
+        approval = self.approved(state, "advance-spec")
+        path = self.root / "factory" / "bin" / "_nominated_ledger.py"
+        path.write_bytes(path.read_bytes() + b"\n")
+        executor = Mock()
+        with self.assertRaisesRegex(ValidationError, "trusted factory, profile or provider inputs differ"):
+            execute(state, self.root, approval, executor, read_provider=provider)
+        executor.assert_not_called()
+
     def rendered_card(self, state):
         with self.view_command(state) as url:
             [card] = self.render_nominator(url, JOB)
