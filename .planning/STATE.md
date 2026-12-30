@@ -50,6 +50,16 @@ Result: draft PR #4 opened. CI `offline-tests` on head `2b66cf4` (run 5270372315
 
 Maintainer decision 2026-12-30, later: "merge" ("Approve: merge after CI passes"). Permitted: marking PR #4 ready and merging it into `master` once CI passes on its latest head. Not permitted: `state-setup` against the real HOME, live runs, Phase 11 implementation. Commit `814535f` had no independent code review; the maintainer was told this.
 
+Addition 2026-12-30 (read with `gh pr view 4` and `gh run list` in the Phase 11 context session): PR #4 is **merged** into `master` as `11525ae` at 07:46:51Z. CI `Offline tests` run 52705030900 on its final head `51ea8b4` concluded `success` before the merge. This supersedes "Nothing pushed" and "the branch is not pushed" under Current Position.
+
+## Phase 11 context (authorized 2026-12-30 by the maintainer)
+
+Maintainer decision: "Approve: start Phase 11 context in a new session". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** planning records and local commits for Phase 11 context.
+
+**Not permitted:** product code; push; merge; live runs. No Gate A or Gate B is open for Phase 11. `state-setup` against the real HOME still needs its own approval.
+
 ## Gate A — Phase 10 (granted 2026-12-30 by the maintainer)
 
 Maintainer decision: "fix_and_gate_a" ("Approve: apply both fixes and grant Gate A; code review verifies them"). This is a receipt of the operator's decision, not proof of identity.
