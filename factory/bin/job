@@ -576,6 +576,13 @@ def label(kind, number, add=None, remove=None):
 
 WRITE_KINDS = ("issue-comment", "pr-comment", "label-add", "label-remove", "pr-close", "pr-ready",
                "branch-push", "branch-delete", "pr-merge")
+RETRY_LIMIT = 2  # engineering choice (D-11): retries of one write that was recorded as not sent
+
+
+def _retries(state_root):
+    from _retry_budget import OrdinaryRetries  # the only import of this module (D-11)
+
+    return OrdinaryRetries(state_root, retry_limit=RETRY_LIMIT)
 
 
 def remote_head(cwd, branch):
@@ -654,12 +661,15 @@ def report_contradiction(job_id, entry):
 def write_once(job, before, transition, kind, target, value, argv=None, cwd=None):
     """D-08: send one GitHub write of an ordinary job at most once. `before` is the job as it was loaded: it
     alone is saved, so a half-made transition is never persisted; `job` shares its `writes`. The intent is durable
-    before the send. While any write of the job is intended, nothing is sent. A confirmed match is skipped.
+    before the send. While any write of the job is intended, nothing is sent. A confirmed match is skipped, and a
+    match recorded as not sent is sent again only as a counted retry, inside a controller command (D-11).
 
     Comments (`target` a number, `value` the body) and labels (`value` comma-separated names, on an issue) are
     sent here. For the other kinds the caller builds `argv` in its own body: a whole git command for a branch
     (`target` the branch, `value` the pushed head, run in `cwd`), the arguments of `gh` for a pull request
     (`target` its number; for a merge `value` the head)."""
+    from _controller_claim import active_command_state
+
     require(job.get("pipeline") != "nominated", "write intents are only for ordinary jobs")
     helper = kind in ("issue-comment", "pr-comment", "label-add", "label-remove")
     require(kind in WRITE_KINDS and helper == (argv is None), "invalid write request")
@@ -672,15 +682,24 @@ def write_once(job, before, transition, kind, target, value, argv=None, cwd=None
                   if (item.get("transition"), item.get("kind"), item.get("target"), item.get("value")) == wanted), None)
     if entry is not None and entry["state"] == "confirmed":
         return
-    require(entry is None, f"{kind} was not sent before; sending it again needs a counted retry")
     cwd = cwd or REPO
     prior = None
     if kind in ("branch-push", "branch-delete"):
         prior = remote_head(cwd, target)
         require(prior is not None, f"{kind} was not sent: origin cannot be read")
-    entry = {"id": uuid.uuid4().hex, "transition": transition, "kind": kind, "target": target, "value": value,
-             "prior": prior, "state": "intended"}
-    writes.append(entry)
+    if entry is None:
+        entry = {"id": uuid.uuid4().hex, "transition": transition, "kind": kind, "target": target, "value": value,
+                 "prior": prior, "state": "intended"}
+        writes.append(entry)
+    else:  # recorded as not sent: sending it again is a counted retry, taken before the intent is saved
+        state = active_command_state()
+        require(state is not None, f"{kind} was not sent before; a retry needs a controller command")
+        try:
+            _retries(state["state_root"]).take(before["id"], f"{kind}-{evidence_digest(list(wanted))[:32]}",
+                                               PreDispatchRefused(f"{kind} was not sent"))
+        except Exception as exc:  # a retry error carries only a fixed category
+            raise Refused(f"{kind} was not sent again: {exc}") from None
+        entry.update(state="intended", prior=prior)
     save_intent(before)
     try:
         if kind in ("issue-comment", "pr-comment"):
@@ -706,8 +725,9 @@ def write_once(job, before, transition, kind, target, value, argv=None, cwd=None
 
 
 def cmd_reconcile(job):
-    """D-08: read back every intended write of an ordinary job in recorded order; nothing is ever sent. Runs
-    inside a controller command, also during a pause. Refused while anything stays unknown."""
+    """D-08, D-09: read back every intended write of an ordinary job in recorded order, then record a passed
+    builder check of a flagged job. Nothing is ever sent and the job does not advance. Runs inside a controller
+    command, also during a pause. Refused while anything stays unknown."""
     from _controller_claim import active_command_state
 
     require(active_command_state() is not None, "reconcile runs inside a controller command")
@@ -731,6 +751,16 @@ def cmd_reconcile(job):
         entry["state"] = "confirmed"
         save_confirmation(job)
         print(f"{job['id']}: {entry['kind']} confirmed by read-back")
+    record = job.get("resume_check")
+    if job.get("stage") == "build" and "resume_check" in job \
+            and not (isinstance(record, dict) and record.get("passed") is True):
+        failure = resume_check_failure(job)
+        if failure:
+            unknown.append(f"the builder outcome ({failure}), for which abandon is the way out")
+        else:  # the key stays: a builder stays refused until the job reaches gate
+            job["resume_check"] = {**(record if isinstance(record, dict) else {}), "passed": True}
+            save_durable(job, "resume check")
+            print(f"{job['id']}: builder check passed; advance to gate runs it again")
     require(not unknown, f"{job['id']}: still UNKNOWN, nothing was sent: {'; '.join(unknown)}")
     print(f"{job['id']}: reconciled")
 
@@ -930,6 +960,31 @@ def check_nominated_approver_evidence(job, head, decision):
             "exact-head approver invocation evidence is missing")
 
 
+def resume_check_failure(job):
+    """D-09: why the builder of the current round cannot be taken as finished after a takeover, or None. It needs
+    STATUS: READY, a `### Round <round>` entry under `## Log`, a clean tree, and the branch on origin and the one
+    open pull request at the local head. Read only; whatever cannot be read is a failure."""
+    try:
+        report = job_dir(job["id"]) / "build.md"
+        if first_line(report) != "STATUS: READY":
+            return "build.md does not say STATUS: READY"
+        if not re.search(rf"^### Round {int(job['round'])}(?![\w.])", section(report, "Log") or "", re.M):
+            return f"build.md has no '### Round {job['round']}' entry under ## Log"
+        if git(job, "status", "--porcelain").stdout.strip():
+            return "the worktree has uncommitted changes"
+        head = git(job, "rev-parse", "HEAD").stdout.strip()
+        if remote_head(job["worktree"], job["branch"]) != head:
+            return "the branch on origin is not at the local head"
+        prs = gh_json("pr", "list", "--head", job["branch"], "--state", "open",
+                      "--json", "number,headRefOid,isCrossRepository")
+        if not (len(prs) == 1 and prs[0]["headRefOid"] == head and prs[0]["isCrossRepository"] is False
+                and (not job.get("pr") or prs[0]["number"] == job["pr"])):
+            return "there is no single open pull request of the branch at the local head"
+    except Exception:  # not BaseException: an interrupt is never contained
+        return "its evidence cannot be read"
+    return None
+
+
 def next_round(job):
     job["round"] += 1
     round_dir(job).mkdir(exist_ok=True)
@@ -1002,6 +1057,10 @@ def advance(job, stage, *, expected_remote=None):
         next_round(job)
 
     elif old == "build" and stage == "gate":
+        if "resume_check" in job:  # D-09: after a takeover nobody knows whether the builder finished
+            failure = resume_check_failure(job)
+            require(not failure, f"the builder outcome is UNKNOWN after the takeover ({failure}); "
+                                 "abandon is the way out")
         status = first_line(d / "build.md")
         nominated = job.get("pipeline") == "nominated"
         if status == "STATUS: BLOCKED" and nominated:
@@ -1032,8 +1091,11 @@ def advance(job, stage, *, expected_remote=None):
             prs = gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
             require(len(prs) == 1, f"expected one open PR from {job['branch']}, found {len(prs)}")
             job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
+        job.pop("resume_check", None)
 
     elif old == "build":  # → needs-human
+        require("resume_check" not in job,
+                "the builder outcome is UNKNOWN after the takeover; abandon is the way out")
         status = first_line(d / "build.md")
         require(status == "STATUS: BLOCKED", f"build.md starts with {status!r}, not STATUS: BLOCKED")
         escalate(job, "The builder is blocked:\n\n" + (section(d / "build.md", "Blocked") or "(no Blocked section)"))

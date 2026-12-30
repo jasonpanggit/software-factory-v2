@@ -132,6 +132,10 @@ review finding and what you did about it, or why you didn't change anything.
 `## Summary` is 3 to 5 short bullets a human can skim on the dashboard. The
 detail goes in the sections below it.
 
+`## Log` must hold a `### Round <N>` entry for the current round, the round in
+your prompt. After a session takeover the factory treats a build without it as
+unfinished.
+
 Write `STATUS: BLOCKED` on the first line instead when you can't meet the spec:
 it contradicts itself, it needs a decision only a human can make, or something
 in the environment fails. Explain exactly what blocks you under a `## Blocked`

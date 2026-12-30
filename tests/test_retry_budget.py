@@ -206,7 +206,7 @@ class RetryTestCase(unittest.TestCase):
                 require_first_creation({"history": [{"outcome": "refused"}]}, "create")
 
     def test_retry_budget_is_unwired(self):
-        """E-14 stays NOT PRODUCED (UNKNOWN): the budget has no consumer in factory/bin."""
+        """One consumer only: job takes ordinary-job retries (D-11). The nomination RetryBudget stays unused."""
         def references(source):
             tree = ast.parse(source)
             found = [name for name in imported_modules(source) if name == "_retry_budget"]
@@ -220,7 +220,8 @@ class RetryTestCase(unittest.TestCase):
         self.assertIn("_retry_budget.py", [path.name for path in files])
         for path in files:
             if path.name != "_retry_budget.py":
-                self.assertEqual(references(path.read_text()), [], path.name)
+                expected = ["_retry_budget"] if path.name == "job" else []
+                self.assertEqual(references(path.read_text()), expected, path.name)
         for control in ("import _retry_budget\n", "from _retry_budget import RetryBudget\n",
                         "def lazy():\n    from _retry_budget import classify\n",
                         "import importlib\nimportlib.import_module('_retry_budget')\n"):
