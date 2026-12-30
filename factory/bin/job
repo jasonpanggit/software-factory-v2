@@ -2471,7 +2471,7 @@ def cmd_controller_takeover(approval=None, override=None):
     print_session_token(token)
 
 
-# ---- operator exits (Phase 11, D-13, D-14) -------------------------------------
+# ---- operator exits (Phase 11, D-13 to D-15) -----------------------------------
 # main() does not dispatch these commands yet.
 
 ATTESTED_STOPPED = ("attested, not verified: nothing from this job, including background agents and checks, "
@@ -2704,6 +2704,77 @@ def cmd_allow_new(job_id, approval_path):
         allow_retired(state_root, job_id)
         finish_action(home, started, at=epoch_seconds())
     print(f"a new job for issue #{approval['issue']} is allowed")
+
+
+def cmd_clear_pause(approval_path):
+    """OPER-01: remove the shared pause or barrier on the maintainer's approval naming its current generation, once
+    every job it names and every unfinished job is confirmed or abandoned. It runs its own controller command and
+    never touches the claim record, genesis or any other safety state."""
+    from _controller_claim import ClaimError, clear_barrier
+    from _nominated_runner import controller_command
+    from _safety_state import StateError, finish_action, start_action, use_approval
+
+    with controller_refusals():
+        with controller_command(REPO, command="clear-pause", environment=os.environ) as lease:
+            approval = read_operator_approval(approval_path, lease.record, "clear-pause", "generation")
+            asked, refusal, started = [], [], []
+
+            def may_clear(record):
+                """Runs under the reporters' lock on the record read there, immediately before the removal."""
+                asked.append(True)
+                try:
+                    require(approval["generation"] == (None if record is None else record.get("generation")),
+                            "clear refused: the approval does not name the current pause generation; "
+                            "read job controller-status")
+                    found = unsettled_for_clear(lease.state_root, record)
+                    require(not found, f"clear refused; not confirmed or abandoned: {', '.join(found)}")
+                    # Logged before the first removal.
+                    started.append(start_action(lease.home, "clear-pause", subject=None, at=epoch_seconds(),
+                                                fields=approval))
+                    use_approval(approval_path)
+                except (Refused, StateError, ClaimError, ValidationError) as exc:
+                    refusal.append(str(exc))  # the clear only reports that it did not happen
+                    return False
+                except Exception:
+                    refusal.append("clear refused: the job records cannot be checked")
+                    return False
+                return True
+
+            try:
+                cleared = clear_barrier(lease.state_root, may_clear)
+            except ClaimError as error:
+                if error.category != "contended":
+                    raise
+                raise Refused("clear refused: a failure report is in progress; try again when it is done") from None
+            if not cleared:
+                if refusal:
+                    raise Refused(refusal[0])
+                if not asked:
+                    raise Refused("clear refused: the pause record cannot be read; only the approved state reset "
+                                  "recovers it")
+                raise Refused("clear did not finish; whatever was not removed still blocks")
+            finish_action(lease.home, started[0], at=epoch_seconds())
+    print("shared pause cleared")
+
+
+def unsettled_for_clear(state_root, record):
+    """What still keeps the pause `record` (None: a barrier alone) from being cleared: each named job that is
+    neither here nor retired, and each named or unfinished job with an open effect that is not abandoned (D-15)."""
+    from _controller_claim import retired_record
+
+    jobs = {job["id"]: job for job in all_jobs()}  # refuses a record that cannot be read
+    named = set() if record is None else set(record["jobs"])
+    found = []
+    for name in sorted(named | {name for name, job in jobs.items() if job.get("stage") not in TERMINAL}):
+        job = jobs.get(name)
+        if job is None:
+            if retired_record(state_root, name) is None:
+                found.append(f"{name} (not found here)")
+        elif job.get("stage") != "abandoned" and (
+                unconfirmed_write(job) or unconfirmed_operation(job) or "resume_check" in job
+                and not (isinstance(job["resume_check"], dict) and job["resume_check"].get("passed") is True)):
+            found.append(name)
+    return found
 
 
 def main(argv):

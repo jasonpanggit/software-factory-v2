@@ -4,9 +4,10 @@ One ownership record, keyed on the configured TARGET repository and not on any r
 path, decides which single controller on this host may claim work or start
 protected effects of nomination-bound jobs. The record lives under
 `<state root>/controller/` (the state root is the account's safety-state
-directory, `_safety_state.state_directory()`; no production code builds this
-module today) beside a lock file that the holder keeps open for the life of the
-claim.
+directory, `_safety_state.state_directory()`; the session commands of `job` and the
+runner's lease in `_nominated_runner` build this module) beside a lock file that the
+holder keeps open for the life of the claim. The state root also keeps the retired
+job identities under `retired/`.
 
 A failure that cannot be recorded leaves a BARRIER. A shared report creates its
 own `shared-report-<random>.pending` file there before it writes the pause
@@ -14,12 +15,13 @@ record and removes it only after that write succeeded; while any such file
 exists every reader treats the shared pause as unreadable. When even that file
 cannot be made, the directory is made inaccessible (mode 0), which every reader
 refuses too. A job-local failure that can neither pause the job nor read it back
-as paused leaves the same barrier. A mode-0 directory can be turned into the
-marker file `controller.barrier` beside it (`convert_barrier`), which every
-reader refuses too and which removes nothing; only `clear_barrier`, on an exact
-yes, removes a barrier. One `flock` on the state root directory keeps reports,
-conversion and clear apart: a report holds it shared from before it lists the
-jobs until it returns, a clear needs it exclusively, and a report that cannot
+as paused leaves the same barrier. A takeover and the pause-exempt commands turn a
+mode-0 directory into the marker file `controller.barrier` beside it
+(`convert_barrier`), which every reader refuses too and which removes nothing.
+A barrier now has a clear: only `clear_barrier`, on an exact yes, removes one
+(`job clear-pause`, on an approval). One `flock` on the state root directory keeps
+reports, conversion and clear apart: a report holds it shared from before it lists
+the jobs until it returns, a clear needs it exclusively, and a report that cannot
 take it leaves the mode-0 barrier. `clear_shared_pause` (the recovery gate,
 which no command runs) does not take that lock: whoever connects it must add
 the lock first. Limits: when neither the file nor the mode change can be made,

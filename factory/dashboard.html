@@ -296,7 +296,7 @@ const COLUMNS = [
   { label: 'Review', who: 'routed reviewers', stages: ['review'] },
   { label: 'Approve', who: 'approver · merge', stages: ['approve', 'merging'] },
   { label: 'Needs human', who: 'you', stages: ['needs-human'], cls: 'human' },
-  { label: 'Done', who: 'merged · rejected · cancelled', stages: ['merged', 'rejected', 'cancelled'], cls: 'merged-col' },
+  { label: 'Done', who: 'merged · rejected · cancelled · abandoned', stages: ['merged', 'rejected', 'cancelled', 'abandoned'], cls: 'merged-col' },
 ]
 const STAGES = new Set(COLUMNS.flatMap((c) => c.stages))
 const LIVE = new Set(['intake', 'spec', 'build', 'gate', 'review', 'approve', 'merging'])
@@ -439,9 +439,11 @@ function card(job, rounds, currentGate = null) {
     (invalid || ['push-started', 'pr-started'].includes(pub) || ['ready-started', 'started'].includes(merge)))
   const live = LIVE.has(job.stage) && !unconfirmed
   const human = job.stage === 'needs-human'
-  const done = ['merged', 'rejected', 'cancelled'].includes(job.stage)
+  const done = ['merged', 'rejected', 'cancelled', 'abandoned'].includes(job.stage)
   const [num, ...slug] = job.id.split('-')
-  const flag = unconfirmed ? '<span class="flag wait">outcome unconfirmed</span>'
+  const flag = job.stage === 'abandoned'
+      ? `<span class="flag wait">abandoned</span>${unconfirmed ? '<span class="flag wait">outcome unconfirmed</span>' : ''}`
+    : unconfirmed ? '<span class="flag wait">outcome unconfirmed</span>'
     : human ? '<span class="flag">your call</span>'
     : job.stage === 'accepted' ? '<span class="flag wait">accepted by maintainer</span>'
     : job.stage === 'cancelled' ? '<span class="flag wait">cancelled before later work</span>'
@@ -546,16 +548,17 @@ async function loadJobs() {
   for (const entry of entries.filter((entry) => /^\.intake-intent-[a-f0-9]{32}\.json$/.test(entry))) {
     const intent = JSON.parse(await fetchText(`jobs/${entry}`))
     const id = intent?.identity?.job
-    if (!['pending', 'published', 'unpublished', 'cancelled'].includes(intent?.status) ||
+    if (!['pending', 'published', 'unpublished', 'cancelled', 'abandoned'].includes(intent?.status) ||
         typeof id !== 'string' || !/^[0-9]{3,}-[a-z0-9-]+$/.test(id) ||
         !Number.isSafeInteger(intent.identity.issue) || intent.identity.issue <= 0 ||
         intent.identity.action !== entry.slice(15, -5)) throw new Error('Invalid intake admission state')
-    if (intent.status === 'unpublished') continue
+    if (intent.status === 'unpublished' || intent.status === 'abandoned') continue
     if (intents.has(id)) throw new Error('Conflicting intake admission state')
     intents.set(id, intent)
   }
   const records = await Promise.all(ids.filter((id) => intents.get(id)?.status !== 'pending').map(async (id) => {
     const job = JSON.parse(await fetchText(`jobs/${id}/job.json`))
+    if (job.stage === 'abandoned') return job // its intake intent is closed
     if (job.admission || intents.has(id) || ['accepted', 'cancelled'].includes(job.stage)) {
       const intent = intents.get(id)
       if (intent?.status !== (job.stage === 'cancelled' ? 'cancelled' : 'published') ||

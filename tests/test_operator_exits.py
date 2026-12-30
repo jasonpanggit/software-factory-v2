@@ -970,7 +970,8 @@ const fs = require('fs')
 const [page, files] = [process.argv[1], JSON.parse(process.argv[2])]
 const script = fs.readFileSync(page, 'utf8').split('<script>')[1].split('</script>')[0]
 const elements = {}
-globalThis.document = { getElementById: (id) => (elements[id] ||= {}) }
+const element = () => ({ addEventListener() {} })
+globalThis.document = { addEventListener() {}, getElementById: (id) => (elements[id] ||= element()) }
 globalThis.DOMParser = class {
   parseFromString(text) {
     return { querySelectorAll: () => JSON.parse(text).map((href) => ({ getAttribute: () => href })) }

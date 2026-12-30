@@ -29,7 +29,7 @@ DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard.html"
 MAX_SOURCE = 1024 * 1024
 MAX_MESSAGE = 3 * 1024 * 1024
 STAGES = ("intake", "accepted", "needs-info", "spec", "build", "gate", "review", "approve",
-          "merging", "needs-human", "merged", "rejected", "cancelled")
+          "merging", "needs-human", "merged", "rejected", "cancelled", "abandoned")
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})")
 BLOCKER_TEXT = (PARKED,)
 LOCAL_RISK_NOTICE = ("Local-risk: Hooks may access credentials, act outside candidate paths, "
