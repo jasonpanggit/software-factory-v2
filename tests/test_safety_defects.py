@@ -776,8 +776,9 @@ class TakeoverTests(SafetyTestCase):
             found = takeover_references(path.read_text())
             if found:
                 uses[path.name] = found
-        # The one use in factory/bin: the releasing entry calls take_over. Nothing calls the entry itself.
-        self.assertEqual(uses, {"_recovery_gate.py": [("take_over_or_release", "take_over")]})
+        # The releasing entry calls take_over; `job controller-takeover` is the one caller of the entry (D-16).
+        self.assertEqual(uses, {"_recovery_gate.py": [("take_over_or_release", "take_over")],
+                                "job": [("cmd_controller_takeover", "take_over_or_release")]})
         for control in ("gate.take_over(a, b, c)\n", "def run(gate):\n    gate.take_over_or_release(a, b, c)\n",
                         "getattr(gate, 'take_over')(a, b, c)\n", "entry = gate.take_over\n"):
             with self.subTest(control=control):

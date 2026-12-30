@@ -32,7 +32,7 @@ import test_safety_state as safety  # a module import: its TestCases must not be
 from _controller_claim import ClaimError
 from _nominated_runner import ControllerRefused, controller_command, controller_run_lease, require_state_origin
 from _safety_state import StateError
-from _validation_state import PreDispatchRefused, ValidationError
+from _validation_state import PreDispatchRefused, ValidationError, locked_run
 
 CODE = ROOT / "factory" / "bin"
 TARGET = {"repository_id": safety.REPOSITORY_ID, "repository": safety.REPOSITORY}
@@ -213,9 +213,9 @@ class SessionTestCase(safety.SafetyStateTestCase):
         go.touch()
         process.communicate(timeout=60)
 
-    def orphan(self):
+    def orphan(self, token=TOKEN_A):
         """A factory child that outlives its killed parent. Returns (published, go file)."""
-        process, published, go = self.holder("parent")
+        process, published, go = self.holder("parent", token=token)
         process.kill()
         process.wait(timeout=30)
         return published, go
@@ -1966,6 +1966,318 @@ class CheckCommandTests(CommandTestCase):
         self.refused("not the controller", "cmd_controller_check", token=TOKEN_B)
         self.git("remote", "set-url", "origin", "https://github.com/example/other.git")
         self.refused("origin", "cmd_controller_check", token=token)
+
+
+# Another process tries to claim. argv: code directory, state root, repository id, repository.
+CONTENDER = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import _controller_claim
+target = {"repository_id": int(sys.argv[3]), "repository": sys.argv[4]}
+try:
+    _controller_claim.start_session(sys.argv[2], target, "0" * 64, clock=lambda: 9, checkout="/elsewhere",
+                                    pins="0" * 64, may_start=lambda record: True)
+    print("started")
+except _controller_claim.ClaimError as error:
+    print(error.category)
+"""
+
+
+class TakeoverCommandTests(CommandTestCase):
+    """The held session is TOKEN_A's, claimed in the first checkout."""
+
+    def takeover_approval(self, root=None, **changes):
+        status = self.status(root)
+        return self.approval(**{"replaces": status["replaces"], "checkout": status["checkout"],
+                                "old_session_stopped": True, **changes})
+
+    def takeover(self, *args, root=None):
+        return self.call("cmd_controller_takeover", *args, root=root)
+
+    def refused_takeover(self, text, *args, root=None):
+        """Refused with no token printed, nothing transferred, the files still there and both locks free."""
+        before = self.claim_record()
+        self.refused(text, "cmd_controller_takeover", *args, root=root)
+        self.assertEqual(self.claim_record(), before)
+        for path in filter(None, args):
+            self.assertTrue(os.path.exists(path), path)
+        self.assertLocksFree()
+
+    def assertLocksFree(self):
+        for name in ("claim.lock", "children.lock"):
+            with (self.claim_directory / name).open("r+") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertIsNone(_controller_claim.held_state_root())
+
+    def holder_digest(self):
+        return self.claim_record()["controller_id"]
+
+    def test_takeover_moves_the_session_and_flags_ordinary_builds(self):
+        self.claim_session()
+        self.put_job("001-job", round=2)
+        self.put_job("002-job", stage="gate")
+        self.put_job("003-job", stage="needs-human")
+        self.put_job("004-job", pipeline="nominated", candidate=None)
+        self.put_job("005-job", resume_check={"at": "earlier", "round": 1, "passed": True})
+        path = self.takeover_approval()
+        output = self.takeover(path)
+        token = self.token_of(output)
+        self.assertIn(token, output.strip().splitlines()[-1])
+        self.assertIn("attested, not verified: the old session and the agents, checks and shells it started are "
+                      "stopped", output)
+        self.assertEqual(self.files_holding(token), [])
+        self.assertFalse(os.path.exists(path))
+        record = self.claim_record()
+        self.assertEqual((record["epoch"], record["controller_id"], record["checkout"], record["released_at"],
+                          record["pins"]),
+                         (2, _controller_claim.session_digest(token), str(self.root), None,
+                          _controller_claim.code_digest(CODE)))
+        flags = {number: self.stored(f"00{number}-job").get("resume_check") for number in range(1, 6)}
+        self.assertEqual((flags[1]["round"], flags[1]["passed"], flags[5]["round"], flags[5]["passed"]),
+                         (2, False, 1, False))
+        self.assertRegex(flags[1]["at"], r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\Z")
+        self.assertEqual([flags[2], flags[3], flags[4]], [None, None, None])
+        self.assertEqual(self.actions(), [("controller-takeover", "started"), ("controller-takeover", "done")])
+        self.assertLocksFree()
+        self.refused("not the controller", "cmd_controller_check", token=TOKEN_A)
+        self.call("cmd_controller_check", "001-job", "reviewer-code", token=token)
+        self.refused("resume check", "cmd_controller_check", "001-job", "builder", token=token)
+
+    def test_takeover_is_refused_while_a_command_holds_the_lock(self):
+        self.claim_session()
+        path = self.takeover_approval()
+        process, _, go = self.holder()
+        before = self.claim_record()
+        self.refused("running", "cmd_controller_takeover", path)
+        self.assertEqual((self.claim_record(), os.path.exists(path)), (before, True))
+        self.finish(process, go)
+        self.token_of(self.takeover(path))
+
+    def test_takeover_is_refused_while_a_factory_child_outlives_its_parent(self):
+        self.claim_session()
+        path = self.takeover_approval()
+        published, go = self.orphan()
+        before = self.claim_record()
+        self.refused("running", "cmd_controller_takeover", path)
+        self.assertEqual((self.claim_record(), os.path.exists(path)), (before, True))
+        go.touch()
+        self.wait_until_gone(published["pid"])
+        self.token_of(self.takeover(path))
+
+    def test_a_wrong_or_reused_approval_is_refused(self):
+        self.claim_session()
+        cases = {
+            "another action": {"action": "claim-override"},
+            "another holder": {"replaces": "0" * 64},
+            "a released target": {"replaces": None},
+            "another checkout": {"checkout": str(self.tools)},
+            "another repository": {"repository": "example/other"},
+            "another repository id": {"repository_id": safety.OTHER_ID},
+            "the old session not stopped": {"old_session_stopped": False},
+            "a word instead of True": {"old_session_stopped": "yes"},
+            "an extra key": {"extra": 1},
+        }
+        for label, changes in cases.items():
+            with self.subTest(label):
+                self.refused_takeover("approval", self.takeover_approval(**changes))
+        inside = Path(self.takeover_approval())
+        moved = self.root / "approval.json"
+        inside.rename(moved)
+        self.refused_takeover("approval invalid", str(moved))
+        good = self.takeover_approval()
+        content = Path(good).read_bytes()
+        self.takeover(good)
+        self.refused_takeover_again(good, content)
+
+    def refused_takeover_again(self, path, content):
+        self.refused("approval invalid", "cmd_controller_takeover", path)
+        Path(path).write_bytes(content)  # the same text written again no longer names the holder
+        os.chmod(path, 0o600)
+        self.refused_takeover("current holder", path)
+
+    def test_a_held_takeover_run_record_refuses_before_the_approval_is_looked_at(self):
+        self.claim_session()
+        path = self.takeover_approval()
+        with locked_run(self.claim_directory / "takeover-run.json", nonblocking=True):
+            self.refused_takeover("transfer not authorized", path)
+        self.assertEqual(self.actions(), [])
+
+    def test_takeover_waits_for_unfinished_work_in_the_recorded_checkout(self):
+        self.claim_session()
+        other = self.other_checkout()
+        self.put_job()
+        path = self.takeover_approval()
+        self.refused_takeover("unfinished or unconfirmed", path, root=other)
+        self.drop_jobs()
+        self.token_of(self.takeover(path, root=other))
+        self.assertEqual(self.claim_record()["checkout"], str(other))
+
+    def test_a_gone_checkout_needs_the_override_too(self):
+        self.claim_session()
+        other = self.other_checkout()
+        (self.root / "factory" / "bin" / "job").rename(self.tools / "job-moved")
+        path = self.takeover_approval(root=other)
+        self.refused_takeover("claim-override", path, root=other)
+        wrong = self.approval("claim-override", checkout=str(other))
+        self.refused_takeover("another checkout", path, wrong, root=other)
+        override = self.approval("claim-override", checkout=str(self.root))
+        self.token_of(self.takeover(path, override, root=other))
+        self.assertEqual((os.path.exists(path), os.path.exists(override)), (False, False))
+        self.assertEqual(self.claim_record()["checkout"], str(other))
+        [started] = [event for event in self.events() if event.get("stage") == "started"]
+        self.assertEqual((started["action"], started["fields"]["claim_override"]["checkout"]),
+                         ("controller-takeover", str(self.root)))
+
+    def test_a_second_approval_for_the_same_holder_is_refused(self):
+        self.claim_session()
+        first, second = self.takeover_approval(), self.takeover_approval()
+        self.takeover(first)
+        self.refused_takeover("current holder", second)
+
+    def test_a_takeover_between_reading_and_transfer_refuses_the_second(self):
+        self.claim_session()
+        first, second = self.takeover_approval(), self.takeover_approval()
+        real, fired = _controller_claim.no_children, []
+
+        def first_runs_now(state_root):
+            if not fired:
+                fired.append(True)
+                self.token_of(self.takeover(first))
+            return real(state_root)
+
+        with patch.object(_controller_claim, "no_children", side_effect=first_runs_now):
+            self.refused("current holder", "cmd_controller_takeover", second)
+        self.assertEqual((self.claim_record()["epoch"], os.path.exists(first), os.path.exists(second)),
+                         (2, False, True))
+        self.assertLocksFree()
+
+    def test_a_claim_between_approval_and_transfer_is_refused(self):
+        self.claim_session()
+        path = self.takeover_approval()
+        real = _controller_claim.no_children
+
+        def another_session_claims(state_root):
+            self.call("cmd_controller_release", token=TOKEN_A)
+            self.start(TOKEN_B)
+            return real(state_root)
+
+        with patch.object(_controller_claim, "no_children", side_effect=another_session_claims):
+            self.refused("current holder", "cmd_controller_takeover", path)
+        self.assertEqual((self.holder_digest(), os.path.exists(path)),
+                         (_controller_claim.session_digest(TOKEN_B), True))
+        self.assertLocksFree()
+
+    def test_the_check_runs_under_the_locks(self):
+        self.claim_session()
+        path = self.takeover_approval()
+        functions = self.ns()["cmd_controller_takeover"].__globals__
+        real, seen = functions["require_previous_checkout"], []
+
+        def while_checking(*args):
+            self.assertStateBusy()
+            result = subprocess.run([sys.executable, "-B", "-c", CONTENDER, str(CODE), str(self.state),
+                                     str(safety.REPOSITORY_ID), safety.REPOSITORY], env=self.child_env(None),
+                                    capture_output=True, text=True, timeout=60)
+            seen.append(result.stdout.strip())
+            return real(*args)
+
+        with patch.dict(functions, {"require_previous_checkout": while_checking}):
+            self.takeover(path)
+        self.assertEqual(seen, ["contended"])
+
+    def test_nothing_ever_claimed_is_answered_with_claim(self):
+        self.initialized()
+        path = self.approval(replaces=None, checkout=None, old_session_stopped=True)
+        self.refused_takeover("job controller-claim", path)
+        self.assertEqual(self.claim_record()["epoch"], 0)
+
+    def test_a_released_claim_can_be_taken_over(self):
+        self.released()
+        path = self.takeover_approval()
+        self.token_of(self.takeover(path))
+        self.assertIsNone(self.claim_record()["released_at"])
+
+    def test_an_interrupted_takeover_is_listed_and_a_new_approval_completes_it(self):
+        points = {"after the event, before the transfer": (_safety_state, "use_approval", 1),
+                  "after the transfer, before the bind": (_controller_claim, "bind_session", 2)}
+        self.claim_session()
+        self.put_job()
+        for label, (module, name, epoch) in points.items():
+            with self.subTest(label):
+                before = self.claim_record()["epoch"]
+                path = self.takeover_approval()
+                with patch.object(module, name, side_effect=Interrupted):
+                    with self.assertRaises(Interrupted):
+                        self.takeover(path)
+                self.assertEqual(TOKEN_LINE.findall(self.printed), [])
+                self.assertEqual(self.claim_record()["epoch"], before + epoch - 1)
+                self.assertLocksFree()
+                listed = self.status()["unfinished_actions"]
+                self.assertEqual((listed[-1]["action"], listed[-1]["reason"]),
+                                 ("controller-takeover", "the maintainer said so"))
+                token = self.token_of(self.takeover(self.takeover_approval()))
+                self.assertEqual(self.status()["unfinished_actions"], [])
+                self.assertEqual(self.holder_digest(), _controller_claim.session_digest(token))
+                self.assertFalse(self.stored()["resume_check"]["passed"])
+
+    def test_a_lost_session_with_a_mode_0_barrier_has_a_way_out(self):
+        self.claim_session()
+        job = self.put_job()
+        record, content = self.claim_record(), job.read_bytes()
+        os.chmod(self.claim_directory, 0)
+        self.assertEqual(self.status()["barrier"], "mode 0")
+        path = self.approval(replaces=record["controller_id"], checkout=record["checkout"],
+                             old_session_stopped=True)
+        self.refused("mode 0", "cmd_controller_takeover", path)
+        self.assertEqual((os.path.exists(path), stat.S_IMODE(self.claim_directory.lstat().st_mode)), (True, 0))
+        output = self.takeover()
+        self.assertEqual(TOKEN_LINE.findall(output), [])
+        self.assertIn("nothing was taken over", output)
+        self.assertEqual((self.claim_record(), job.read_bytes()), (record, content))
+        self.assertTrue((self.state / "controller.barrier").exists())
+        self.assertEqual(self.actions(), [])
+        self.token_of(self.takeover(self.takeover_approval()))
+        self.assertEqual(_controller_claim.shared_pause_state(self.state), "unreadable")
+
+    def test_a_job_that_cannot_be_read_does_not_strand_the_claim(self):
+        self.claim_session()
+        self.put_job("001-job").write_text("junk")
+        self.put_job("002-job")
+        output = self.takeover(self.takeover_approval())
+        self.token_of(output)
+        self.assertIn("001-job cannot be read", output)
+        self.assertFalse(self.stored("002-job")["resume_check"]["passed"])
+
+    def test_a_wrong_origin_refuses_both_forms_and_writes_nothing(self):
+        self.claim_session()
+        path = self.takeover_approval()
+        self.git("remote", "set-url", "origin", "https://github.com/example/other.git")
+        before = self.listing()
+        self.refused_takeover("origin", path)
+        self.refused_takeover("origin")
+        self.assertEqual(self.listing(), before)
+
+    def test_lost_safety_state_leaves_the_approval_the_claim_and_the_jobs(self):
+        self.claim_session()
+        job = self.put_job()
+        path = self.takeover_approval()
+        lost = {"state record": self.record, "genesis": self.state / "genesis", "ledger": self.ledger}
+        for label, part in lost.items():
+            with self.subTest(label):
+                moved = self.tools / "moved"
+                part.rename(moved)
+                before = (job.read_bytes(), self.listing())
+                self.refused_takeover("safety state refused", path)
+                self.refused_takeover("safety state refused")
+                self.assertEqual((job.read_bytes(), self.listing()), before)
+                moved.rename(part)
+
+    def test_a_home_without_state_is_refused_and_left_as_it_is(self):
+        path = self.approval(replaces=None, checkout=None, old_session_stopped=True)
+        before = self.listing()
+        self.refused("not set up", "cmd_controller_takeover", path)
+        self.refused("not set up", "cmd_controller_takeover")
+        self.assertEqual((self.listing(), os.path.exists(path)), (before, True))
 
 
 if __name__ == "__main__":
