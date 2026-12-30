@@ -1267,8 +1267,8 @@ class ClearBarrierTests(BarrierTestCase):
         self.assertEqual((asked, self.left()), ([], (["pending"], 0o700)))
         process.kill()
         process.wait(timeout=30)
+        fcntl.flock(lock, fcntl.LOCK_UN)  # the older clear would wait on it
         self.assertReadersFailClosed()
-        fcntl.flock(lock, fcntl.LOCK_UN)
         self.assertIs(self.clear(), True)
         self.assertEqual(self.left(), ([], 0o700))
 

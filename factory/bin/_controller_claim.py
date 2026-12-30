@@ -14,11 +14,18 @@ record and removes it only after that write succeeded; while any such file
 exists every reader treats the shared pause as unreadable. When even that file
 cannot be made, the directory is made inaccessible (mode 0), which every reader
 refuses too. A job-local failure that can neither pause the job nor read it back
-as paused leaves the same barrier. No command clears a barrier. Limits: when
-neither the file nor the mode change can be made, or there is no claim directory
-yet, only the job pauses that succeeded hold; deleting `shared-pause.json` or a
-pending file by hand, or restoring the directory's mode by hand, removes that
-barrier.
+as paused leaves the same barrier. A mode-0 directory can be turned into the
+marker file `controller.barrier` beside it (`convert_barrier`), which every
+reader refuses too and which removes nothing; only `clear_barrier`, on an exact
+yes, removes a barrier. One `flock` on the state root directory keeps reports,
+conversion and clear apart: a report holds it shared from before it lists the
+jobs until it returns, a clear needs it exclusively, and a report that cannot
+take it leaves the mode-0 barrier. `clear_shared_pause` (the recovery gate,
+which no command runs) does not take that lock: whoever connects it must add
+the lock first. Limits: when neither the file nor the mode change can be made,
+or there is no claim directory yet, only the job pauses that succeeded hold;
+deleting `shared-pause.json`, a pending file or the marker by hand, or
+restoring the directory's mode by hand, removes that barrier.
 
 A CONTROLLER SESSION (Phase 11, D-01) is a lasting claim held by a token across many processes. The same
 record carries it: `controller_id` is the SHA-256 digest of the token (the only stored form), with `checkout`,
@@ -77,6 +84,8 @@ SHARED_PAUSE_NAME = "shared-pause.json"
 SHARED_PAUSE_LOCK = "shared-pause.lock"
 # One per report that has not (yet) recorded its pause: shared-report-<random>.pending (the barrier).
 PENDING_PREFIX, PENDING_SUFFIX = "shared-report-", ".pending"
+# The converted form of a mode-0 barrier, in the state root beside the claim directory.
+BARRIER_MARKER = "controller.barrier"
 MAX_BYTES = 4096
 CONTROLLER_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RECORD_KEYS = frozenset({"version", "repository_id", "repository", "controller_id", "epoch", "acquired_at"})
@@ -599,6 +608,44 @@ def require_session(record, digest, *, checkout, pins):
         raise ClaimError("code changed")
 
 
+def release_session(state_root, target, digest, *, clock):
+    """Give the target up at a clean finish. Needs the command lock of this process and the holder's digest;
+    the record keeps its holder, epoch, checkout and pins."""
+    target = _target(target)
+    held = _command_held()
+    if held is None or held["name"] != LOCK_NAME or held["state_root"] != os.path.abspath(state_root):
+        raise ClaimError("not held")
+    now = clock() if callable(clock) else None
+    if not _int(now):
+        raise ClaimError("invalid argument")
+    with _Directory(state_root) as directory:
+        record = _read_record(directory, target)
+        require_session(record, digest, checkout=record.get("checkout"), pins=None)
+        new = {**record, "released_at": now}
+        try:
+            write_private(directory, RECORD_NAME, _encode(new), replace=True)
+        except (OSError, ValidationError):
+            raise ClaimError("record unreadable") from None
+    return new
+
+
+def bind_session(checkout, pins):
+    """Bind the claim this process holds (`require_held`, after a takeover) to a checkout and its code."""
+    held = require_held()
+    if not (_checkout_text(checkout) and _digest_text(pins)):
+        raise ClaimError("invalid argument")
+    new = {**held, "checkout": checkout, "released_at": None, "pins": pins}
+    content = _encode(new)
+    if len(content) > MAX_BYTES:
+        raise ClaimError("invalid argument")
+    with _Directory(held.state_root) as directory:
+        try:
+            write_private(directory, RECORD_NAME, content, replace=True)
+        except (OSError, ValidationError):
+            raise ClaimError("record unreadable") from None
+    return new
+
+
 # ---- the per-command lock and the child lock ----------------------------------
 
 # Separate from _HELD: a command holds these descriptors for its own run only, reentrant in one process.
@@ -744,7 +791,7 @@ def adopt_session(state_root, target, digest, *, home):
     Adopting again replaces it. It proves nothing by itself: the check still compares it with the record."""
     global _ADOPTED
     target = _target(target)
-    if not (_digest_text(digest) and os.path.isabs(home)):
+    if not (_digest_text(digest) and isinstance(home, (str, os.PathLike)) and os.path.isabs(home)):
         raise ClaimError("invalid argument")
     _ADOPTED = {"state_root": Path(os.path.abspath(state_root)), "target": target, "digest": digest,
                 "home": str(home)}
@@ -832,24 +879,60 @@ def _read_shared_pause(directory):
 
 
 def _read_shared_barrier(directory):
-    """What every reader of the shared pause uses: a pending report file means a failure was not recorded, so
-    the pause is unreadable; otherwise the pause record."""
+    """What every reader of the shared pause uses: a pending report file means a failure was not recorded, and
+    the barrier marker means a mode-0 barrier was converted, so the pause is unreadable; otherwise the pause
+    record."""
     try:
         names = os.listdir(directory)
     except OSError:
         raise ClaimError("record unreadable") from None
     if any(name.startswith(PENDING_PREFIX) and name.endswith(PENDING_SUFFIX) for name in names):
         raise ClaimError("record unreadable")
-    return _read_shared_pause(directory)
+    try:
+        os.stat(f"../{BARRIER_MARKER}", dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return _read_shared_pause(directory)
+    except OSError:
+        pass
+    raise ClaimError("record unreadable")
+
+
+def _lock_state_root(state_root, operation):
+    """The one lock between reporters, conversion and clear: an flock on the state root directory itself, so
+    there is no lock file to lose. The caller closes the descriptor, which releases it."""
+    fd = os.open(os.path.abspath(state_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, operation)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _close_claim_directory(state_root):
+    """The mode-0 barrier by path (best effort), never through a link."""
+    path = _directory_path(state_root)
+    try:
+        if stat.S_ISDIR(os.lstat(path).st_mode):
+            os.chmod(path, 0)
+    except OSError:
+        pass
 
 
 @contextmanager
 def _barrier(state_root):
     """Open the claim directory and durably create this report's own pending file; yields (directory, name).
-    The file stays unless the caller removes it. When it cannot be made, the directory is made inaccessible
-    instead (a metadata change that works on a full disk; best effort) and ClaimError is raised."""
-    opened = False
+    The file stays unless the caller removes it. The reporters' lock is held shared from before the file is
+    made until exit. When the lock cannot be taken or the file cannot be made, the directory is made
+    inaccessible instead (a metadata change that works on a full disk; best effort) and ClaimError is raised."""
+    opened, lock = False, None
     try:
+        try:
+            lock = _lock_state_root(state_root, fcntl.LOCK_SH)
+        except FileNotFoundError:
+            raise ClaimError("not initialized") from None
+        except OSError:
+            raise ClaimError("record unreadable") from None
         with _Directory(state_root) as directory:
             opened = True
             name = f"{PENDING_PREFIX}{secrets.token_hex(16)}{PENDING_SUFFIX}"
@@ -866,14 +949,98 @@ def _barrier(state_root):
                 raise ClaimError("record unreadable") from None
             yield directory, name
     except (ClaimError, OSError):
-        if not opened:  # the directory could not be opened: the same change by path, never through a link
-            path = _directory_path(state_root)
-            try:
-                if stat.S_ISDIR(os.lstat(path).st_mode):
-                    os.chmod(path, 0)
-            except OSError:
-                pass
+        if not opened:  # the directory could not be opened or locked: the same change by path
+            _close_claim_directory(state_root)
         raise
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+def _is_closed_directory(state_root):
+    """True for our own real claim directory with mode 0."""
+    try:
+        metadata = os.lstat(_directory_path(state_root))
+    except OSError:
+        return False
+    return stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.getuid() and not stat.S_IMODE(metadata.st_mode)
+
+
+def convert_barrier(state_root):
+    """Turn a mode-0 barrier into the marker file, so the holder can reach its ways out. The marker is durable
+    BEFORE the mode changes, so no reader ever sees the barrier gone. Nothing is removed and the pause keeps
+    blocking, so this is not an operator action. True when it converted."""
+    if not _is_closed_directory(state_root):
+        return False
+    try:
+        lock = _lock_state_root(state_root, fcntl.LOCK_SH)
+        try:
+            if not _is_closed_directory(state_root):
+                return False
+            try:
+                os.close(os.open(BARRIER_MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                                 dir_fd=lock))
+            except FileExistsError:
+                pass
+            os.fsync(lock)
+            os.chmod(_directory_path(state_root), 0o700)
+        finally:
+            os.close(lock)
+    except OSError:
+        raise ClaimError("record unreadable") from None
+    return True
+
+
+def clear_barrier(state_root, may_clear):
+    """Remove the whole barrier (pending report files, the pause record and last the marker) only when
+    `may_clear(record or None)` returns exactly True. `may_clear` reads; it must not report a failure, which
+    would wait on this clear's own lock.
+
+    The reporters' lock is taken exclusively first ("contended": a report or a conversion is running) and
+    kept to the end. A record that is unreadable or does not validate is never cleared. The claim record,
+    genesis and the witnesses are never touched. True when everything is gone, else False; whatever was not
+    removed keeps blocking."""
+    try:
+        lock = _lock_state_root(state_root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ClaimError("contended") from None
+    except OSError:
+        raise ClaimError("record unreadable") from None
+    try:
+        with _Directory(state_root) as directory:
+            pause_lock = os.open(SHARED_PAUSE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600,
+                                 dir_fd=directory)
+            try:
+                fcntl.flock(pause_lock, fcntl.LOCK_EX)
+                pending = [name for name in os.listdir(directory)
+                           if name.startswith(PENDING_PREFIX) and name.endswith(PENDING_SUFFIX)]
+                try:
+                    record = _read_shared_pause(directory)
+                except ClaimError:
+                    return False
+                try:
+                    allowed = may_clear(None if record is None else dict(record)) is True
+                except Exception:
+                    allowed = False
+                if not allowed:
+                    return False
+                for name in pending:
+                    os.unlink(name, dir_fd=directory)
+                if record is not None:
+                    os.unlink(SHARED_PAUSE_NAME, dir_fd=directory)
+                os.fsync(directory)
+                try:
+                    os.unlink(BARRIER_MARKER, dir_fd=lock)
+                except FileNotFoundError:
+                    pass
+                os.fsync(lock)
+                return True
+            finally:
+                os.close(pause_lock)
+    except OSError:
+        return False
+    finally:
+        os.close(lock)
 
 
 def _pause_authority(authority, job):
@@ -982,10 +1149,31 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
 
     A report that cannot be recorded leaves a barrier (see the module docstring): a shared report before its
     record is written, a job-local report when the jobs cannot be listed or the named job neither pauses nor
-    reads back as paused; both raise 'record unreadable'. An unknown job id writes nothing."""
+    reads back as paused; both raise 'record unreadable'. An unknown job id writes nothing.
+
+    The reporters' lock is held shared from before the jobs are listed until the report returns or raises, so
+    a clear cannot run between the pause record and the job pauses. When it cannot be taken, the report still
+    pauses the jobs it can, leaves the mode-0 barrier and raises 'record unreadable'."""
     scope = classify(kind)
     if not callable(clock) or (scope == "job-local") != (job_id is not None):
         raise ClaimError("invalid argument")
+    lock, unlocked = None, False
+    try:
+        lock = _lock_state_root(state_root, fcntl.LOCK_SH)
+    except FileNotFoundError:
+        pass  # no state root, so no claim directory: there is nothing a clear could remove
+    except OSError:
+        unlocked = True
+    try:
+        return _record_and_pause(state_root, kind, scope, unlocked, authority=authority, store=store,
+                                 clock=clock, job_id=job_id)
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+def _record_and_pause(state_root, kind, scope, unlocked, *, authority, store, clock, job_id):
+    """The body of `report_failure`; `unlocked` when the reporters' lock could not be taken."""
     enumeration_error = None
     try:
         active = {job["id"]: job for job in store.active_bound_jobs()}
@@ -1005,6 +1193,10 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
     else:
         targets = [active[name] for name in sorted(active)]
     record_error = None
+    if unlocked:
+        # Closed BEFORE any job is paused, so a crash part-way still fails closed.
+        _close_claim_directory(state_root)
+        record_error = ClaimError("record unreadable")
     if scope == "shared":
         try:
             with _barrier(state_root) as (directory, pending):  # before the lock and the record
@@ -1050,6 +1242,10 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
         if scope != "job-local":
             raise  # the shared record or its pending file already blocks progress
         unconfirmed = True
+    finally:
+        if unlocked:
+            # A clear is not excluded without the lock: close again, in case one ran during the job pauses.
+            _close_claim_directory(state_root)
     if unconfirmed:
         # may_progress being False now is not enough: the same transient fault can block both the pause and
         # the read, and the unpaused job would resume when it clears.

@@ -183,8 +183,12 @@ class ControllerRefused(ValidationError):
 
 def _refusal(error):
     """A ClaimError or StateError as a refusal."""
-    return ControllerRefused(_REFUSAL_TEXT.get(error.category, str(error))
-                             if type(error).__name__ == "ClaimError" else str(error))
+    return ControllerRefused(_REFUSAL_TEXT.get(error.category, str(error)))
+
+
+def _kept_session():
+    """The session of a checked command already running in this process, or None."""
+    return _CONTROLLER if _CONTROLLER is not None and _CONTROLLER["pid"] == os.getpid() else None
 
 
 def _absolute_home(environment):
@@ -206,7 +210,7 @@ def _controller_session(environment):
             digest = session_digest(token)
         except ClaimError:
             raise ControllerRefused("no controller session") from None
-    kept = _CONTROLLER if _CONTROLLER is not None and _CONTROLLER["pid"] == os.getpid() else None
+    kept = _kept_session()
     known = kept or adopted_session()
     if known is not None and digest not in (None, known["digest"]):
         raise ControllerRefused(_REFUSAL_TEXT["not holder"])
@@ -300,7 +304,8 @@ def _restore_environment(name, value):
 def _enter_controller(held, session, checkout, command, verify_origin, ledger_later, verifying):
     """The checks, in their fixed order. Everything taken here is released through `held`."""
     from _controller_claim import (ClaimError, active_command_state, code_digest, command_lock, command_nonce,
-                                   require_session, session_record, set_command_state, shared_pause_state)
+                                   convert_barrier, require_session, session_record, set_command_state,
+                                   shared_pause_state)
     from _safety_state import StateError, locked, read_record, require_state, state_directory
     from _state_genesis import verify
 
@@ -320,6 +325,8 @@ def _enter_controller(held, session, checkout, command, verify_origin, ledger_la
     if adopted is not None and (os.path.realpath(adopted["state_root"]), adopted["target"]) != (str(state_root),
                                                                                                 target):
         raise ClaimError("target mismatch")
+    if command in PAUSE_EXEMPT:
+        convert_barrier(state_root)  # a mode-0 barrier keeps blocking, as a marker the holder can get past
     # The command lock, then the holder.
     held.enter_context(command_lock(state_root, target, nonce=session["nonce"]))
     session["nonce"] = command_nonce()
@@ -404,8 +411,7 @@ def controller_run_lease(root, repository, environment, *, verifying=False):
                                state_directory)
     from _state_genesis import verify
 
-    known = (_CONTROLLER if _CONTROLLER is not None and _CONTROLLER["pid"] == os.getpid() else None
-             ) or adopted_session()
+    known = _kept_session() or adopted_session()
     home = known["home"] if known else _absolute_home(environment)
 
     @contextmanager
