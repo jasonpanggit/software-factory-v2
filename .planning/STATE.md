@@ -5,11 +5,11 @@ milestone_name: Single-Host Intake and Controller Safety
 current_phase: 11
 current_phase_name: Single-Host Controller Safety and Operator Exits
 status: planning
-stopped_at: Phase 10 complete, ready to plan Phase 11
-last_updated: "2026-12-30T07:28:53.035Z"
+stopped_at: Phase 11 context gathered
+last_updated: "2026-12-30T08:08:40.002Z"
 last_activity: 2026-12-30
-last_activity_desc: Phase 10 complete, transitioned to Phase 11
-state_head: 814535f9ac72fba61d6c3b3e9e9c48598b24dc09
+last_activity_desc: Phase 11 context gathered
+state_head: 637fd6d7f6595ef3abd529406317a36bf802efbb
 progress:
   total_phases: 4
   completed_phases: 1
@@ -35,7 +35,7 @@ Phase: 11 — Single-Host Controller Safety and Operator Exits
 Plan: Not started
 Status: Ready to plan. v0.4 roadmap approved on 2026-12-30 (a receipt of the decision, not proof of identity). The Phase 10 Gate A below is used; no gate is open for Phase 11 and no Gate B is open. Nothing pushed.
 Last activity: 2026-12-30 — Phase 10 complete offline. Full suite 942 tests OK, no skips, temporary HOME. Lock check under the real HOME: PASS (approved once). Security check: 23 of 23 threats closed. Verification passed, 45/45 with one override. Maintainer decision "fix_two_and_close" (two fixes made, barrier crash limit and witness-on-load accepted); the fixes commit `814535f` had no independent code review. HOST-06 is NOT accepted: only nomination admission and the runner re-check stop until Phase 11.
-Next action: plan Phase 11 (`/gsd-plan-phase 11`, after its context is gathered). Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from this code refuse until that is approved; the branch is not pushed.
+Next action: plan Phase 11 (`/gsd-plan-phase 11`); its context was gathered on 2026-12-30. Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from this code refuse until that is approved; the branch is not pushed.
 
 
 ## Phase 10 push and draft PR (authorized 2026-12-30 by the maintainer)
@@ -59,6 +59,8 @@ Maintainer decision: "Approve: start Phase 11 context in a new session". This is
 **Permitted:** planning records and local commits for Phase 11 context.
 
 **Not permitted:** product code; push; merge; live runs. No Gate A or Gate B is open for Phase 11. `state-setup` against the real HOME still needs its own approval.
+
+Addition 2026-12-30: context gathered. The maintainer's answers in forms are D-01 to D-15 in `phases/11-single-host-controller-safety-and-operator-exits/11-CONTEXT.md`. They include two permitted existing-test changes for the plan (D-10, D-11); nothing changes before Gate A. The "Nothing pushed" wording under Current Position is superseded by the PR #4 addition above; the Phase 11 context commits are local only.
 
 ## Gate A — Phase 10 (granted 2026-12-30 by the maintainer)
 
@@ -406,10 +408,10 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 ## Session Continuity
 
 Last offline verification: 2026-12-30 (Phase 10, 942 tests OK)
-Last session: 2026-12-30T04:09:12.484Z
-Stopped at: Phase 10 complete, ready to plan Phase 11
+Last session: 2026-12-30T08:08:39.938Z
+Stopped at: Phase 11 context gathered
 Evidence: [Phase 10 verification](phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md)
-Resume file: .planning/phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md
+Resume file: .planning/phases/11-single-host-controller-safety-and-operator-exits/11-CONTEXT.md
 
 The frontier plan review flagged GSD's default commit behavior and a
 confirmation-before-presentation ordering risk. The maintainer's
