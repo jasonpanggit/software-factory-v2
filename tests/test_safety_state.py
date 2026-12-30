@@ -462,10 +462,11 @@ class ResetTests(ResetTestCase):
         [event] = [json.loads(path.read_text()) for path in (self.state / "events").iterdir()]
         self.assertEqual((event["kind"], event["at"], event["reason"], event["replaces"], event["retired"]),
                          ("reset", 2 * SETUP_TIME, "genesis record damaged", old_id, retired.name))
+        namespace = self.job()
         for created_at in (SETUP_TIME + 1, 2 * SETUP_TIME):
             with self.subTest(created_at=created_at):
-                with self.assertRaisesRegex(self.job()["Refused"], "comment too old"):
-                    self.job()["require_safety_state"](block(3, created_at))
+                with self.assertRaisesRegex(namespace["Refused"], "comment too old"):
+                    namespace["require_safety_state"](block(3, created_at))
                 self.assertClaimRefused(block(3, created_at))
         self.claim(block(3, 2 * SETUP_TIME + 1), job_id="003-job")
         with self.assertRaisesRegex(ValidationError, "nomination comment was already used"):
@@ -510,7 +511,7 @@ class InterruptedResetTests(ResetTestCase):
             try:
                 namespace["cmd_state_setup"](repository_id, repository, approval=str(approval))
             except namespace["Refused"] as exc:
-                self.assertIn("unreadable", str(exc))
+                self.assertRegex(str(exc), "unreadable|approval invalid")
                 return True
         return False
 

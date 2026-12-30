@@ -2,7 +2,8 @@
 
 Everything sits directly under HOME, at fixed names that no factory flag or
 variable changes: the state directory, the replay ledger, and an existence
-record kept apart from both. Only `job state-setup` creates them. Reading never
+record kept apart from both. Only `job state-setup` creates them, and only its
+`--reset` with a maintainer's approval file replaces them. Reading never
 creates, repairs or syncs anything, and absent, partial or unreadable state
 refuses. The record is written last, so an interrupted setup reads as partial.
 
@@ -19,7 +20,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from _validation_state import ValidationError, open_directory, read_regular, write_private
+from _validation_state import (GENESIS_ID, ValidationError, open_directory, read_regular, write_private)
 
 STATE_DIRECTORY = ".factory-safety-state"
 RECORD_NAME = ".software-factory-record.json"  # another prefix, so one glob does not remove both
@@ -31,6 +32,8 @@ EVENTS = "events"
 MAX_BYTES = 4096
 RECORD_KEYS = frozenset({"version", "genesis_id", "repository_id", "repository", "created_at",
                          "comment_cutoff", "digest"})
+APPROVAL_KEYS = frozenset({"approved", "action", "repository_id", "repository", "replaces", "reason",
+                           "no_factory_process_running"})
 CATEGORIES = ("not set up", "partial", "unreadable", "ledger unavailable", "target mismatch",
               "comment too old", "already set up", "healthy", "busy", "inside checkout", "approval invalid",
               "invalid argument")
@@ -180,6 +183,82 @@ def require_fresh(root):
         _owner_directory(ledger, "ledger unavailable", "ledger unavailable")
 
 
+def read_reset_approval(path, root, repository_id, repository):
+    """The maintainer's approval for one reset. A receipt of the decision, not proof of identity."""
+    try:
+        path = Path(os.path.abspath(path))
+        _require_outside(root, path)
+        with open_directory(path.parent) as directory:
+            approval = json.loads(read_regular(directory, path.name, MAX_BYTES, private=True))
+    except (StateError, OSError, ValueError, ValidationError):
+        raise StateError("approval invalid") from None
+    if not (isinstance(approval, dict) and set(approval) == APPROVAL_KEYS
+            and approval["approved"] is True and approval["no_factory_process_running"] is True
+            and approval["action"] == "state-reset"
+            and type(approval["repository_id"]) is int and approval["repository_id"] == repository_id
+            and approval["repository"] == repository
+            and (approval["replaces"] is None or isinstance(approval["replaces"], str)
+                 and GENESIS_ID.fullmatch(approval["replaces"]))
+            and isinstance(approval["reason"], str) and approval["reason"].strip()
+            and len(approval["reason"]) <= 500):
+        raise StateError("approval invalid")
+    return approval
+
+
+def use_reset_approval(path, root, approval, *, verify_genesis):
+    """Delete a valid approval, then refuse unless it may reset the state that is there now.
+
+    The file is gone before anything else happens, so each approval is used at most once."""
+    path = Path(os.path.abspath(path))
+    try:
+        os.unlink(path)
+        _sync(path.parent)
+    except OSError:
+        raise StateError("approval invalid") from None
+    try:
+        replaced = read_record()["genesis_id"]
+    except StateError:
+        replaced = None
+    if approval["replaces"] != replaced:
+        raise StateError("approval invalid")
+    home = _home()
+    _require_outside(root, home / STATE_DIRECTORY, home / LEDGER, home / RECORD_NAME)
+    try:
+        require_state(root, approval["repository_id"], verify_genesis=verify_genesis)
+    except StateError:
+        pass
+    else:
+        raise StateError("healthy")
+    if os.path.lexists(home / LEDGER):
+        _owner_directory(home / LEDGER, "ledger unavailable", "ledger unavailable")
+
+
+def retire(now):
+    """Take the old state out of use, deleting no state directory or ledger entry.
+
+    Returns the retired directory's name, or None when there was none. The reset marker comes first and is
+    never removed, so no later plain setup treats this HOME as new."""
+    home = _home()
+    retired = None
+    try:
+        with open_directory(home) as directory:
+            try:
+                os.close(os.open(RESET_MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                                 dir_fd=directory))
+            except FileExistsError:
+                pass
+        _sync(home)
+        (home / RECORD_NAME).unlink(missing_ok=True)
+        _sync(home)  # from here on, every interruption reads as partial
+        if os.path.lexists(home / STATE_DIRECTORY):
+            retired = f"{STATE_DIRECTORY}.retired-{now}-{uuid.uuid4().hex}"
+            os.rename(home / STATE_DIRECTORY, home / retired)
+        _sync(home)
+    except OSError:
+        raise StateError("unreadable") from None
+    return retired
+
+
 def prepare_state_directory():
     """Create the state directory, owner-only and durable, before anything is written into it."""
     home = _home()
@@ -199,6 +278,8 @@ def finish(record_fields, event_fields):
         if not os.path.lexists(ledger):
             os.mkdir(ledger, 0o700)
         _sync(home)
+        if event_fields["kind"] == "reset":
+            (ledger / LEDGER_MARKER).unlink(missing_ok=True)  # bound to the retired state
         with open_directory(ledger) as handle:
             write_private(handle, LEDGER_MARKER,
                           _encode({"version": 1, "genesis_id": body["genesis_id"]}), replace=False)
