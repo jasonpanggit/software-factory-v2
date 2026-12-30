@@ -54,13 +54,15 @@ judged under the counter lock (O-18). The counter persists per job in its own fi
 
 Durable accounting (remediation A, F7): an attempt that proceeds to dispatch is RESERVED in the counter before the new
 authority is installed (record, then act), so a crash between the two leaves it counted; only a clean refusal of
-the transition, which changed nothing, releases that reservation. A `c-<job>.started` history marker is written
-before the first counter, so a counter file that goes missing is refused ('state unreadable'), never read as
-zero. The counter is also cross-checked against the authority's own history (every installed resume was reserved
-first), which covers a deleted recovery directory. A job that never had a record starts at zero.
+the transition, which changed nothing, releases that reservation. A witness (`<state root>/witness/c-<job>`) and a
+`c-<job>.started` history marker are written before the first counter, so a counter that was written and is now
+missing, also with its whole directory, is refused ('state unreadable'), never read as zero. The counter is also
+cross-checked against the authority's own history (every installed resume was reserved first). A job that never
+had a record starts at zero.
 
-The attempt-counter files carry no genesis header and are not covered by plan 08-06's consistency check
-(limitation). No network, environment, subprocess or wall clock: the clock is injected.
+A counter carries the store's genesis header (both absent is the legacy shape) and is refused when it differs.
+The counters are not a family of plan 08-06's consistency check, and lock files carry no state and no header.
+No network, environment, subprocess or wall clock: the clock is injected.
 """
 
 import fcntl
@@ -76,7 +78,8 @@ from _controller_claim import (CLAIM_DIRECTORY, SHARED_PAUSE_NAME, ClaimError, a
                                held_state_root, require_held, shared_pause_record)
 from _effect_checkpoint import bind_digest, effect_name
 from _effect_fence import FenceDescription, FenceError, authorize_transfer, reconcile, same_host_evidence
-from _nomination_authority import CONFIRMED, STARTED, UNKNOWN, AuthorityError, NominationAuthority
+from _nomination_authority import (CONFIRMED, STARTED, UNKNOWN, AuthorityError, NominationAuthority, record_witness,
+                                   witness_present)
 from _nomination_store import JOB_ID, NominationBindingError, NominationStoreError, gate_store
 from _validation_state import ValidationError, locked_run, open_directory, read_regular, write_private
 
@@ -160,31 +163,44 @@ class RecoveryGate:
 
     @staticmethod
     def _valid_counter(data):
-        return (isinstance(data, dict) and set(data) == COUNTER_KEYS and data["version"] == 1
+        return (isinstance(data, dict) and set(data) - {"genesis_id"} == COUNTER_KEYS and data["version"] == 1
                 and type(data["attempts"]) is int and data["attempts"] >= 0
                 and all(data[key] is None or (isinstance(data[key], str) and SHA256.fullmatch(data[key]))
                         for key in ("last_counted", "last_poll")))
 
+    def _header(self):
+        try:
+            return self.authority.store.genesis_id()
+        except NominationStoreError:
+            raise GateError("state unreadable") from None
+
     def _read_counter(self, job_id):
         zero = {"version": 1, "attempts": 0, "last_counted": None, "last_poll": None}
-        path = self.state_root / RECOVERY_DIRECTORY
-        if not path.is_dir():
+
+        def never_written():
+            """Zero only when nothing was witnessed: a witnessed counter that is missing is lost accounting."""
+            if witness_present(self.state_root, f"c-{job_id}"):
+                raise GateError("state unreadable")
             return zero
+
+        path = self.state_root / RECOVERY_DIRECTORY
         try:
+            if not path.is_dir():
+                return never_written()
             with open_directory(path) as handle:
                 try:
                     data = json.loads(read_regular(handle, f"c-{job_id}.json", MAX_BYTES, private=True))
                 except FileNotFoundError:
-                    # A counter that was never written is zero; one that WAS written (its history marker
-                    # exists) and is now missing is lost accounting, never a reset (remediation A, F7).
+                    # A counter that was never written is zero; one that WAS written (its history marker or
+                    # witness exists) and is now missing is lost accounting, never a reset (remediation A, F7).
                     try:
                         os.stat(f"c-{job_id}.started", dir_fd=handle, follow_symlinks=False)
                     except FileNotFoundError:
-                        return zero
+                        return never_written()
                     raise GateError("state unreadable") from None
         except (OSError, ValueError, ValidationError):
             raise GateError("state unreadable") from None
-        if not self._valid_counter(data):
+        if not self._valid_counter(data) or data.get("genesis_id") != self._header():
             raise GateError("state unreadable")
         return data
 
@@ -204,8 +220,8 @@ class RecoveryGate:
 
     def _update(self, job_id, change):
         """Apply `change(data)` to the job's counter under its lock and persist it; returns change's result.
-        The history marker is written before the counter, so a counter file that later goes missing is
-        detected rather than read as zero."""
+        The witness and the history marker are written before the counter, so a counter that later goes missing
+        is detected rather than read as zero."""
         path = self.state_root / RECOVERY_DIRECTORY
         try:
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -218,6 +234,10 @@ class RecoveryGate:
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     data = self._read_counter(job_id)
                     result = change(data)
+                    header = self._header()
+                    if header is not None:
+                        data["genesis_id"] = header
+                    record_witness(self.state_root, f"c-{job_id}")
                     try:
                         write_private(handle, f"c-{job_id}.started", b"1\n", replace=False)
                     except FileExistsError:

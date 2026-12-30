@@ -18,7 +18,10 @@ Contract:
   ledger), a confirmed effect, a missing claim and the declared limit; otherwise it persists the
   incremented count FIRST, then takes a NEW attempt identity from the attempt registry (plan 08-05).
 - The count lives per job and per effect in this module's own file (`<state root>/retry/b-<job>.json`),
-  persists across restart, and is never touched by reconcile.
+  persists across restart, and is never touched by reconcile. A witness (`<state root>/witness/b-<job>`) is
+  recorded before the first write, so a count that was written and is now missing is refused ('state
+  unreadable'), never read as zero. The file carries the store's genesis header (both absent is the legacy
+  shape). The lock file carries no state and no header.
 
 No network, environment, subprocess or wall clock.
 """
@@ -30,7 +33,7 @@ from pathlib import Path
 
 from _controller_claim import ClaimError, require_held
 from _effect_fence import EFFECT, FenceError
-from _nomination_authority import CONFIRMED, STARTED, UNKNOWN, AuthorityError
+from _nomination_authority import CONFIRMED, STARTED, UNKNOWN, AuthorityError, record_witness, witness_present
 from _nomination_store import JOB_ID, NominationBindingError, NominationStoreError
 from _validation_state import PreDispatchRefused, ValidationError, open_directory, read_regular, write_private
 
@@ -59,7 +62,7 @@ def classify(error):
 
 
 def _valid(data):
-    return (isinstance(data, dict) and set(data) == {"version", "retries"} and data["version"] == 1
+    return (isinstance(data, dict) and set(data) - {"genesis_id"} == {"version", "retries"} and data["version"] == 1
             and isinstance(data["retries"], dict) and len(data["retries"]) <= MAX_EFFECTS
             and all(isinstance(name, str) and EFFECT.fullmatch(name) and type(count) is int and count >= 0
                     for name, count in data["retries"].items()))
@@ -84,14 +87,32 @@ class RetryBudget:
             raise RetryError("invalid argument")
         return job_id
 
+    def _header(self):
+        try:
+            return self.authority.store.genesis_id()
+        except NominationStoreError:
+            raise RetryError("state unreadable") from None
+
+    def _witnessed(self, job_id):
+        try:
+            return witness_present(self.state_root, f"b-{job_id}")
+        except OSError:
+            raise RetryError("state unreadable") from None
+
+    def _missing(self, job_id):
+        """No count on disk: empty only when none was ever written."""
+        if self._witnessed(job_id):
+            raise RetryError("state unreadable")
+        return {"version": 1, "retries": {}}
+
     def _read(self, handle, job_id):
         try:
             data = json.loads(read_regular(handle, f"b-{job_id}.json", MAX_BYTES, private=True))
         except FileNotFoundError:
-            return {"version": 1, "retries": {}}
+            return self._missing(job_id)
         except (OSError, ValueError, ValidationError):
             raise RetryError("state unreadable") from None
-        if not _valid(data):
+        if not _valid(data) or data.get("genesis_id") != self._header():
             raise RetryError("state unreadable")
         return data
 
@@ -100,7 +121,7 @@ class RetryBudget:
         job_id = self._names(job, effect)
         path = self.state_root / RETRY_DIRECTORY
         if not path.is_dir():
-            return 0
+            return self._missing(job_id)["retries"].get(effect, 0)
         try:
             with open_directory(path) as handle:
                 return self._read(handle, job_id)["retries"].get(effect, 0)
@@ -148,6 +169,10 @@ class RetryBudget:
                     if effect not in data["retries"] and len(data["retries"]) >= MAX_EFFECTS:
                         raise RetryError("state unreadable")
                     data["retries"][effect] = count + 1
+                    header = self._header()
+                    if header is not None:
+                        data["genesis_id"] = header
+                    record_witness(self.state_root, f"b-{job_id}")  # before the count: a lost count is refused
                     write_private(handle, f"b-{job_id}.json", (json.dumps(data, sort_keys=True) + "\n").encode(),
                                   replace=True)
                 finally:
