@@ -483,6 +483,7 @@ def _barrier(state_root):
             except OSError:
                 try:
                     os.fchmod(directory, 0)
+                    os.fsync(directory)
                 except OSError:
                     pass
                 raise ClaimError("record unreadable") from None
@@ -660,9 +661,15 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
         except OSError:
             record_error = ClaimError("record unreadable")
     paused, unreachable = [], []
-    for job in targets:
-        (paused if _pause_authority(authority, job) else unreachable).append(job["id"])
-    if scope == "job-local" and unreachable and not _reads_paused(authority, targets[0]):
+    try:
+        for job in targets:
+            (paused if _pause_authority(authority, job) else unreachable).append(job["id"])
+        unconfirmed = scope == "job-local" and unreachable and not _reads_paused(authority, targets[0])
+    except Exception:
+        if scope != "job-local":
+            raise  # the shared record or its pending file already blocks progress
+        unconfirmed = True
+    if unconfirmed:
         # may_progress being False now is not enough: the same transient fault can block both the pause and
         # the read, and the unpaused job would resume when it clears.
         with _barrier(state_root):

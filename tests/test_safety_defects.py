@@ -607,6 +607,29 @@ class BarrierTests(SafetyTestCase):
                 self.assertEqual(len(self.pending(box)), 1)
                 self.assert_readers_fail_closed(box, job)
 
+    def test_an_unexpected_pause_error_in_a_job_local_report_leaves_a_barrier(self):
+        for name, error in (("runtime", RuntimeError("injected")), ("filesystem", OSError("injected"))):
+            with self.subTest(name):
+                box, job = self.box_and_job(f"unexpected-{name}")
+                with patch.object(box.authority, "pause", side_effect=error):
+                    self.refused_report(box, "check failed", job["id"])
+                self.assertFalse(box.authority.load(job)["paused"])
+                self.assert_readers_fail_closed(box, job)
+
+    def test_the_inaccessible_mode_is_synced(self):
+        box, _ = self.box_and_job()
+        controller = box.directory / "controller"
+        real, synced_modes = os.fsync, []
+
+        def fsync(fd):
+            if os.path.samestat(os.fstat(fd), os.lstat(controller)):
+                synced_modes.append(stat.S_IMODE(os.fstat(fd).st_mode))
+            return real(fd)
+
+        with failing_pending_create(), patch.object(os, "fsync", side_effect=fsync):
+            self.refused_report(box)
+        self.assertIn(0, synced_modes)
+
     def test_a_job_local_job_that_reads_back_as_paused_needs_no_barrier(self):
         box, job = self.box_and_job()
         real = box.authority.pause

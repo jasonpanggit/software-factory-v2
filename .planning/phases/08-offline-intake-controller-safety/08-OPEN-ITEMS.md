@@ -569,3 +569,15 @@ listed here are as they were.
 - Tests: `tests/test_safety_job_defects.py`, `RecoveryTests`.
 - Remains: `KeyboardInterrupt` and other `BaseException`s are not contained, by design. With no readable
   `job.json` the error is quiet, not a refusal.
+
+## Phase 10 corrections (recorded 2026-12-30, after the independent code review)
+
+The review returned REVISE. These add to the O-19 and O-24 entries above and do not replace them.
+
+- O-24, fixed: an unexpected error from a job-local pause or read-back now leaves the barrier, and the mode 0
+  fallback is synced.
+- O-24, limit: when the claim directory cannot be opened, the mode change is made by path and cannot be synced, so
+  a crash can lose it and leave no barrier.
+- O-19, limit: a recovery, retry or attempt-registry record written before this phase gets a witness only when it
+  is next issued or taken, not when it is read or spent; until then its deletion reads as never written. No code in
+  `factory/bin` or `scripts/` calls `configure`, so no production record of this kind exists.
