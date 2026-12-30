@@ -34,8 +34,8 @@ v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 a
 Phase: 10 (Durable Safety State and Known Defects) — PLANNED, AWAITING GATE A
 Plan: 0 of 4 executed
 Status: v0.4 roadmap approved by the maintainer on 2026-12-30 ("approve"; a receipt of the decision, not proof of identity, and not Gate A). Design and planning only; no Gate A or Gate B is open. Nothing pushed.
-Last activity: 2026-12-30 — Phase 10 planned (4 plans, 3 waves). Plan checker: 0 blockers, warnings fixed. Frontier review: REVISE; its one re-check also returned REVISE (2 blockers, 2 warnings). Those four were fixed afterwards and are NOT independently re-checked.
-Next action: the maintainer reviews the plans and the exact D-07 and D-08 test edits (in `10-01-PLAN.md`) and decides Gate A. Nothing is implemented before that.
+Last activity: 2026-12-30 — Phase 10 planned (4 plans, 3 waves). Plan checker: 0 blockers, warnings fixed. Frontier review: REVISE; its one re-check also returned REVISE (2 blockers, 2 warnings), fixed afterwards. The maintainer chose an extra check of those four fixes before Gate A ("recheck_then_gate_a"); it returned REVISE (a job-local failure can be lost when the pause cannot be written; the crash-safety truth overstates). Those two are open. Gate A is NOT granted.
+Next action: the maintainer decides how to settle the two open findings. Nothing is implemented before an explicit Gate A.
 
 
 ## Gate A — replay protection on the live path (granted 2026-12-30 by the maintainer)
