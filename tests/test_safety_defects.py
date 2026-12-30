@@ -630,6 +630,18 @@ class BarrierTests(SafetyTestCase):
             self.refused_report(box)
         self.assertIn(0, synced_modes)
 
+    def test_a_failing_clock_still_leaves_a_barrier_and_pauses_the_jobs(self):
+        def raising():
+            raise RuntimeError("injected")
+
+        for name, clock in (("raises", raising), ("not an integer", lambda: "now")):
+            with self.subTest(name):
+                box, job = self.box_and_job(f"clock-{len(name)}")
+                box.clock = clock
+                self.refused_report(box)
+                self.assertTrue(box.authority.load(job)["paused"])
+                self.assert_readers_fail_closed(box, self.unnamed_job(box))
+
     def test_a_job_local_job_that_reads_back_as_paused_needs_no_barrier(self):
         box, job = self.box_and_job()
         real = box.authority.pause

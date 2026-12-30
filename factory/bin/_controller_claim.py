@@ -607,9 +607,7 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
     record is written, a job-local report when the jobs cannot be listed or the named job neither pauses nor
     reads back as paused; both raise 'record unreadable'. An unknown job id writes nothing."""
     scope = classify(kind)
-    if not callable(clock) or not _int(clock()):
-        raise ClaimError("invalid argument")
-    if (scope == "job-local") != (job_id is not None):
+    if not callable(clock) or (scope == "job-local") != (job_id is not None):
         raise ClaimError("invalid argument")
     enumeration_error = None
     try:
@@ -644,7 +642,13 @@ def report_failure(state_root, kind, *, authority, store, clock, job_id=None):
                         existing = _read_shared_pause(directory)
                     except ClaimError:
                         existing = None  # an invalid record is replaced by a valid one: still paused
-                    record = {"version": 1, "at": existing["at"] if existing else clock(),
+                    try:
+                        now = clock()  # inside the barrier: a failing clock still leaves it
+                    except Exception:
+                        now = None
+                    if not _int(now):
+                        raise ClaimError("record unreadable")
+                    record = {"version": 1, "at": existing["at"] if existing else now,
                               "kinds": sorted({*(existing["kinds"] if existing else ()), kind}),
                               "jobs": sorted({*(existing["jobs"] if existing else ()), *active}),
                               "generation": secrets.token_hex(16)}

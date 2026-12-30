@@ -45,7 +45,7 @@ class StateError(Exception):
     def __init__(self, category):
         if category not in CATEGORIES:
             category = "unreadable"
-        message = f"safety state refused: {category}; the factory stays stopped"
+        message = f"safety state refused: {category}; the nomination path stays stopped"
         if category == "ledger unavailable":
             message = f"nomination ledger is unavailable; {message}"
         super().__init__(message)

@@ -669,7 +669,7 @@ class RunnerStateTests(unittest.TestCase):
 
     def assert_next_effect_refused(self, state, provider, message):
         executor = Mock(wraps=perform)
-        expected = f"nomination check refused: {message}; the factory stays stopped; transition not dispatched"
+        expected = f"nomination check refused: {message}; the nomination path stays stopped; transition not dispatched"
         with self.assertRaisesRegex(ValidationError, re.escape(expected)):
             drive(state, self.root, executor, read_provider=provider)
         executor.assert_not_called()

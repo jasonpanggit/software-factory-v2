@@ -151,7 +151,7 @@ factory/bin/job state-setup REPOSITORY_ID OWNER/NAME
   this change is adopted as it is; its entries are not read.
 
 **Refusals.** Admission refuses with
-`safety state refused: <category>; the factory stays stopped`, and the re-check
+`safety state refused: <category>; the nomination path stays stopped`, and the re-check
 before each later effectful action with `nomination check refused: ...`. A
 problem with the ledger itself is not refused by the first admission check: it
 is refused when the comment is claimed, before the job is published, with

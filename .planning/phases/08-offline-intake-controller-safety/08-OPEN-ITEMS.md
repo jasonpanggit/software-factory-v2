@@ -582,3 +582,12 @@ The review returned REVISE. These add to the O-19 and O-24 entries above and do 
   is next issued or taken, not when it is read or spent; until then its deletion reads as never written. A search
   found no code in `factory/bin` or `scripts/` that calls `configure` or otherwise builds these records in
   production. That is a statement about the current code; it does not show that no such file exists anywhere.
+
+Maintainer decision 2026-12-30: "fix_two_and_close" (a receipt, not proof of identity).
+
+- Accepted as limits: the barrier can be lost in a crash (the two O-24 cases above); loading a Phase 8 authority
+  record writes its witness, because "a read creates nothing" applies to the account safety state only.
+- Fixed: a clock that raises or returns a non-integer now leaves the barrier and pauses the jobs; the refusal
+  message says "the nomination path stays stopped".
+- For Phase 11: the genesis-loss guard (O-06) works only when the store is built with `genesis_check`; the
+  connecting code must require it.
