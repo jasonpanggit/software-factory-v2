@@ -686,6 +686,26 @@ class RunnerStateTests(unittest.TestCase):
         self.assert_next_effect_refused(state, provider, "safety state refused: partial")
         self.assertFalse(record.exists())
 
+    def test_a_job_whose_ledger_is_removed_dispatches_no_effect(self):
+        state, provider = self.admitted()
+        ledger = self.state_file(".factory-nomination-ledger")
+        shutil.rmtree(ledger)
+        self.assert_next_effect_refused(
+            state, provider, "nomination ledger is unavailable; safety state refused: ledger unavailable")
+        self.assertFalse(ledger.exists())
+
+    def test_a_ledger_lost_before_create_publishes_nothing(self):
+        state, target, provider, _ = self.admission(name="lost-before-create")
+        drive(state, self.root, perform, read_provider=provider)
+        approval = self.approved(state, "create")
+        ledger = self.state_file(".factory-nomination-ledger")
+        shutil.rmtree(ledger)
+        with self.assertRaisesRegex(ValidationError, "nomination ledger is unavailable"):
+            execute(state, self.root, approval, perform, read_provider=provider)
+        self.assertEqual(self.last_step(read_run(state)), ("create", "refused"))
+        self.assertFalse((self.root / "factory" / "jobs" / target).exists())
+        self.assertFalse(ledger.exists())
+
     def test_after_a_reset_the_same_job_is_refused(self):
         state, provider = self.admitted()
         record = self.state_file(".software-factory-record.json")

@@ -150,6 +150,17 @@ def require_nomination(root, run, grant):
             raise
     except Exception:
         raise PreDispatchRefused(f"nomination check refused: {category}; transition not dispatched") from None
+    # After the provenance checks, so that their refusals keep precedence.
+    from _safety_state import StateError, require_newer, require_state
+    from _state_genesis import verify
+
+    try:
+        require_newer(require_state(root, block["repository_id"], verify_genesis=verify), block["created_at"])
+    except StateError as exc:
+        # create goes on to claim(), which runs the same check and refuses a ledger problem before publishing.
+        if exc.category == "ledger unavailable" and (run.get("active") or {}).get("operation") == "create":
+            return
+        raise PreDispatchRefused(f"nomination check refused: {exc}; transition not dispatched") from None
 
 
 class UncertainAction(ValidationError):
