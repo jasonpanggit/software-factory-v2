@@ -3,7 +3,8 @@
 
 LOCAL SAME-HOST EXCLUSION ONLY. There is no cross-host guarantee, no fence mechanism exists (DR-06
 stays UNRESOLVED) and recovery across hosts is BLOCKED and not claimed. Phase 8 delivers recovery
-against fakes: it is NOT a usable production recovery path, and nothing in production calls it (P8-D1).
+against fakes: it is NOT a usable production recovery path, and nothing in production calls evaluate or
+resume (P8-D1). The takeover entry alone has a caller, `job controller-takeover` (Phase 11, D-16).
 Complete INTAKE-01 and HOST-02 stay unmet in v0.3.
 
 Resume is a contract only (fake executor); real cmd_publish re-entry not changed (P8-D2). `resume`
@@ -293,11 +294,11 @@ class RecoveryGate:
 
     # ---- same-host exclusion ------------------------------------------------------------
 
-    def take_over_or_release(self, controller_id, jobs, run_path):
+    def take_over_or_release(self, controller_id, jobs, run_path, *, confirm=None):
         """The ONLY sanctioned takeover entry: take_over, releasing the claim it took after any failed step
         (O-05), so a replacement that could not establish exclusion does not keep holding it. The durable
         epoch stays advanced. A claim this process held before the call is left alone. Returns take_over's
-        result unchanged. Takeover is NOT enabled on the live path: nothing calls this."""
+        result unchanged. Its one caller in factory/bin is `job controller-takeover` (D-16)."""
         root = str(self.state_root)
         held_before = held_state_root() == root
 
@@ -305,7 +306,7 @@ class RecoveryGate:
             return not held_before and held_state_root() == root
 
         try:
-            result = self.take_over(controller_id, jobs, run_path)
+            result = self.take_over(controller_id, jobs, run_path, confirm=confirm)
         except BaseException:
             if taken_here():
                 reset_claim()
@@ -316,7 +317,7 @@ class RecoveryGate:
             reset_claim()
         return result
 
-    def take_over(self, controller_id, jobs, run_path):
+    def take_over(self, controller_id, jobs, run_path, *, confirm=None):
         """Same-host replacement: take the run lock without contention, take the claim for a new epoch
         through the transfer authorizer (the evidence is same-host exclusion: the run lock was free),
         then spend every previous epoch's attempt identity of the given jobs.
@@ -334,19 +335,24 @@ class RecoveryGate:
         DISPATCH is what is gated: `evaluate` and `resume` dispatch nothing while any escaped effect is not
         terminal or any previous epoch's identity is unspent, and the previous epochs' identities are
         spent here (a late result is quarantined). Where spending fails, the result is not established and
-        the gate stays blocked ('exclusion not established')."""
+        the gate stays blocked ('exclusion not established').
+
+        `confirm(previous record)`, when given, is asked under claim.lock immediately before a transfer, only
+        once the exclusion evidence is granted, and must return exactly True. It is not asked when no prior
+        epoch exists."""
         for job in jobs:
             self._job_id(job)
         try:
             with locked_run(run_path, nonblocking=True):
-                return self._take(controller_id, jobs, True)
+                return self._take(controller_id, jobs, True, confirm=confirm)
         except (ValidationError, OSError) as error:
             excluded = False if isinstance(getattr(error, "__cause__", None), BlockingIOError) else None
-        return self._take(controller_id, jobs, excluded)
+        return self._take(controller_id, jobs, excluded, confirm=confirm)
 
-    def _take(self, controller_id, jobs, excluded):
+    def _take(self, controller_id, jobs, excluded, *, confirm=None):
         def authorizer(previous, _controller_id):
-            return authorize_transfer(same_host_evidence(previous["epoch"], excluded), previous).granted is True
+            granted = authorize_transfer(same_host_evidence(previous["epoch"], excluded), previous).granted is True
+            return granted and (confirm is None or confirm(previous) is True)
 
         try:
             claim = acquire(self.state_root, self.target, controller_id, clock=self.clock, authorizer=authorizer)

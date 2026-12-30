@@ -2308,6 +2308,113 @@ def cmd_controller_release():
     print("controller released")
 
 
+def flag_resume_checks():
+    """D-09: after a takeover nobody knows whether a builder ran, so every ordinary job in build must pass the
+    resume check. Returns the numbered folders that cannot be read; they are reported and not refused, because
+    abandoning one needs the session this takeover gives."""
+    require(not JOBS.is_symlink(), "invalid jobs directory; inspect before recovery")
+    if not JOBS.exists():
+        return []
+    unread = []
+    for path in sorted(JOBS.iterdir()):
+        name = path.name
+        if name.startswith(("proof-", ".")):
+            continue
+        record = None if path.is_symlink() else read_job_record(path)
+        if record is None or record.get("id") != name:
+            if job_number(name) is not None:
+                unread.append(name)
+        elif record.get("stage") == "build" and record.get("pipeline") not in ("nominated", "single-issue"):
+            job = load(name)  # a job in use stops the takeover here; it can be run again
+            job["resume_check"] = {"at": now(), "round": job.get("round"), "passed": False}
+            save_durable(job, "takeover resume check")
+    return unread
+
+
+def cmd_controller_takeover(approval=None, override=None):
+    """D-02, D-16: move a held claim to a new session on the maintainer's approval. Nothing checks that the old
+    session is stopped. Without an approval it only turns a mode-0 barrier into the marker and reports."""
+    from types import SimpleNamespace
+
+    from _controller_claim import (CLAIM_DIRECTORY, TAKEOVER_RUN_NAME, ClaimError, barrier_report, bind_session,
+                                   code_digest, convert_barrier, new_token, no_children, reset_claim,
+                                   session_digest, session_record)
+    from _nominated_runner import require_state_origin
+    from _nomination_authority import NominationAuthority
+    from _recovery_gate import RecoveryGate
+    from _safety_state import StateError, finish_action, read_approval, start_action, use_approval
+
+    with controller_state() as (home, state_root, target, _):
+        require_state_origin(REPO, target["repository"])
+        if approval is None:
+            converted = convert_barrier(state_root)
+            print("mode 0 barrier turned into the marker; it blocks until an approved clear" if converted
+                  else "no mode 0 barrier to convert")
+            print("nothing was taken over")
+            print_controller_status(home, target)
+            return
+        allowed = read_approval(approval, REPO, action="controller-takeover",
+                                extra_keys=("replaces", "checkout", "old_session_stopped"))
+        require(allowed["repository_id"] == target["repository_id"]
+                and allowed["repository"] == target["repository"], "takeover approval names another repository")
+        require(allowed["old_session_stopped"] is True, "takeover approval must state old_session_stopped true")
+        require(barrier_report(state_root)["barrier"] != "mode 0",
+                "takeover refused: barrier mode 0; run job controller-takeover without an approval first")
+        # An epoch only grows, so this holds at the transfer; a claim with no prior epoch asks no confirmation.
+        require(session_record(state_root, target)["epoch"] > 0,
+                "takeover refused: nothing was ever claimed; run job controller-claim")
+        refusal, started = [], []
+
+        def confirm(previous):
+            """Runs under claim.lock on the record read there, immediately before the transfer."""
+            try:
+                holder = None if previous.get("released_at") is not None else previous["controller_id"]
+                require(allowed["replaces"] == holder,
+                        "takeover approval does not name the current holder; read job controller-status")
+                require(allowed["checkout"] == previous.get("checkout"),
+                        "takeover approval does not name the recorded checkout")
+                overriding = require_previous_checkout(previous.get("checkout"), override, target)
+                fields = {**allowed, "claim_override": overriding} if overriding else allowed
+                started.append(start_action(home, "controller-takeover", subject=None, at=epoch_seconds(),
+                                            fields=fields))
+                use_approval(approval)
+                if overriding:
+                    use_approval(override)
+            except (Refused, StateError) as exc:
+                refusal.append(str(exc))  # the claim only reports "transfer not authorized"
+                return False
+            return True
+
+        token = new_token()
+        store = SimpleNamespace(directory=state_root / "nominations")
+        gate = RecoveryGate(state_root, target, NominationAuthority(store, None, None, None), None, epoch_seconds,
+                            attempt_limit=1)
+        try:
+            # claim.lock is not taken here: the claim reports "contended" while any command holds it (D-02).
+            with no_children(state_root):
+                result = gate.take_over_or_release(session_digest(token), [],
+                                                   state_root / CLAIM_DIRECTORY / TAKEOVER_RUN_NAME,
+                                                   confirm=confirm)
+                if not result["established"]:
+                    if result["category"] == "contended":
+                        raise Refused("takeover refused: a factory command is running")
+                    raise Refused(refusal[0] if refusal else f"takeover refused: {result['category']}")
+                unread = flag_resume_checks()
+                bind_session(str(REPO), code_digest(BIN))
+        except ClaimError as error:
+            if error.category != "contended":
+                raise
+            raise Refused("takeover refused: a process started by a factory command is still running") from None
+        finally:
+            reset_claim()
+        finish_action(home, started[0], at=epoch_seconds())
+    for name in unread:
+        print(f"warning: job {name} cannot be read and has no resume check; abandon it")
+    print("attested, not verified: the old session and the agents, checks and shells it started are stopped")
+    print("controller takeover done")
+    print_session_token(token)
+
+
 def main(argv):
     if not argv or argv[0] in {"-h", "--help"}:
         print(__doc__.strip())
