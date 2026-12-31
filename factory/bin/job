@@ -1533,7 +1533,7 @@ def publish_session_job(job, issue, operator_login, nomination, approval, note, 
     """Publish a session-admitted job. Each step is durable before the next, so `reconcile` settles any
     interruption: the form binding, the owning checkout, the store binding, then the whole folder in staging,
     renamed into place only with its job.json inside."""
-    from _nominated_runner import active_context, write_intake_note
+    from _nominated_runner import active_context, record_versions, write_intake_note
 
     state_root = active_context().state_root
     job_id, acceptance = job["id"], approval["intake_acceptance"]
@@ -1556,6 +1556,7 @@ def publish_session_job(job, issue, operator_login, nomination, approval, note, 
             "reopened_job": approval["reopen_job"]}
         job["updated"] = now()
         job["nomination"] = nomination_bind(nomination, job_id)
+        record_versions(REPO, state_root, job_id, "admission")  # before the job can be seen (SAFE-02)
         intake = (f"DECISION: ACCEPT\nRISK: {acceptance['risk']}\n"
                   f"SURFACES: {', '.join(acceptance['surfaces'])}\n\n"
                   f"Accepted by the maintainer in the per-job form ({acceptance['reference']}). "

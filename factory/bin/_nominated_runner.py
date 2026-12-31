@@ -16,6 +16,7 @@ from http.client import HTTPException
 from pathlib import Path
 from types import SimpleNamespace
 
+from _config import non_model_config
 from _dashboard_proof import capture_ui_snapshot, dashboard_asset, observe_checkpoint
 from _effect_checkpoint import (CheckpointRefused, bind_digest, configure as configure_checkpoint, effect_checkpoint,
                                 reset as reset_checkpoint)
@@ -288,7 +289,8 @@ class _ControllerLease:
 
     def _require_unpaused(self, job, command):
         """A job whose state the sweep could not read is open to abandon only. A marked job whose authority is
-        paused is open only to the commands that settle or resume it (INTAKE-06)."""
+        paused or whose enforcing files changed is open only to the commands that settle or resume it, and before
+        a command that acts on its candidate the comment is read again (INTAKE-06, SAFE-02)."""
         from _nomination_authority import AuthorityError
         from _nomination_store import NominationBindingError, NominationStoreError
 
@@ -302,11 +304,17 @@ class _ControllerLease:
             raise ControllerRefused("nomination state is not connected")
         try:
             state = context.authority.load(job)
+            if state["paused"]:  # named for the two causes a sweep finds; else only that it is paused
+                raise CheckpointRefused({"effect unconfirmed": "unconfirmed effect",
+                                         "factory code changed": "factory code changed"}.get(
+                                             state["pause_reason"], "paused"))
+            if not versions_match(context.root, context.state_root, job["id"]):
+                context.authority.pause(job, "factory code changed", revision=state["revision"])
+                raise CheckpointRefused("factory code changed")
         except (AuthorityError, NominationBindingError, NominationStoreError):
             raise ControllerRefused(unreadable) from None
-        if state["paused"]:
-            raise CheckpointRefused("unconfirmed effect" if state["pause_reason"] == "effect unconfirmed"
-                                    else "paused")
+        if command in COMMENT_CHECKED_COMMANDS:
+            _check_comment(context, job)
 
     def _require_not_retired(self, job):
         """An interrupted abandon has retired the job before its record says so; only abandon goes on."""
@@ -534,8 +542,11 @@ INTAKE_LIMITS = dict(window_seconds=604800, skew_margin_seconds=300, retention_s
 PASS_LIMITS = dict(pass_size=20, scan_deadline_seconds=60, long_wait_seconds=86400)  # PassConfig(**PASS_LIMITS)
 RECOVERY_ATTEMPTS = 3
 NOTE_BYTES = 65536  # one note in <state>/intake/
+VERSION_BYTES = 1024 * 1024  # all version records of one job: a full file list each
 # What a paused marked job stays open to, besides abandon.
 PAUSED_COMMANDS = frozenset({"reconcile", "record-verified-merge", "runner-inputs", "resume"})
+# Commands that act on a marked job's candidate without a per-effect checkpoint of their own.
+COMMENT_CHECKED_COMMANDS = frozenset({"candidate", "runner-check", "gate", "inject-sandbox-failure"})
 _INTAKE = None
 # Of the open `intake_context`: the category of its last refusal and whether its last allowlist read failed.
 _CAUSE = None
@@ -611,6 +622,65 @@ def pause_label(reason, cause=None):
     return PAUSE_LABELS.get(reason, "UNKNOWN")
 
 
+def _enforcing_files(root):
+    """Relative path -> sha256 of every file that enforces a marked job's rules: the files directly in
+    factory/bin, the checks, the nominated profiles, the factory skill and the config without its model ids.
+    A symlink or a file that cannot be read refuses. The interpreter, git, gh, copilot and modules already
+    imported are not covered."""
+    root = Path(root)
+    config = root / "factory" / "config.json"
+    try:
+        paths = [path for path in (root / "factory" / "bin").iterdir()  # a dot name is never imported or run
+                 if not path.name.startswith(".") and not stat.S_ISDIR(os.lstat(path).st_mode)]
+        paths += (root / ".github" / "agents").glob("factory-nominated-*.agent.md")
+        paths += [root / "factory" / "checks.sh", root / ".github" / "skills" / "factory" / "SKILL.md", config]
+        files = {}
+        for path in paths:
+            with open_directory(path.parent) as directory:
+                content = read_regular(directory, path.name, MAX_RUN_BYTES)
+            files[path.relative_to(root).as_posix()] = (
+                evidence_digest(non_model_config(json.loads(content))) if path == config
+                else hashlib.sha256(content).hexdigest())
+    except (OSError, ValueError) as exc:
+        raise ValidationError("a file that enforces the job's rules cannot be read") from exc
+    return files
+
+
+def _version_entries(state_root, job_id):
+    """The version records of one job, oldest first; [] when there is none."""
+    try:
+        with open_directory(Path(state_root) / "intake") as directory:
+            value = json.loads(read_regular(directory, f"v-{job_id}.json", VERSION_BYTES, private=True))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        raise ValidationError("the version record of the job cannot be read") from exc
+    entries = value.get("entries") if isinstance(value, dict) else None
+    require(isinstance(entries, list) and all(isinstance(entry, dict) and isinstance(entry.get("files"), dict)
+                                              for entry in entries), "the version record of the job is invalid")
+    return entries
+
+
+def record_versions(root, state_root, job_id, reason):
+    """Append what the job runs under from now on to `intake/v-<job>.json`; `reason` is "admission" or "resume"
+    (D-12: earlier records stay). The git HEAD is information only."""
+    require(reason in ("admission", "resume"), "unknown version record reason")
+    entries, files = _version_entries(state_root, job_id), _enforcing_files(root)
+    try:
+        head = text(git(root, "rev-parse", "HEAD"))
+    except (OSError, ValueError, WorktreeError, ValidationError):
+        head = None
+    entries.append({"recorded_at": int(time.time()), "reason": reason, "head": head, "files": files})
+    write_intake_note(state_root, f"v-{job_id}.json", {"version": 1, "entries": entries})
+
+
+def versions_match(root, state_root, job_id):
+    """Whether the enforcing files are those of the job's last version record. A missing record is a mismatch; a
+    record or a file that cannot be read raises."""
+    entries = _version_entries(state_root, job_id)
+    return bool(entries) and entries[-1]["files"] == _enforcing_files(root)
+
+
 ALLOWLIST_UNREADABLE, CAUSE_NOT_RECORDED = "allowlist unreadable", "cause not recorded"
 
 
@@ -647,18 +717,21 @@ def _keep_pause_note(state_root, job_id, state, new):
         raise
 
 
-def _sweep_job(context, job):
+def _sweep_job(root, context, job):
     """Sweep one unfinished marked job; True when this paused it."""
     from _nomination_authority import STARTED, UNKNOWN
 
     authority = context.authority
     state = authority.load(job)
+    matched = versions_match(root, context.state_root, job["id"])  # raises before anything is changed
     for name, status in list(state["ledger"].items()):
         if status == STARTED:  # nothing else is running, so it was left behind
             state = authority.mark_unknown(job, name, revision=state["revision"])
-    new = UNKNOWN in state["ledger"].values() and not state["paused"]
+    reason = ("effect unconfirmed" if UNKNOWN in state["ledger"].values() else
+              None if matched else "factory code changed")
+    new = reason is not None and not state["paused"]
     if new:
-        state = authority.pause(job, "effect unconfirmed", revision=state["revision"])
+        state = authority.pause(job, reason, revision=state["revision"])
     _keep_pause_note(context.state_root, job["id"], state, new)
     if new:
         print(f"factory: {job['id']} was paused: {pause_label(state['pause_reason'], _CAUSE)}", file=sys.stderr)
@@ -667,8 +740,9 @@ def _sweep_job(context, job):
 
 def sweep_marked(root, context):
     """Pause, before anything acts on it, each unfinished marked job of this checkout that has an effect of
-    unknown outcome, and keep its pause note. Only for the owner of the command lock. Returns the ids it newly
-    paused. A job it cannot read or settle goes into `context.unreadable` and does not stop the others."""
+    unknown outcome or changed code, and keep its pause note. Only for the owner of the command lock. Returns the
+    ids it newly paused. A job it cannot read or settle goes into `context.unreadable` and does not stop the
+    others."""
     from _nomination_store import JOB_ID, TERMINAL_STAGES
 
     jobs = Path(root) / "factory" / "jobs"
@@ -686,7 +760,7 @@ def sweep_marked(root, context):
             with open_directory(jobs / name) as directory:
                 job = json.loads(read_regular(directory, "job.json", MAX_RUN_BYTES))
             require(isinstance(job, dict) and job.get("id") == name, "job record is invalid")
-            if "nomination" in job and job.get("stage") not in TERMINAL_STAGES and _sweep_job(context, job):
+            if "nomination" in job and job.get("stage") not in TERMINAL_STAGES and _sweep_job(root, context, job):
                 paused.append(name)
         except Exception:  # not BaseException: an interrupt is never contained
             context.unreadable.add(name)
@@ -699,10 +773,6 @@ def check_marked_launch(root, job, role, stage, *, session_id):
     Around the model probe the active comment and its author's eligibility are read again; no effect is
     recorded. Around the role run the shared per-effect checkpoint records the launch, bound to this session id,
     so another launch of the same round is a new effect. A loss pauses the job and nothing more is sent."""
-    from _nomination_authority import AuthorityError
-    from _nomination_provenance import Rejected, _eligibility
-    from _nomination_store import NominationBindingError, NominationStoreError
-
     require(stage in LAUNCH_STAGES, "unknown launch boundary")
     context = active_context()
     if context is None:
@@ -715,6 +785,16 @@ def check_marked_launch(root, job, role, stage, *, session_id):
             "head": (job.get("candidate") or {}).get("head")})
         effect_checkpoint(job, "launch", digest, stage.removesuffix("-role"))
         return
+    _check_comment(context, job)
+
+
+def _check_comment(context, job):
+    """Read the active comment and its author's eligibility again; a loss pauses the job and refuses. No effect
+    is recorded."""
+    from _nomination_authority import AuthorityError
+    from _nomination_provenance import Rejected, _eligibility
+    from _nomination_store import NominationBindingError, NominationStoreError
+
     try:
         state = context.authority.load(job)
         context.authority.revalidate(job, revision=state["revision"])  # pauses on a loss
@@ -779,7 +859,8 @@ def intake_context(root, lease, claim=True):
 
             configure_gate(store)
             held.callback(reset_gate)
-            configure_checkpoint(store, source, source, allowlist_check)
+            configure_checkpoint(store, source, source, allowlist_check,
+                                 pin_check=lambda job: versions_match(root, state_root, job["id"]))
             held.callback(reset_checkpoint)
             _CAUSE, _ALLOWLIST_FAILED = None, False
             context = _INTAKE = SimpleNamespace(
