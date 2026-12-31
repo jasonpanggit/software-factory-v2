@@ -12,12 +12,13 @@ import subprocess
 import sys
 import unittest
 
-from intake_fixtures import ISSUE, REPOSITORY_ID, IntakeCase, write_owner
+from intake_fixtures import AUTHOR_ID, ISSUE, LIMITS, LOGIN, REPOSITORY_ID, IntakeCase, timestamp, write_owner
 from test_intake_admission import INTERRUPT
 
 import _nomination_store
 from _nomination_authority import NominationAuthority
-from _nomination_provenance import bound_digest
+from _nomination_provenance import Nomination, bound_digest
+from _nomination_store import Limits, NominationStore
 
 JOB_ID, NEXT_ID = "001-add-a-number", "002-add-a-number"
 DAY = 86400
@@ -60,6 +61,12 @@ class ReceiptCase(IntakeCase):
     def allow_new(self, job_id=JOB_ID, *, root=None):
         approval = self.operator_approval("allow-new", job=job_id, issue=ISSUE)
         self.ok("allow-new", job_id, approval, root=root)
+
+    def events(self, action):
+        """The logged operator events of one action, in order."""
+        found = (json.loads(path.read_text()) for path in (self.state / "events").iterdir())
+        return sorted((event for event in found if event.get("action") == action),
+                      key=lambda event: event["sequence"])
 
     def assert_new_job(self, comment_id, *, root=None):
         """The queued comment is admitted under a new job id and branch."""
@@ -171,9 +178,6 @@ class GoneCheckoutTests(ReceiptCase):
             timeout=120)
         self.assertEqual(result.returncode, 86, result.stdout + result.stderr)
 
-    def events(self):
-        return [json.loads(path.read_text()) for path in sorted((self.state / "events").iterdir())]
-
     def assert_abandoned_unknown(self):
         """Abandon from B records UNKNOWN; after allow-new a newer comment admits a new job there."""
         output = self.abandon(ago=3600, root=self.other)
@@ -182,8 +186,7 @@ class GoneCheckoutTests(ReceiptCase):
         record = self.record(5001)
         self.assertEqual((record["disposition"], record["job_id"]), ("abandoned-unknown", JOB_ID))
         self.assertIsNotNone(record["terminal_at"])
-        [started] = [event for event in self.events()
-                     if event.get("action") == "abandon" and event["stage"] == "started"]
+        started = self.events("abandon")[0]
         self.assertEqual({key: started["fields"][key] for key in ("record", "effects", "owner_checkout")},
                          {"record": "missing", "effects": "UNKNOWN", "owner_checkout": str(self.root)})
         self.assertEqual(self.said(5002, 4000, root=self.other), "IGNORED_DUPLICATE")
@@ -225,6 +228,232 @@ class GoneCheckoutTests(ReceiptCase):
 
         self.assertTrue(approval.exists())
         self.assertEqual(self.records(), {5001: "ADMITTED"})
+
+
+class QueueOrderTests(ReceiptCase):
+    """O-08, INTAKE-05 and D-07: oldest first, never overtaken, never aged while waiting."""
+
+    def two_issues(self):
+        """Comment 5001 queued for issue 7, then comment 5002 for issue 8; the slot is free."""
+        issue = {"title": "Add a number", "body": "An offline fixture."}
+        self.set_gh(issues={str(ISSUE): issue, "8": issue})
+        self.assertEqual(self.said(5001, 600), "QUEUED")
+        self.assertEqual(self.said(5002, 60, issue=8), "QUEUED")
+
+    def assert_next_offered(self):
+        """Comment 5001 is closed as INVALID and 5002 is offered in the same pass."""
+        self.assertEqual(self.offer()["comment_id"], 5002)
+        self.assertEqual(self.records(), {5001: "INVALID", 5002: "QUEUED"})
+
+    def test_a_newer_comment_never_takes_the_free_slot_ahead_of_a_waiting_one(self):
+        self.two_issues()
+        offer = self.offer()
+        self.assertEqual((offer["comment_id"], offer["slot_free"]), (5001, True))
+        approval = self.approval(offer, issue=8, comment_id=5002)
+
+        self.refused("not the oldest queued", "admit", approval)
+
+        self.assertEqual(self.job_folders(), [])
+        self.assertEqual(self.records(), {5001: "QUEUED", 5002: "QUEUED"})
+
+    def test_the_store_queues_behind_a_waiting_record_only_when_asked(self):
+        def store(**options):
+            return NominationStore(
+                self.state / "nominations", Limits(**LIMITS), lambda: self.now,
+                self.root / "factory" / ".creation.lock", self.jobs, claim_check=lambda: True,
+                configured_concurrency=1, **options)
+
+        def admit(target, comment_id, *, full):
+            with open(self.root / "factory" / ".creation.lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return target.admit(Nomination(REPOSITORY_ID, comment_id - 5000, comment_id, AUTHOR_ID,
+                                               "/factory run", "issue_comment", self.now, ()),
+                                    creation_lock=lock, capacity=lambda: full, active_jobs=lambda issue: False)
+
+        production = store(queue_behind_waiting=True)
+        self.assertEqual(admit(production, 5001, full=True), "QUEUED")
+        self.assertEqual(admit(production, 5002, full=False), "QUEUED")
+        self.assertEqual(admit(store(), 5003, full=False), "ADMITTED")
+
+    def test_a_queued_entry_older_than_seven_days_is_admitted(self):
+        self.activate(now=self.now - 10 * DAY)
+        self.post(5001, 8 * DAY + 60)
+        self.assertEqual(self.job_at(-8 * DAY, "intake", ISSUE), "comment 5001: QUEUED\n")
+
+        self.assertEqual(self.admit(), JOB_ID)
+
+        self.assertEqual(self.records(), {5001: "ADMITTED"})
+
+    def test_an_edited_queued_comment_is_invalid_and_the_next_is_offered(self):
+        self.two_issues()
+        comments = self.gh_state()["comments"]
+        comments[str(ISSUE)] = [self.comment(5001, age=600, updated=self.now)]
+        self.set_gh(comments=comments)
+        self.assert_next_offered()
+
+    def test_a_deleted_queued_comment_is_invalid_and_the_next_is_offered(self):
+        self.two_issues()
+        self.set_gh(comments={**self.gh_state()["comments"], str(ISSUE): []})
+        self.assert_next_offered()
+
+    def test_a_queued_comment_that_is_listed_but_not_readable_stays_queued(self):
+        self.two_issues()
+        self.set_gh(gone=[5001])
+
+        self.refused("revalidation unavailable (comment 5001 of issue #7)", "intake-next")
+
+        self.assertEqual(self.records(), {5001: "QUEUED", 5002: "QUEUED"})
+
+    def test_a_queued_author_no_longer_eligible_is_invalid_and_the_next_is_offered(self):
+        write_owner(self.allowlist, {"version": 1, "users": [AUTHOR_ID, 7002]})
+        issue = {"title": "Add a number", "body": "An offline fixture."}
+        self.set_gh(issues={str(ISSUE): issue, "8": issue},
+                    people={LOGIN: {"id": AUTHOR_ID, "role": "write"}, "other": {"id": 7002, "role": "admin"}})
+        self.assertEqual(self.said(5001, 600), "QUEUED")
+        self.set_gh(comments={**self.gh_state()["comments"],
+                              "8": [self.comment(5002, age=60, author_id=7002, login="other")]})
+        self.assertEqual(self.ok("intake", 8), "comment 5002: QUEUED\n")
+        write_owner(self.allowlist, {"version": 1, "users": [7002]})
+        self.assert_next_offered()
+
+    def test_an_unavailable_read_stops_the_pass(self):
+        self.two_issues()
+        self.set_gh(people={LOGIN: {"id": AUTHOR_ID, "role": None}})
+
+        self.refused("revalidation unavailable", "intake-next")
+
+        self.assertEqual(self.records(), {5001: "QUEUED", 5002: "QUEUED"})
+
+
+class RejectTests(ReceiptCase):
+    """D-08: rejecting the per-job form closes that nomination; only a newer comment asks again."""
+
+    def reject(self, comment_id, *, ago=0, issue=ISSUE):
+        approval = self.operator_approval("reject-intake", issue=issue, comment_id=comment_id)
+        self.job_at(-ago, "reject-intake", approval)
+        self.assertFalse(approval.exists())
+
+    def test_reject_intake_closes_the_entry_and_only_a_newer_comment_queues(self):
+        self.assertEqual(self.said(5001, 7200), "QUEUED")
+
+        self.reject(5001, ago=3600)
+
+        self.assertEqual(self.records(), {5001: "INVALID"})
+        self.assertEqual(self.ok("intake-next"), "nothing queued\n")
+        self.assertEqual([(event["stage"], event["subject"]) for event in self.events("reject-intake")],
+                         [("started", "5001"), ("done", "5001")])
+        self.assertEqual(self.said(5002, 4000), "IGNORED_DUPLICATE")
+        self.assertEqual(self.said(5003, 60), "QUEUED")
+        self.assert_no_write()
+
+    def test_reject_intake_refuses_a_comment_that_is_not_waiting(self):
+        self.assertEqual(self.said(5001, 600), "QUEUED")
+        for text, values in (("is not queued", {"issue": ISSUE, "comment_id": 999}),
+                             ("is not queued", {"issue": 8, "comment_id": 5001}),
+                             ("names no issue and comment", {"issue": ISSUE, "comment_id": "5001"}),
+                             ("names another repository",
+                              {"issue": ISSUE, "comment_id": 5001, "repository": "example/other"}),
+                             ("approval invalid", {"issue": ISSUE, "comment_id": 5001, "extra": 1})):
+            with self.subTest(text=text, values=values):
+                approval = self.operator_approval("reject-intake", **values)
+                self.refused(text, "reject-intake", approval)
+                self.assertTrue(approval.exists())
+                self.assertEqual(self.records(), {5001: "QUEUED"})
+
+    def test_reject_intake_closes_a_resume_candidate(self):
+        self.admitted()
+        _nomination_store.configure_gate(self.store())
+        self.addCleanup(_nomination_store.reset_gate)
+        authority = NominationAuthority(self.store(), None, None, None)
+        job = self.job_json(JOB_ID)
+        authority.pause(job, "nomination edited", revision=authority.load(job)["revision"])
+        write_owner(self.state / "intake" / f"p-{JOB_ID}.json", {"version": 1, "paused_at": self.now - 3600})
+        self.assertEqual(self.said(5002, 1800), "resume candidate")
+
+        self.reject(5002, ago=900)
+
+        self.assertEqual(self.records(), {5001: "ADMITTED", 5002: "IGNORED_DUPLICATE"})
+        self.assertLess(self.note(f"i-{ISSUE}.json")["rejected_at"], self.now - 800)
+        self.assertEqual(self.said(5003, 1200), "IGNORED_DUPLICATE")
+        self.assertEqual(self.said(5004, 60), "resume candidate")
+
+    def test_every_block_but_a_full_queue_can_be_closed(self):
+        issue = {"title": "Add a number", "body": "An offline fixture."}
+        self.set_gh(issues={str(ISSUE): issue, "8": issue})
+        self.assertEqual(self.said(5001, 600), "QUEUED")
+        self.assertEqual(self.said(5002, 60, issue=8), "QUEUED")
+        for reason, changed in (("issue is not open", {**issue, "state": "CLOSED"}),
+                                ("issue needs a nonempty title and body", {**issue, "body": " "})):
+            with self.subTest(reason):
+                self.set_gh(issues={str(ISSUE): changed, "8": issue})
+                result = self.job("intake-next")
+                self.assertEqual((json.loads(result.stdout)["blocked"], result.returncode), (reason, 0))
+                self.assertIn("reject-intake", result.stderr)
+
+        self.reject(5001)
+
+        offer = self.offer()
+        self.assertEqual((offer["comment_id"], offer["blocked"]), (5002, None))
+
+
+class ReopenTests(ReceiptCase):
+    """D-11: a finished job without the marker allows a new job only when the approval names it."""
+
+    OLD = "001-old-job"
+
+    def put_job(self, job_id, *, issue=ISSUE, stage="merged", **fields):
+        folder = self.jobs / job_id
+        folder.mkdir(parents=True)
+        (folder / "job.json").write_text(json.dumps({
+            "id": job_id, "issue": issue, "stage": stage, "ended": timestamp(self.now - 3600), **fields}))
+
+    def setUp(self):
+        super().setUp()
+        self.put_job(self.OLD)
+        self.assertEqual(self.said(5001, 60), "QUEUED")
+
+    def test_admit_naming_the_finished_job_creates_a_new_job(self):
+        offer = self.offer()
+        self.assertEqual((offer["target_job"], offer["blocked"]),
+                         (NEXT_ID, f"finished job {self.OLD} must be named as reopen_job"))
+
+        self.assertEqual(self.ok("admit", self.approval(offer, reopen_job=self.OLD)), f"{NEXT_ID}\n")
+
+        job = self.job_json(NEXT_ID)
+        self.assertEqual((job["request"]["reopened_job"], job["branch"]), (self.OLD, f"factory/{NEXT_ID}"))
+        self.assertNotIn("nomination", self.job_json(self.OLD))  # no marker is made for the old job
+
+    def test_admit_without_naming_it_consumes_the_comment(self):
+        self.refused("the comment is consumed", "admit", self.approval(self.offer()))
+
+        self.assertEqual(self.records(), {5001: "IGNORED_DUPLICATE"})
+        self.assertEqual(self.job_folders(), [self.OLD])
+
+    def test_reopen_job_must_name_a_finished_unmarked_job_of_the_issue(self):
+        offer = self.offer()
+        self.put_job("002-other-issue", issue=8)
+        self.put_job("003-active", stage="build")
+        self.put_job("004-marked", nomination={"key": f"{REPOSITORY_ID}:{ISSUE}:4000", "digest": "0" * 64})
+        for name in ("002-other-issue", "003-active", "004-marked", "099-none", 1):
+            with self.subTest(name):
+                approval = self.approval(offer, target_job="005-add-a-number", reopen_job=name)
+                self.refused("cannot reopen a finished job", "admit", approval)
+                self.assertTrue(approval.exists())
+                self.assertEqual(self.records(), {5001: "QUEUED"})
+
+    def test_a_job_another_checkout_holds_for_the_issue_is_counted(self):
+        record = self.record(5001)
+        bound = {**record["nomination"], "comment_id": 4000}
+        write_owner(self.state / "nominations" / f"n-{REPOSITORY_ID}-{ISSUE}-4000.json", {
+            **record, "key": f"{REPOSITORY_ID}:{ISSUE}:4000", "comment_id": 4000, "nomination": bound,
+            "digest": bound_digest(bound), "disposition": "ADMITTED", "job_id": "009-elsewhere"})
+
+        offer = self.offer()
+
+        self.assertIn("009-elsewhere", offer["blocked"])
+        self.refused("the comment is consumed", "admit", self.approval(offer, reopen_job=self.OLD))
+        self.assertEqual(self.records()[5001], "IGNORED_DUPLICATE")
+        self.assertEqual(self.job_folders(), [self.OLD])
 
 
 class TerminalMarkingTests(ReceiptCase):
