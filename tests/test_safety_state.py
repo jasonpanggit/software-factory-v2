@@ -771,10 +771,13 @@ class RunnerStateTests(unittest.TestCase):
         for name in (".software-factory-record.json", ".software-factory-state.lock"):
             self.state_file(name).unlink()
         state, _, provider, _ = self.configure_admission()
-        drive(state, self.root, perform, read_provider=provider)
-        execute(state, self.root, self.approved(state, "create"), perform, read_provider=provider)
-        paused = drive(state, self.root, perform, read_provider=provider)
-        self.assertEqual(paused["pending"]["operation"], "advance-spec")
+        # D-17: a HOME with no safety state now refuses a run without a nomination.
+        executor = Mock(wraps=perform)
+        with self.assertRaisesRegex(ValidationError, "safety state refused: not set up"):
+            drive(state, self.root, executor, read_provider=provider)
+        executor.assert_not_called()
+        run = read_run(state)
+        self.assertEqual((run["status"], self.last_step(run)), ("BLOCKED", ("preflight", "refused")))
         self.assertEqual([path.name for path in Path.home().iterdir() if "factory" in path.name], [])
 
 

@@ -77,17 +77,18 @@ CALL_SITES = {
         {"effect_class": "launch", "checkpoint": "role_launch_boundary", "marker": "before-role",
          "effect": ("run", "**"), "after": ("role_launch_boundary", "after-role")}]},
     "job:comment": {"status": "excluded", "reason": (
-        "helper with no job in scope (kind and number only); every caller is a legacy v0.1 path under a "
-        "pipeline != nominated guard, and a nomination-bound job always has pipeline nominated")},
+        "helper with no job in scope (kind and number only); its one caller is write_once, which refuses every "
+        "nominated job, and a nomination-bound job always has pipeline nominated")},
     "job:label": {"status": "excluded", "reason": (
-        "helper with no job in scope (kind and number only); every caller is a legacy v0.1 path under a "
-        "pipeline != nominated guard, and a nomination-bound job always has pipeline nominated")},
+        "helper with no job in scope (kind and number only); its one caller is write_once, which refuses every "
+        "nominated job, and a nomination-bound job always has pipeline nominated")},
     "job:advance": {"status": "excluded", "reason": (
-        "its remote writes (issue comments and labels, pr close, pr ready, branch delete) sit only in branches "
-        "that require or test pipeline != nominated; the nominated branches run local git and reads only")},
+        "its remote writes (issue comments and labels, pr close, pr ready, branch delete) go through write_once "
+        "in branches that require or test pipeline != nominated; the nominated branches run local git and reads "
+        "only")},
     "job:cmd_merge": {"status": "excluded", "reason": (
-        "the v0.1 merge path; it refuses every nominated job in its first statement, and a nomination-bound "
-        "job always has pipeline nominated")},
+        "the v0.1 merge path (push, pr ready, pr merge and branch delete through write_once); it refuses every "
+        "nominated job first, and a nomination-bound job always has pipeline nominated")},
     "job:cmd_candidate": {"status": "excluded", "reason": (
         "no remote effect: the merge constant is a candidate state key and every git call is local")},
     "_nominated_executor:invoke": {"status": "excluded", "reason": (

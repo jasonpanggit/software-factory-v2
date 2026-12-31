@@ -421,7 +421,7 @@ class _RunLease:
 
 @contextmanager
 def controller_run_lease(root, repository, environment, *, verifying=False):
-    """The runner's hold on the target for one `drive` or `execute` (used from plan 11-08).
+    """The runner's hold on the target for one `drive` or `execute`.
 
     It establishes the same command state as a job command. Without readable safety state, or before any claim
     record was created, it yields without a command lock (still under the shared state lock when the existence
@@ -594,6 +594,35 @@ def _check_path(run, root):
     require(run["version"] in (2, 3), "legacy runs are read-only; use a fresh validation record")
     if run.get("checkout") is not None:
         require(Path(run["checkout"]).resolve() == Path(root).resolve(), "validation checkout changed")
+
+
+def _verifying_step(run):
+    """Whether the step at the run's cursor only records work already done; False when that cannot be told."""
+    try:
+        steps = ordinary_steps(run) if run.get("mode") == ORDINARY else STEPS[run["scenario"]]
+        cursor = run["cursor"]
+        return type(cursor) is int and cursor >= 0 and steps[cursor].startswith("verify-")
+    except (KeyError, IndexError, TypeError, AttributeError, ValidationError):
+        return False
+
+
+@contextmanager
+def _held_run(root, run):
+    """The refusals of a run, then the controller lease for the whole `drive` or `execute` (D-05), so that
+    nothing of the run is saved or published for anybody but the holder."""
+    _check_path(run, root)
+    require_unprotected_run(root, run)
+    with controller_run_lease(root, run.get("repository"), os.environ, verifying=_verifying_step(run)):
+        yield
+
+
+@contextmanager
+def _admission_command(root, run, command):
+    """The controller command of an admission recovery or cancellation (D-05, D-06)."""
+    with controller_command(root, command=command, environment=os.environ) as lease:
+        if run.get("repository") != lease.record["repository"]:
+            raise ControllerRefused("target mismatch")
+        yield
 
 
 def _record_skip(path, root, run):
@@ -943,6 +972,18 @@ def _run_action(path, root, run, approval, operation_executor, read_context, obs
     require(isinstance(pending, dict), "no action is pending")
     expected = next_operation(root, run)
     require(pending["operation"] == expected, "pending action no longer matches the cursor")
+    # The command is reentrant; entering again refuses a pause, another checkout or changed code before `begin`.
+    with controller_run_lease(root, run.get("repository"), os.environ,
+                              verifying=expected.startswith("verify-")) as lease:
+        _perform_action(lease, path, root, run, approval, operation_executor, read_context, observer, report_error,
+                        grant=grant, granted=granted)
+
+
+def _perform_action(lease, path, root, run, approval, operation_executor, read_context, observer, report_error,
+                    *, grant, granted):
+    """`_run_action` for a pending action that matches the cursor, inside its controller lease."""
+    pending = run["pending"]
+    expected = pending["operation"]
     if grant is not None and grant.get("hook_mode") == "local-risk":
         if expected != "preflight":
             _require_confirmed_preflight(run, grant)
@@ -986,6 +1027,11 @@ def _run_action(path, root, run, approval, operation_executor, read_context, obs
                 raise PreDispatchRefused("create authority durability guard refused") from exc
         if needs_nomination_check(expected):
             require_nomination(root, run, grant)
+        if not expected.startswith("verify-"):  # those only record work already done
+            # Lost state refuses here, as a recorded step. A nomination run's preflight and create go on with a
+            # lost ledger alone: creation's own claim refuses it before anything is published.
+            lease.confirm(ledger_later=expected in ("preflight", "create")
+                          and grant is not None and "nomination" in grant)
         operation_executor(root, run, expected, approval)
         executor_returned = True
         if grant is not None and expected == "preflight":
@@ -1079,9 +1125,7 @@ def execute(path, root, approval, operation_executor, context_reader=context, *,
         require_unprotected_run(root, read_run(path))
     with locked_run(path) as run, (git_guard_scope(root, path, run)
                                    if staged_run(run) or (run.get("grant") or {}).get("hook_mode") == "local-risk"
-                                   else nullcontext()):
-        _check_path(run, root)
-        require_unprotected_run(root, run)
+                                   else nullcontext()), _held_run(root, run):
         grant = read_scope(path, run) if run["version"] == 3 else None
         if run.get("mode") == ORDINARY:
             operation = next_operation(root, run)
@@ -1124,12 +1168,13 @@ def recover_admission(path, root, *, report_error=None):
     """Confirm exact interrupted local publication, or permanently close it as unpublished."""
     from _nominated_executor import with_job_intake
 
-    with locked_run(path, nonblocking=True) as run:
+    with locked_run(path, nonblocking=True) as run, ExitStack() as held:
         _check_path(run, root)
         require_unprotected_run(root, run)
         require(staged_run(run), "historical intake jobs cannot use local admission recovery")
         grant = read_scope(path, run)
         action, expected = _intake_create_action(run, grant)
+        held.enter_context(_admission_command(root, run, "recover-admission"))
         prior = run.get("intake_recovery")
         if prior is not None:
             require(prior["action_digest"] == action["digest"], "intake recovery binding changed")
@@ -1167,7 +1212,7 @@ def cancel_admission(path, root, approval, *, report_error=None):
     """Consume an exact local cancellation while later effects are still provably absent."""
     from _nominated_executor import with_job_intake
 
-    with locked_run(path, nonblocking=True) as run:
+    with locked_run(path, nonblocking=True) as run, ExitStack() as held:
         _check_path(run, root)
         require_unprotected_run(root, run)
         require(staged_run(run), "historical intake jobs cannot use local admission cancellation")
@@ -1193,6 +1238,7 @@ def cancel_admission(path, root, approval, *, report_error=None):
                         or (item["operation"] == "advance-spec" and item["outcome"] != "confirmed")
                         for item in run["history"]),
                 "later work may have started; do not cancel or release this job")
+        held.enter_context(_admission_command(root, run, "cancel-admission"))
         with_job_intake(root, grant, "cancel_intake", expected, approval["reason"])
         if active is not None:
             finish(run, "uncertain", blocker="An interrupted controller action was closed by cancellation.")
@@ -1445,9 +1491,7 @@ def drive(path, root, operation_executor, context_reader=context, *, observer=ob
         require_unprotected_run(root, read_run(path))
     with locked_run(path) as run, (git_guard_scope(root, path, run)
                                    if staged_run(run) or (run.get("grant") or {}).get("hook_mode") == "local-risk"
-                                   else nullcontext()):
-        _check_path(run, root)
-        require_unprotected_run(root, run)
+                                   else nullcontext()), _held_run(root, run):
         require(run["version"] == 3, "drive requires a scoped run and Gate B receipt")
         while True:
             grant = read_scope(path, run)

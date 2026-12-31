@@ -584,7 +584,6 @@ def label(kind, number, add=None, remove=None):
 
 
 # ---- GitHub write intents of an ordinary job (Phase 11, D-08) ---------------
-# advance and cmd_merge do not send through write_once yet.
 
 WRITE_KINDS = ("issue-comment", "pr-comment", "label-add", "label-remove", "pr-close", "pr-ready",
                "branch-push", "branch-delete", "pr-merge")
@@ -1005,6 +1004,8 @@ def next_round(job):
 
 
 def advance(job, stage, *, expected_remote=None):
+    import copy
+
     if stage != "abandoned":
         require_confirmed_outcome(job)  # an abandon keeps the outcome UNKNOWN (D-13, D-15)
     old = job["stage"]
@@ -1015,6 +1016,9 @@ def advance(job, stage, *, expected_remote=None):
     d = job_dir(job["id"])
     decision = header(d / "intake.md").get("DECISION") if (d / "intake.md").exists() else None
     intake_body = lambda: "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
+    # D-08: an ordinary job's GitHub writes go through write_once, which saves only the job as it was loaded.
+    before = None if job.get("pipeline") == "nominated" else copy.deepcopy(job)
+    step = f"{old}-{stage}"
 
     if stage == "abandoned":
         pass  # nothing is read, written or removed for it (D-13)
@@ -1022,19 +1026,20 @@ def advance(job, stage, *, expected_remote=None):
     elif stage == "merged":
         require(job["pr"] and pr_state(job) == "MERGED", "the PR isn't merged")
         if old == "needs-human" and job.get("pipeline") != "nominated":
-            label("issue", job["issue"], remove=LABELS["needs_human"])
+            write_once(job, before, step, "label-remove", job["issue"], LABELS["needs_human"])
 
     elif stage == "rejected" and old in WAITING:
         require(job.get("pipeline") != "nominated",
                 "nominated job rejection requires an operator-led recovery")
         require((d / "rejection.md").exists(), "use `job reject` to reject a waiting job")
         reason = (d / "rejection.md").read_text().split("\n", 1)[1].strip()
-        comment("issue", job["issue"], f"### Factory: rejected\n\n{reason}")
+        write_once(job, before, step, "issue-comment", job["issue"], f"### Factory: rejected\n\n{reason}")
         waiting = LABELS["needs_info"] if old == "needs-info" else LABELS["needs_human"]
-        label("issue", job["issue"], remove=f"{LABELS['queue']},{waiting}")
+        write_once(job, before, step, "label-remove", job["issue"], f"{LABELS['queue']},{waiting}")
         if job["pr"]:
-            gh("pr", "close", str(job["pr"]))
-            run(["git", "push", "origin", "--delete", job["branch"]], check=False)
+            write_once(job, before, step, "pr-close", job["pr"], "", ["pr", "close", str(job["pr"])])
+            write_once(job, before, step, "branch-delete", job["branch"], "",
+                       ["git", "push", "origin", "--delete", job["branch"]])
 
     elif old in {"intake", "accepted"}:
         want = {"needs-info": "NEEDS-INFO", "rejected": "REJECT", "spec": "ACCEPT"}[stage]
@@ -1045,11 +1050,11 @@ def advance(job, stage, *, expected_remote=None):
             i = job["intake"]
             title += f" (risk {i['risk']}, surfaces: {', '.join(i['surfaces']) or 'none'})"
         if job.get("pipeline") != "nominated":
-            comment("issue", job["issue"], f"{title}\n\n{intake_body()}")
+            write_once(job, before, step, "issue-comment", job["issue"], f"{title}\n\n{intake_body()}")
         if stage == "needs-info" and job.get("pipeline") != "nominated":
-            label("issue", job["issue"], add=LABELS["needs_info"])
+            write_once(job, before, step, "label-add", job["issue"], LABELS["needs_info"])
         elif stage == "rejected" and job.get("pipeline") != "nominated":
-            label("issue", job["issue"], remove=LABELS["queue"])
+            write_once(job, before, step, "label-remove", job["issue"], LABELS["queue"])
         elif stage == "spec":
             run(["git", "fetch", "origin", BASE])
             Path(job["worktree"]).parent.mkdir(parents=True, exist_ok=True)
@@ -1057,12 +1062,13 @@ def advance(job, stage, *, expected_remote=None):
 
     elif old == "needs-info":
         require_slot(job["id"])
-        k = len(list(d.glob("intake-*.md"))) + 1
-        (d / "intake.md").rename(d / f"intake-{k}.md")
+        if job.get("pipeline") == "nominated" or (d / "intake.md").exists():  # a repeated run finds it moved
+            k = len(list(d.glob("intake-*.md"))) + 1
+            (d / "intake.md").rename(d / f"intake-{k}.md")
         job["intake"] = None
         write_issue_md(job)
         if job.get("pipeline") != "nominated":
-            label("issue", job["issue"], remove=LABELS["needs_info"])
+            write_once(job, before, step, "label-remove", job["issue"], LABELS["needs_info"])
 
     elif old == "spec":
         require((d / "spec.md").exists(), "spec.md doesn't exist")
@@ -1177,7 +1183,7 @@ def advance(job, stage, *, expected_remote=None):
         job["round_limit"] = job["round"] + CONFIG["max_rounds"]
         next_round(job)
         if job.get("pipeline") != "nominated":
-            label("issue", job["issue"], remove=LABELS["needs_human"])
+            write_once(job, before, step, "label-remove", job["issue"], LABELS["needs_human"])
 
     if stage == "needs-human":
         body = f"### Factory: needs a human\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
@@ -1185,12 +1191,12 @@ def advance(job, stage, *, expected_remote=None):
             job["blocker"] = body
         elif job["pr"]:
             if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
-                gh("pr", "ready", str(job["pr"]))
-            comment("pr", job["pr"], body)
+                write_once(job, before, step, "pr-ready", job["pr"], "", ["pr", "ready", str(job["pr"])])
+            write_once(job, before, step, "pr-comment", job["pr"], body)
         else:
-            comment("issue", job["issue"], body)
+            write_once(job, before, step, "issue-comment", job["issue"], body)
         if job.get("pipeline") != "nominated":
-            label("issue", job["issue"], add=LABELS["needs_human"])
+            write_once(job, before, step, "label-add", job["issue"], LABELS["needs_human"])
 
     if stage in TERMINAL and stage != "abandoned" and Path(job["worktree"]).exists():
         run(["git", "worktree", "remove", "--force", job["worktree"]])
@@ -1717,9 +1723,12 @@ def cmd_queue():
 
 
 def cmd_merge(job):
+    import copy
+
     require(job.get("pipeline") != "nominated",
             "nominated merge requires separate attempt-specific authorization")
     sync(job)
+    require_confirmed_outcome(job)  # D-08: before any fetch, merge, gate or push
     require(CONFIG.get("auto_merge") is True,
             "auto_merge is disabled; a human must merge the PR on GitHub")
     if job["stage"] == "approve":
@@ -1748,19 +1757,22 @@ def cmd_merge(job):
     gate = subprocess.run(argv, capture_output=True, text=True,
                           **({} if environment is None else {"env": environment}))
     if gate.returncode != 0:
+        # A gate that the controller check refused did not fail: nothing is written.
+        require("controller check refused" not in (gate.stderr or ""), (gate.stderr or "").strip())
         return fail(f"The gate failed after syncing with {BASE}. "
                     f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")
-    try:
-        git(job, "push", "origin", job["branch"])
-        if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
-            gh("pr", "ready", str(job["pr"]))
-        head = git(job, "rev-parse", "HEAD").stdout.strip()
-        gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}",
-           "--match-head-commit", head)
-    except Refused as e:
-        return fail(f"The merge failed:\n\n```\n{e}\n```")
-    # GitHub may already have deleted the branch on merge.
-    run(["git", "push", "origin", "--delete", job["branch"]], check=False)
+    # D-08: from the first write on, an unknown outcome holds the job for `job reconcile`; it never moves on.
+    before = copy.deepcopy(job)
+    head = git(job, "rev-parse", "HEAD").stdout.strip()
+    write_once(job, before, "merge", "branch-push", job["branch"], head,
+               ["git", "push", "origin", job["branch"]], job["worktree"])
+    if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
+        write_once(job, before, "merge", "pr-ready", job["pr"], "", ["pr", "ready", str(job["pr"])])
+    write_once(job, before, "merge", "pr-merge", job["pr"], head,
+               ["pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}", "--match-head-commit", head])
+    # GitHub may already have deleted the branch on merge; the read-back then confirms the delete.
+    write_once(job, before, "merge", "branch-delete", job["branch"], "",
+               ["git", "push", "origin", "--delete", job["branch"]])
     save(advance(sync(job), "merged"))
     print(f"{job['id']}: merged PR #{job['pr']}")
 

@@ -858,7 +858,7 @@ class OrdinaryWriteTests(FactoryTestCase):
             "                         'generation': '0' * 32}).encode())\n")
         hook.chmod(0o700)
         seen = (self.gh_writes(), self.refs(), self.labels(), self.comments())
-        self.refused("controller check refused: shared pause", "merge", job_id)
+        self.refused("controller check refused: controller claim refused: shared pause", "merge", job_id)
         self.assertEqual((self.gh_writes(), self.refs(), self.labels(), self.comments()), seen)
         job = self.stored(job_id)
         self.assertEqual((job["stage"], job.get("writes", [])), ("merging", []))
@@ -945,9 +945,9 @@ class RunnerEnforcementTests(unittest.TestCase):
         approval = self.approved(state, "create")
         (self.state_root() / "controller" / "claim.json").write_text("{")
         executor = Mock()
-        self.refused_unchanged(REFUSED + "record unreadable", state, drive, executor, read_provider=provider)
-        self.refused_unchanged(REFUSED + "record unreadable", state, execute, approval, executor,
-                               read_provider=provider)
+        unreadable = REFUSED + "controller claim refused: record unreadable"
+        self.refused_unchanged(unreadable, state, drive, executor, read_provider=provider)
+        self.refused_unchanged(unreadable, state, execute, approval, executor, read_provider=provider)
         executor.assert_not_called()
 
     def test_the_state_lock_is_held_around_the_executor(self):
