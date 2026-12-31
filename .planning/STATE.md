@@ -86,6 +86,8 @@ Maintainer decision: "push_draft_pr" ("Approve: raise the CI limit, push, open a
 
 Result: draft PR #7 opened. CI `Offline tests` run 52919602076 on head `a3cb5a5` (`ubuntu-latest`, Python 3.14): `Ran 1183 tests in 609.756s`, `OK`, concluded `success`. This is CI test evidence, not a proof of lock semantics on Linux; Python 3.10 is still NOT RUN. The run fitted the old 20-minute limit. This supersedes "local, not pushed" under Current Position.
 
+Correction 2026-12-31, later: CI run 52928872138 on the next head `b9c4696` (only `STATE.md` changed) concluded `failure`: `Ran 1183 tests in 641.110s`, `FAILED (failures=1)`: `test_dashboard_proof...test_ordinary_checkpoint_renders_only_its_exact_outcome`, reason `browser-timeout`. The module passed locally (14 tests). Inference, not proven: an intermittent headless-Chrome timeout.
+
 ## Phase 11 execution (2026-12-31)
 
 
