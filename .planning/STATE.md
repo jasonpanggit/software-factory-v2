@@ -84,7 +84,10 @@ Maintainer decision: "push_draft_pr" ("Approve: raise the CI limit, push, open a
 
 **Not permitted:** merging; any use of the real HOME; live factory runs; factory model calls.
 
+Result: draft PR #7 opened. CI `Offline tests` run 52919602076 on head `a3cb5a5` (`ubuntu-latest`, Python 3.14): `Ran 1183 tests in 609.756s`, `OK`, concluded `success`. This is CI test evidence, not a proof of lock semantics on Linux; Python 3.10 is still NOT RUN. The run fitted the old 20-minute limit. This supersedes "local, not pushed" under Current Position.
+
 ## Phase 11 execution (2026-12-31)
+
 
 Plans 11-01 to 11-09 executed offline under the Gate A below, on branch `jasonpanggit-phase-11-execution`, local commits only. At `1eeffa6`, macOS arm64, Python 3.14.7, temporary HOME: `tests/real_home_guard.py` ran 1183 tests, OK, 0 real-home fallbacks, 1135 s; `11-test-edit-gate.py` ok, 14 of 14 files. Linux, Python 3.10, CI and real GitHub: NOT RUN. Review: `phases/11-single-host-controller-safety-and-operator-exits/11-REVIEW.md` (re-check REVISE). Verification: `11-VERIFICATION.md`, `gaps_found`. The fixes `daf5202` and `1eeffa6` have no independent review.
 
