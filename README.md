@@ -347,10 +347,12 @@ skill's new instructions.
   a second needs-human comment, and a gate that now passes can merge.
 - `job merge` records exit 0 from `gh pr merge` as a sent and confirmed merge
   command. It keeps the branch and stops unless GitHub then shows the pull
-  request merged. With a merge queue the pull request may only be queued, and a
-  rerun does not send the merge again while the branch head is unchanged. This
-  was not tried against GitHub; do not rely on `job merge` where a merge queue
-  is required.
+  request merged. With a merge queue the pull request may only be queued. When
+  the queue merges it, `job merge` moves the job to `merged` and leaves the
+  remote branch. If the queue drops it, a rerun does not send the merge again
+  while the branch head is unchanged: merge it on GitHub or abandon the job.
+  This was not tried against GitHub; do not rely on `job merge` where a merge
+  queue is required.
 - If a push is unconfirmed and the read-back finds a different head, even a
   later legitimate one (such as a branch update made on GitHub), every job is
   paused. That job has to be abandoned before the pause can be cleared.

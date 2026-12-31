@@ -478,6 +478,22 @@ class BoundaryTests(FactoryTestCase):
                 self.assertIn(f"job changed while {tool} was starting", result.stderr)
         self.assertEqual(self.log("copilot.log"), [])
 
+    def test_an_interrupted_abandon_leaves_only_abandon(self):
+        job_id = self.create()
+        # What an abandon interrupted before saving the job leaves behind.
+        _controller_claim.record_retired(self.state, job_id, repository_id=REPOSITORY_ID, issue=7,
+                                         branch=f"factory/{job_id}")
+        self.assertEqual(self.stored(job_id)["stage"], "intake")
+        refusal = "job is retired; run job abandon to finish it"
+        before = self.snapshot()
+        for tool, args in (("job", ("advance", job_id, "spec")), ("dispatch", (job_id, "intake")),
+                           ("gate", (job_id,))):
+            with self.subTest(tool):
+                self.refused(refusal, *args, tool=tool)
+        self.assertEqual(self.snapshot(), before)
+        self.ok("abandon", job_id, self.approval("abandon", job=job_id, issue=7, processes_stopped=True))
+        self.assertEqual(self.stored(job_id)["stage"], "abandoned")
+
     def test_a_second_session_and_no_session_are_refused_everywhere(self):
         job_id = self.create()
         claim = (self.claim_directory / "claim.json").read_bytes()

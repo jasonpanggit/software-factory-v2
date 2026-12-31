@@ -272,10 +272,23 @@ class _ControllerLease:
             raise ControllerRefused("job is older than the safety state; it can only be abandoned")
         if not abandon and job.get("stage") == "abandoned":
             raise ControllerRefused("job is abandoned")
+        if not abandon:
+            self._require_not_retired(job)
         if role == "builder" and "resume_check" in job:
             raise ControllerRefused("builder is refused while the job has an open resume check")
         if self.verify_origin and not abandon and "worktree" in job:
             self._require_worktree_origin(job["worktree"], repository)
+
+    def _require_not_retired(self, job):
+        """An interrupted abandon has retired the job before its record says so; only abandon goes on."""
+        from _controller_claim import ClaimError, retired_record
+
+        try:
+            retired = retired_record(self.state_root, job.get("id"))
+        except ClaimError as error:
+            raise _refusal(error) from None
+        if retired is not None and retired["issue"] == job.get("issue"):
+            raise ControllerRefused("job is retired; run job abandon to finish it")
 
     def _require_worktree_origin(self, worktree, repository):
         """Merge and publish push from the job worktree, which per-worktree configuration or `includeIf` can
