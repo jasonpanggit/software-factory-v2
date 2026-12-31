@@ -76,6 +76,20 @@ Maintainer decision: "plan" ("Approve: plan Phase 11"). This is a receipt of the
 
 Maintainer decision 2026-12-30, after research: "both" ("Approve both changes"): the plan may change the two existing assertions recorded as D-16 and D-17 in `11-CONTEXT.md`. No code or test changes before Gate A.
 
+## Phase 11 CI follow-up (authorized 2026-12-31 by the maintainer)
+
+Maintainer decision: "fix_timeouts" ("Recommended: investigate and fix the browser timeouts in a new draft PR"). This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** a fix on `jasonpanggit-phase-11-execution`, offline tests, a push, a draft pull request against `master` and reading its CI results.
+
+**Not permitted:** merging; any use of the real HOME; live factory runs; factory model calls.
+
+Observation: every `browser-timeout` failure checked (runs 52554990082, 52928872138, 52949583860) hit the first one or two real-browser tests of the suite in `test_dashboard_proof`. Inference: a slow first Chrome start on the runner. Change: the workflow starts Chrome once before the suite and prints both start times.
+
+Result: draft PR #8, CI run 52952674683 on head `73da64f` (runner image 20261214.36.1) passed: 1185 tests OK. Printed times: first Chrome start 15.55 s, second 0.42 s. This supports the inference (the check's whole limit is 15 s); one run does not prove the intermittent failure cannot recur.
+
+Maintainer decision 2026-12-31, later: "merge_fix" ("Recommended: push the record and merge once CI passes"). Permitted: pushing this record, marking PR #8 ready, merging it into `master` once CI passes on its latest head, and reading CI on `master`. Not permitted: any use of the real HOME; live factory runs.
+
 ## Phase 11 merge (authorized 2026-12-31 by the maintainer)
 
 Maintainer decisions: "review_then_merge" ("Recommended: review the two fixes, then merge if nothing blocks and CI passes"), then, told that the re-check returned REVISE and that the last one-line fix (`14d6e92`) had no independent check, "push_and_merge" ("Recommended: push, then merge once CI passes"). These are receipts of the operator's decisions, not proof of identity.
@@ -85,6 +99,8 @@ Maintainer decisions: "review_then_merge" ("Recommended: review the two fixes, t
 **Not permitted:** any use of the real HOME, including `state-setup`; live factory runs; factory model calls.
 
 Suite at `14d6e92`, macOS arm64, Python 3.14.7, temporary HOME: 1185 tests OK, 0 real-home fallbacks, 1234 s; edit gate 14 of 14. Python 3.10 NOT RUN. The merge does not accept any requirement.
+
+Result: PR #7 merged into `master` as `c509ade` at 2026-12-31T10:38:49Z, after CI run 52948143972 on head `92081f8` passed (1185 tests). CI on `master` (run 52949583860, push of `c509ade`) **failed**, and failed again on the one permitted re-run: `test_ordinary_checkpoint_renders_only_its_exact_outcome` and `test_real_browser_contradictory_dom`, both `browser-timeout`; the other 1183 tests passed. The first of these also timed out on 2026-12-29 (run 52554990082), before Phase 11. The failed `master` run used runner image 20261220.41.1; the earlier 2026-12-30/31 runs checked used 20261214.36.1, including the failed run on `b9c4696`. The cause is not established.
 
 ## Phase 11 push and draft PR (authorized 2026-12-31 by the maintainer)
 
