@@ -29,6 +29,8 @@ from nomination_fixtures import (FIXTURE_TARGET, ROOT, CheckoutMixin, FixtureClo
                                  imported_modules, install_spies, make_store, offline_effect_guard,
                                  offline_violations, tree_digest)
 from test_nomination_invalidation import Sandbox
+import controller_fixtures
+from nomination_fixtures import REPOSITORY
 import _controller_claim
 import _effect_checkpoint
 import _nomination_store
@@ -109,6 +111,7 @@ class ControllerClaimTests(CheckoutMixin, unittest.TestCase):
         guard = offline_effect_guard()
         guard.__enter__()
         self.addCleanup(guard.__exit__, None, None, None)
+        controller_fixtures.claim_after(self, self, "make_checkout", lambda: self.root, repository=REPOSITORY)
 
     # ---- helpers ------------------------------------------------------------
 

@@ -22,6 +22,8 @@ from nomination_fixtures import (FABRICATED_SECRET, FIXTURE_EPOCH, REPOSITORY_ID
                                  FakePermissionReader, FakeProvider, FixtureClock, admit_under_lock, created_event,
                                  creation_lock, fill_store, fixture_allowlist_check, fixture_nomination, make_store,
                                  offline_effect_guard, tree_digest)
+import controller_fixtures
+from nomination_fixtures import REPOSITORY
 import _intake_admission
 import _nomination_store
 from _intake_admission import STAGE_PREFIX
@@ -49,6 +51,7 @@ class StoreTestCase(CheckoutMixin, unittest.TestCase):
         guard.__enter__()
         self.addCleanup(guard.__exit__, None, None, None)
         self.store = self.reopen()
+        controller_fixtures.claim_after(self, self, "make_checkout", lambda: self.root, repository=REPOSITORY)
 
     # ---- helpers ------------------------------------------------------------
 
