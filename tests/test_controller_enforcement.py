@@ -491,8 +491,11 @@ class BoundaryTests(FactoryTestCase):
             with self.subTest(tool):
                 self.refused(refusal, *args, tool=tool)
         self.assertEqual(self.snapshot(), before)
+        self.refused("is not finished; run job abandon first", "allow-new", job_id,
+                     self.approval("allow-new", job=job_id, issue=7))
         self.ok("abandon", job_id, self.approval("abandon", job=job_id, issue=7, processes_stopped=True))
         self.assertEqual(self.stored(job_id)["stage"], "abandoned")
+        self.ok("allow-new", job_id, self.approval("allow-new", job=job_id, issue=7))
 
     def test_a_second_session_and_no_session_are_refused_everywhere(self):
         job_id = self.create()

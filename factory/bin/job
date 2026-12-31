@@ -631,7 +631,8 @@ def observe(entry, cwd):
             pr = gh_json("pr", "view", str(target), "--json", "state,headRefOid,baseRefName")
             if pr["state"] != "MERGED":
                 return "unknown"
-            return "confirmed" if (pr["headRefOid"], pr["baseRefName"]) == (value, BASE) else "contradiction"
+            return "confirmed" if (pr["headRefOid"], pr["baseRefName"]) == (value, entry.get("prior") or BASE) \
+                else "contradiction"
         if kind in ("branch-push", "branch-delete"):
             head = remote_head(cwd, target)
             if head is None:
@@ -694,7 +695,7 @@ def write_once(job, before, transition, kind, target, value, argv=None, cwd=None
     if entry is not None and entry["state"] == "confirmed":
         return
     cwd = cwd or REPO
-    prior = None
+    prior = BASE if kind == "pr-merge" else None  # a merge is read back against the base it was sent into
     if kind in ("branch-push", "branch-delete"):
         prior = remote_head(cwd, target)
         require(prior is not None, f"{kind} was not sent: origin cannot be read")
@@ -2989,6 +2990,9 @@ def cmd_allow_new(job_id, approval_path):
         require(record is not None and type(approval["issue"]) is int and record["issue"] == approval["issue"]
                 and record["repository_id"] == safety_record["repository_id"],
                 f"there is no retired record of {job_id} for that issue")
+        here = read_job_record(job_dir(job_id))
+        require(here is None or here.get("issue") != approval["issue"] or here.get("stage") == "abandoned",
+                f"the abandon of {job_id} is not finished; run job abandon first")
         home = state_root.parent
         started = start_action(home, "allow-new", subject=job_id, at=epoch_seconds(), fields=approval)
         use_approval(approval_path)

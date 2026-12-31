@@ -374,6 +374,19 @@ class WriteIntentTests(WriteTestCase):
                 self.assertEqual(self.states(), [(kind, "intended")])
                 (self.claim_directory / "shared-pause.json").unlink()
 
+    def test_a_merge_is_read_back_against_the_base_it_was_sent_into(self):
+        head = "a" * 40
+        self.hub.pr["headRefOid"] = head
+        self.interrupted("pr-merge", 7, head, self.merge_argv(head), when="before")
+        [entry] = self.entries()
+        self.assertEqual(entry["prior"], "main")
+        # As if the configured base had been another one when the merge was sent.
+        self.put_job(writes=[{**entry, "prior": "release"}])
+        self.hub.pr.update(state="MERGED", baseRefName="release")
+        self.reconcile()
+        self.assertEqual(self.states(), [("pr-merge", "confirmed")])
+        self.assertIsNone(self.shared_pause())
+
     def test_a_failed_merge_that_stays_open_leaves_abandon_as_the_way_out(self):
         head = "a" * 40
         self.fault(EXIT, "before")
