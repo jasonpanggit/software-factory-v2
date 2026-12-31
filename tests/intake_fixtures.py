@@ -77,6 +77,8 @@ if args[:5] != ["api", "--hostname", "github.com", "--method", "GET"] or len(arg
     fail("unexpected gh call")
 endpoint = args[5]
 prefix = "repos/" + state["repository"]
+if state.get("hidden"):  # a repository the token cannot read answers 404 for everything in it
+    fail()
 
 
 def answer(value):
@@ -120,6 +122,51 @@ for mutation in list(state["mutations"]):
             items[:] = [item for item in items if item["id"] not in mutation["delete"]] + mutation["append"]
         state["mutations"].remove(mutation)
         path.write_text(json.dumps(state))
+"""
+
+
+# A `copilot` for launch cases: it answers the ACP model probe and runs a role, writing the role's output and the
+# session events `dispatch` verifies. `copilot.json` may hold one action for the next "probe" or "role": replace
+# keys of the fake GitHub state, or kill the dispatch that started it.
+FAKE_COPILOT = r"""#!@PYTHON@
+import json, os, re, signal, sys
+from pathlib import Path
+HERE = Path(@TOOLS@)
+args = sys.argv[1:]
+with (HERE / "copilot.log").open("a") as log:
+    log.write(json.dumps(args) + "\n")
+plan = json.loads((HERE / "copilot.json").read_text())
+
+
+def act(when):
+    action = plan.pop(when, None)
+    if action is None:
+        return
+    (HERE / "copilot.json").write_text(json.dumps(plan))
+    if action.get("kill"):
+        os.kill(os.getppid(), signal.SIGKILL)
+    else:
+        path = HERE / "gh.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), **action["gh"]}))
+
+
+if "--acp" in args:
+    for line in sys.stdin:
+        request = json.loads(line)
+        result = {}
+        if request["method"] == "session/new":
+            act("probe")
+            result = {"models": {"availableModels": [{"modelId": model} for model in plan["models"]]}}
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+    sys.exit(0)
+role = args[args.index("--agent") + 1].removeprefix("factory-nominated-")
+events = Path(os.environ["COPILOT_HOME"]) / "session-state" / args[args.index("--session-id") + 1]
+events.mkdir(parents=True)
+(events / "events.jsonl").write_text(json.dumps(
+    {"type": "assistant.message", "data": {"model": args[args.index("--model") + 1]}}) + "\n")
+folder = Path(re.search(r"Job folder: (.+?)/\. Main checkout", args[args.index("-p") + 1])[1])
+(folder / {"spec-writer": "spec.md", "builder": "build.md"}[role]).write_text("STATUS: READY\n")
+act("role")
 """
 
 
@@ -374,3 +421,71 @@ class IntakeCase(unittest.TestCase):
         """The categories of the audit records, oldest first."""
         path = self.state / "nominations" / "audit.json"
         return [item["category"] for item in json.loads(path.read_text())["records"]] if path.exists() else []
+
+
+class LaunchCase(IntakeCase):
+    """An activated account with one admitted, routed job, launched by the checkout's real `dispatch`."""
+
+    COMMENT = 500
+
+    def setUp(self):
+        super().setUp()
+        copilot = self.tools / "fakes" / "copilot"
+        copilot.write_text(FAKE_COPILOT.replace("@PYTHON@", sys.executable)
+                           .replace("@TOOLS@", repr(str(self.tools))))
+        self.activate()
+        self.comments(self.comment(self.COMMENT))
+        self.ok("intake", ISSUE)
+        self.ok("admit", self.approval(self.offer()))
+        [self.job_id] = self.job_folders()
+        self.policy = self.job_json(self.job_id)["model_policy"]
+        self.on_copilot()
+
+    def command(self, name, *args):
+        return subprocess.run([sys.executable, "-B", str(self.root / "factory" / "bin" / name), *map(str, args)],
+                              cwd=self.root, capture_output=True, text=True, check=False, timeout=120,
+                              stdin=subprocess.DEVNULL)
+
+    def to_spec(self):
+        """Route the job and give it its worktree."""
+        result = self.command("route", self.job_id)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.ok("advance", self.job_id, "spec")
+
+    def on_copilot(self, **actions):
+        """What the fake copilot does during the next probe or role run."""
+        (self.tools / "copilot.json").write_text(json.dumps(
+            {"models": sorted(set(self.policy["roles"].values())), **actions}))
+
+    def edited(self, **changes):
+        """The fake GitHub state with the job's comment edited."""
+        return {"comments": {str(ISSUE): [self.comment(self.COMMENT, updated=self.now, **changes)]}}
+
+    def dispatch(self, role):
+        path = self.tools / f"authorization-{role}.json"
+        write_owner(path, {"model_calls": True, "job": self.job_id, "issue": ISSUE, "operator": LOGIN,
+                           "repository": REPOSITORY, "role": role, "model": self.policy["roles"][role],
+                           "model_policy": self.policy})
+        return self.command("dispatch", self.job_id, role, "--authorization", path)
+
+    def launched(self, role):
+        result = self.dispatch(role)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def not_launched(self, text, role):
+        result = self.dispatch(role)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(text, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        return result
+
+    def copilot_calls(self):
+        log = self.tools / "copilot.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def role_calls(self):
+        return [args for args in self.copilot_calls() if "--acp" not in args]
+
+    def authority(self):
+        return json.loads((self.state / "authority" / f"a-{self.job_id}.json").read_text())
