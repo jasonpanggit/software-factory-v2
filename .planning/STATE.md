@@ -35,7 +35,7 @@ Phase: 11 (Single-Host Controller Safety and Operator Exits) — EXECUTED OFFLIN
 Plan: 9 of 9 executed
 Status: Verification returned `gaps_found`; three limits accepted, one gap fixed and not re-verified (record below). No requirement is accepted.
 Last activity: 2026-12-31 — Phase 11 executed, reviewed and verified
-Next action: maintainer decision on pushing `jasonpanggit-phase-11-execution` (local, not pushed; Gate A does not cover it). CI may time out: the suite took 1135 to 1216 s on macOS and `offline-tests.yml` allows 1200 s. Separately pending: `state-setup` has not been run against the real HOME; every state-changing run of this code refuses until that is approved.
+Next action: plan Phase 12 (Connected Nomination Intake and Enforcement), starting with its context. Phase 11 is merged into `master` (record below). Separately pending: `state-setup` has not been run against the real HOME; every state-changing run of this code refuses until that is approved.
 
 Addition 2026-12-30, later: the maintainer chose to fix the four remaining findings and check only those. Fixed in `9478970`; the targeted check returned REVISE (one resolved; two partly open: the older unwired clear path and lock failure in a report, and a worktree without `.git`; one wording error). Those three were then edited in plan text and **not independently checked**.
 
@@ -89,6 +89,8 @@ Observation: every `browser-timeout` failure checked (runs 52554990082, 52928872
 Result: draft PR #8, CI run 52952674683 on head `73da64f` (runner image 20261214.36.1) passed: 1185 tests OK. Printed times: first Chrome start 15.55 s, second 0.42 s. This supports the inference (the check's whole limit is 15 s); one run does not prove the intermittent failure cannot recur.
 
 Maintainer decision 2026-12-31, later: "merge_fix" ("Recommended: push the record and merge once CI passes"). Permitted: pushing this record, marking PR #8 ready, merging it into `master` once CI passes on its latest head, and reading CI on `master`. Not permitted: any use of the real HOME; live factory runs.
+
+Result: PR #8 merged into `master` as `4e0f73b` at 2026-12-31T11:20:17Z, after CI on head `e79bfac` passed (run 52953946008, first Chrome start 7.98 s). CI on `master` (run 52955319817) passed: 1185 tests OK, first Chrome start 1.14 s. Phase 11 is merged, executed and **not verified**; no requirement is accepted.
 
 ## Phase 11 merge (authorized 2026-12-31 by the maintainer)
 
