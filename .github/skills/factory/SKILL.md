@@ -449,8 +449,8 @@ new feature, ask.
 
 Every run, ordinary or nominated, needs safety state and a controller session.
 Only one session at a time acts on the target repository of this account.
-`README.md` describes the state files under "Safety state (needed for
-nomination runs)".
+`README.md` describes the state files under "Safety state and the controller
+session (needed for every run)".
 
 At the start of a session:
 
