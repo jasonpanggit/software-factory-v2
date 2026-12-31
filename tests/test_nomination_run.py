@@ -35,6 +35,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
+import controller_fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
@@ -207,6 +208,8 @@ class NominationRunTests(unittest.TestCase):
         self.command("-c", "import runpy, sys, time; time.time = lambda: 1; sys.path.insert(0, 'factory/bin'); "
                      f"sys.argv = ['job', 'state-setup', '{REPOSITORY_ID}', '{REPOSITORY}']; "
                      "runpy.run_path('factory/bin/job', run_name='__main__')").check_returncode()
+        self.tool_env["FACTORY_CONTROLLER"] = controller_fixtures.hold_controller(
+            self, checkout=self.root, repository=REPOSITORY, repository_id=REPOSITORY_ID, home=self.tools / "home")
 
     def install_fakes(self):
         real_git = shutil.which("git")
