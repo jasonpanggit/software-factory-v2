@@ -591,3 +591,99 @@ Maintainer decision 2026-12-30: "fix_two_and_close" (a receipt, not proof of ide
   message says "the nomination path stays stopped".
 - For Phase 11: the genesis-loss guard (O-06) works only when the store is built with `genesis_check`; the
   connecting code must require it.
+
+## Phase 11 status (recorded 2026-12-31, after plans 11-01 to 11-08)
+
+These results are offline, against fakes, on one host (macOS 27.3.1, arm64, Python 3.14.7). Phase 11 is **executed,
+not verified**, and had no independent code review when this was written (plan 11-09 asks for one after it).
+HOST-03, HOST-04, HOST-05, OPER-01 and OPER-02 are not accepted. The full suite at `4e05f21`, as recorded in
+`11-08-SUMMARY.md` (not re-run for this record): 1179 tests, OK, `real-home fallbacks: 0`, 1216 s. That is longer
+than the 20-minute limit of `offline-tests.yml`. Linux, Python 3.10 and CI were NOT RUN; no GitHub was used. The
+claim limits are in `README.md`, "Safety state and the controller session". The entries above are unchanged; items
+not listed here are as they were.
+
+### O-03: a job-level clear covers several jobs; the gate's own clear is unchanged
+
+- Changed: `job clear-pause`, on an approval naming the current pause generation, clears a pause or barrier once
+  every job it names and every unfinished job is confirmed or abandoned.
+- Tests: `tests/test_operator_exits.py`, `ClearPauseTests`.
+- Remains: `RecoveryGate._clearable` still clears only a pause naming exactly one job. It is reached only through
+  `RecoveryGate.resume`, which no command calls, and its clear (`clear_shared_pause`) does not wait for a failure
+  report that is still pausing jobs. An unreadable pause record still needs the state reset.
+
+### O-05: the releasing takeover entry now has a caller
+
+- Changed: `job controller-takeover` calls `take_over_or_release` on a maintainer's approval, with no job
+  identities to spend. This supersedes "It has no caller" and "Nothing calls either on the live path" in the
+  Phase 10 entry.
+- Tests: `tests/test_controller_session.py`, `TakeoverCommandTests`; `tests/test_safety_defects.py` (D-16).
+- Remains: a direct `take_over` with a failed spend still keeps the claim. Nothing checks that the old session is
+  stopped.
+
+### O-22: a job can be abandoned
+
+- Changed: `job abandon` on approval frees the slot and the hold on the issue and retires the job number and
+  branch, for ordinary and admitted jobs, started or not; `job allow-new` permits a new job for the issue.
+- Tests: `tests/test_operator_exits.py`, `AbandonTests` and `MissingJobTests`.
+- Remains: a new **nomination** after an abandon is not shown before Phase 12 (OPER-02). A finished job cannot be
+  abandoned. No nomination store is built, and whoever connects one must settle two cases: abandon does not settle
+  the store record of a pending admitted-unpublished attempt, and the record of a missing or unreadable job never
+  starts retention. Abandon writes nothing to GitHub.
+
+### O-11: pinned by the claim and, for nomination runs, by the grant
+
+- Changed: the session claim records one digest over the source files directly in `factory/bin`; every checked
+  command compares it, except `controller-release` and `verify-*` steps. Grants of runs bound to a nomination
+  also pin the connected Phase 8 modules.
+- Tests: `tests/test_controller_plumbing.py`, `test_every_module_a_factory_command_imports_is_pinned`;
+  `tests/test_controller_session.py`.
+- Remains: SAFE-02 is open (Phase 12): a run does not record the version of each enforcing module. The claim
+  digest does not cover files outside `factory/bin`, and a release and new claim records whatever is there then.
+
+### O-13: open
+
+- `dispatch.role_launch_boundary` still calls the launch checkpoint only under `git_guard_active()`. Phase 11 added
+  the controller check for every launch by `dispatch`, outside that condition; it is not the launch checkpoint.
+
+### O-16: not exercised
+
+- No attempt registry or nomination store is built in production: nothing calls `configure_gate`, and the registry
+  in `_effect_checkpoint.py` is reached only for a nomination-marked job, which no production path creates. The
+  fence and registry binding is as it was.
+
+### O-17: the controller lock inherits no descriptor; the re-request proof stays open
+
+- Changed: a factory child of a running command is given the command nonce and takes its own shared child lock; no
+  descriptor of the controller locks is passed to it.
+- Evidence: `11-LOCK-CHECK.md` (commit `4d34f2f`, macOS 27.3.1, APFS, Python 3.14.7): the parent and child cases
+  passed, also for a child that outlives a killed parent and for a stale nonce. That run was before plan 11-08
+  connected the check.
+- Remains: `require_held` still proves ownership by re-requesting its own `flock`, unchanged, and takeover uses it.
+  It stays OPEN. Linux, another kernel, filesystem or host: NOT RUN.
+
+### O-24: a barrier now has a clear
+
+- Changed: `job clear-pause` removes pending report files, the pause record and the barrier marker; a mode-0 claim
+  directory is first turned into the marker by `controller-takeover` without an approval or by a command that runs
+  during a pause. This supersedes "There is **no operator clear**" in the Phase 10 entry.
+- Tests: `tests/test_operator_exits.py`, `ClearPauseTests`; `tests/test_controller_session.py`, `ConvertTests` and
+  `ClearBarrierTests`.
+- Remains: the other limits of the Phase 10 entry and corrections stand.
+
+### Correction 2026-12-31 to the 10-02 handoff
+
+The handoff in `../10-durable-safety-state-and-known-defects/10-02-SUMMARY.md` asked Phase 11 to create the claim
+record **and the nomination store header**. The claim record is created by `job controller-init`. The store header
+and the store's production limits are deferred to Phase 12 (proposal Q10, confirmed by the Gate A record of
+2026-12-30). So no store is built, its genesis check and the registry's genesis id are not wired, and the command
+lock is not registered for a store claim check yet. The O-06 condition above still applies to whoever builds the
+store.
+
+### Phase 11 addition (2026-12-31, after verification)
+
+Maintainer form answer `accept_limits`: three limits are accepted by name and stay open. (1) Retired jobs are keyed
+by job id alone, so the second of two jobs with the same id and different issues cannot be abandoned. (2) A reset
+does not carry a retired record it cannot read, so that identity can be used again. (3) Rerunning `job merge`
+after an interrupted escalation can post a second comment. Also open, not part of that answer: the call-site scan
+does not see `write_once`, and `tests/real_home_guard.py` does not cover child processes. A queued merge recorded
+as confirmed was fixed in `1eeffa6` (1183 tests OK; not independently reviewed).

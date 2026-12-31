@@ -26,6 +26,8 @@ from nomination_fixtures import (FABRICATED_SECRET, FIRST_COMMENT, FIXTURE_EPOCH
                                  created_event, creation_lock, ensure_claim, finish_job, fixture_allowlist_check,
                                  fixture_nomination, make_store, offline_effect_guard, tree_digest)
 from test_nomination_invalidation import Sandbox
+import controller_fixtures
+from nomination_fixtures import REPOSITORY
 import _controller_claim
 import _effect_checkpoint
 import _nomination_store
@@ -559,6 +561,7 @@ class QueueCheckoutTests(CheckoutMixin, unittest.TestCase):
         self.addCleanup(_effect_checkpoint.reset)
         self.addCleanup(_controller_claim.reset_claim)
         self.clock = FixtureClock()
+        controller_fixtures.claim_after(self, self, "make_checkout", lambda: self.root, repository=REPOSITORY)
 
     def environment(self):
         self.make_checkout()

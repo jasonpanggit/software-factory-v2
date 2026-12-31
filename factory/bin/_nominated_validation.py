@@ -64,11 +64,14 @@ CONTROLLER_FILES = (
     "_dashboard_proof.py", "_validation_report.py",
 )
 # Added only for a run whose grant binds a nomination; a run without one pins exactly what it did.
+_NOMINATION_CONNECTED = ("_controller_claim.py", "_recovery_gate.py", "_retry_budget.py", "_effect_fence.py",
+                         "_effect_checkpoint.py", "_nomination_authority.py", "_nomination_store.py")
 NOMINATION_CONTROLLER_FILES = ("_nominated_comment.py", "_nomination_provenance.py", "_nominated_ledger.py",
-                               "_safety_state.py", "_state_genesis.py")
+                               "_safety_state.py", "_state_genesis.py", *_NOMINATION_CONNECTED)
 NOMINATION_FACTORY_FILES = ("nominate", "_nominated_comment.py", "_nomination_provenance.py",
                             "_nominated_ledger.py", "_nominated_runner.py", "_nominated_grant.py",
-                            "_nominated_validation.py", "_safety_state.py", "_state_genesis.py")
+                            "_nominated_validation.py", "_safety_state.py", "_state_genesis.py",
+                            *_NOMINATION_CONNECTED)
 
 
 def current_job(root, run):
@@ -405,9 +408,12 @@ def ordinary_decisions(run, operation, approval):
 
 
 def execute_command(root, argv):
+    from _nominated_runner import controller_child_environment
+
     guard_git(root)
     try:
-        result = subprocess.run(argv, cwd=root, env=child_environment(), capture_output=True, text=True, check=False)
+        environment = controller_child_environment(argv, root, child_environment())
+        result = subprocess.run(argv, cwd=root, env=environment, capture_output=True, text=True, check=False)
     except OSError as exc:
         raise ValidationError(f"could not start {Path(argv[0]).name}: {type(exc).__name__}") from exc
     return result.returncode, result.stdout

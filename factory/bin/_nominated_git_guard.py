@@ -125,8 +125,9 @@ def action_binding():
 
 
 def provider_environment(environment):
-    """Keep internal action references out of hook-capable provider processes."""
+    """Keep internal action references, and the controller session, out of hook-capable provider processes."""
     values = dict(environment)
-    for key in (_CHILD_ROOT, _CHILD_STATE, _CHILD_ACTION, _CHILD_DIGEST, LOCK_FD):
+    for key in (_CHILD_ROOT, _CHILD_STATE, _CHILD_ACTION, _CHILD_DIGEST, LOCK_FD,
+                "FACTORY_CONTROLLER", "FACTORY_CONTROLLER_COMMAND"):
         values.pop(key, None)
     return values

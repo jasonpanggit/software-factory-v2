@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+import controller_fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
@@ -290,6 +291,7 @@ class ScopedPilotTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.fixture = Fixture(Path(tmp.name).resolve())
+        controller_fixtures.claim_after(self, Fixture, "initialize", lambda fixture, *_: fixture.root, repository=SANDBOX)
         self.fixture.initialize()
 
     def start_at(self, operation, scenario="failing-check"):

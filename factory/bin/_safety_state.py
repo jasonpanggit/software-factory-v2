@@ -15,6 +15,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import stat
 import uuid
 from contextlib import contextmanager
@@ -30,10 +31,14 @@ LEDGER = ".factory-nomination-ledger"
 LEDGER_MARKER = "state.json"
 EVENTS = "events"
 MAX_BYTES = 4096
+EVENT_BYTES = 65536
+EVENT_NAME = re.compile(r"e-[0-9]+-[a-f0-9]{32}\.json")
 RECORD_KEYS = frozenset({"version", "genesis_id", "repository_id", "repository", "created_at",
                          "comment_cutoff", "digest"})
 APPROVAL_KEYS = frozenset({"approved", "action", "repository_id", "repository", "replaces", "reason",
                            "no_factory_process_running"})
+# Common to the operator approvals of D-02, D-07 and D-13; each action names its extra keys.
+ACTION_APPROVAL_KEYS = frozenset({"approved", "action", "repository_id", "repository", "reason"})
 CATEGORIES = ("not set up", "partial", "unreadable", "ledger unavailable", "target mismatch",
               "comment too old", "already set up", "healthy", "busy", "inside checkout", "approval invalid",
               "invalid argument")
@@ -52,16 +57,20 @@ class StateError(Exception):
         self.category = category
 
 
-def _home():
+def _home(home=None):
+    """The account's HOME, or the absolute `home` a caller already has (a controller command, which must
+    not fall back to the account database when HOME is unset)."""
+    if home is not None and not os.path.isabs(home):
+        raise StateError("unreadable")
     try:
-        return Path.home().resolve(strict=True)
+        return (Path.home() if home is None else Path(home)).resolve(strict=True)
     except (OSError, RuntimeError):
         raise StateError("unreadable") from None
 
 
-def state_directory():
+def state_directory(*, home=None):
     """The fixed owner-only state directory. It is also the state root of the Phase 8 modules."""
-    return _home() / STATE_DIRECTORY
+    return _home(home) / STATE_DIRECTORY
 
 
 def _digest(body):
@@ -96,10 +105,10 @@ def _owner_directory(path, missing, wrong):
 
 
 @contextmanager
-def locked(exclusive):
+def locked(exclusive, *, home=None):
     """The account-wide state lock, never waited for. Its file holds no data."""
     try:
-        with open_directory(_home()) as directory:
+        with open_directory(_home(home)) as directory:
             fd = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
     except OSError:
         raise StateError("unreadable") from None
@@ -115,9 +124,9 @@ def locked(exclusive):
         os.close(fd)
 
 
-def read_record():
+def read_record(*, home=None):
     """The valid existence record. Never creates anything."""
-    home = _home()
+    home = _home(home)
     try:
         with open_directory(home) as handle:
             record = json.loads(read_regular(handle, RECORD_NAME, MAX_BYTES, private=True))
@@ -135,14 +144,14 @@ def read_record():
     return record
 
 
-def require_state(root, repository_id, *, verify_genesis):
+def require_state(root, repository_id, *, verify_genesis, home=None):
     """The existence record, only when every part of the state agrees with it. Read only.
 
     `verify_genesis(state root, target)` is the genesis check, handed in by the caller."""
-    home = _home()
+    home = _home(home)
     state, ledger = home / STATE_DIRECTORY, home / LEDGER
     _require_outside(root, state, ledger, home / RECORD_NAME)
-    record = read_record()
+    record = read_record(home=home)
     if record["repository_id"] != repository_id:
         raise StateError("target mismatch")
     _owner_directory(state, "partial", "unreadable")
@@ -231,6 +240,121 @@ def use_reset_approval(path, root, approval, *, verify_genesis):
         raise StateError("healthy")
     if os.path.lexists(home / LEDGER):
         _owner_directory(home / LEDGER, "ledger unavailable", "ledger unavailable")
+
+
+def read_approval(path, root, *, action, extra_keys):
+    """A maintainer's approval for one operator action. A receipt of the decision, not proof of identity.
+
+    The file is outside the checkout, owner-only and holds exactly the common keys and `extra_keys`. The
+    repository it names and the extra values are NOT compared with anything here: the caller does that."""
+    try:
+        path = Path(os.path.abspath(path))
+        _require_outside(root, path)
+        with open_directory(path.parent) as directory:
+            approval = json.loads(read_regular(directory, path.name, MAX_BYTES, private=True))
+    except (StateError, OSError, ValueError, ValidationError):
+        raise StateError("approval invalid") from None
+    if not (isinstance(approval, dict) and set(approval) == ACTION_APPROVAL_KEYS | set(extra_keys)
+            and approval["approved"] is True and approval["action"] == action
+            and type(approval["repository_id"]) is int and approval["repository_id"] > 0
+            and isinstance(approval["repository"], str) and approval["repository"]
+            and isinstance(approval["reason"], str) and approval["reason"].strip()
+            and len(approval["reason"]) <= 500):
+        raise StateError("approval invalid")
+    return approval
+
+
+def use_approval(path):
+    """Delete an approval durably BEFORE acting on it, so each is used at most once."""
+    path = Path(os.path.abspath(path))
+    try:
+        os.unlink(path)
+        _sync(path.parent)
+    except OSError:
+        raise StateError("approval invalid") from None
+
+
+def write_event(home, fields):
+    """Write one new event, synced, into the events directory setup made; returns its name."""
+    events = _home(home) / STATE_DIRECTORY / EVENTS
+    _owner_directory(events, "partial", "unreadable")
+    content = _encode({"version": 1, **fields})
+    if not (type(fields.get("at")) is int and fields["at"] > 0 and len(content) <= EVENT_BYTES):
+        raise StateError("invalid argument")
+    name = f"e-{fields['at']}-{uuid.uuid4().hex}.json"
+    try:
+        with open_directory(events) as handle:
+            write_private(handle, name, content, replace=False)
+    except (OSError, ValidationError):
+        raise StateError("unreadable") from None
+    return name
+
+
+def _read_events(home):
+    """Every event by name. One that cannot be read refuses: it may be an unfinished action."""
+    events = {}
+    try:
+        with open_directory(_home(home) / STATE_DIRECTORY / EVENTS) as handle:
+            for name in os.listdir(handle):
+                if EVENT_NAME.fullmatch(name):
+                    events[name] = json.loads(read_regular(handle, name, EVENT_BYTES, private=True))
+                    if not isinstance(events[name], dict):
+                        raise StateError("unreadable")
+    except (OSError, ValueError, ValidationError):
+        raise StateError("unreadable") from None
+    return events
+
+
+def _action_events(events):
+    """The operator action events (setup and reset events have no stage)."""
+    actions = {name: event for name, event in events.items() if event.get("stage") in ("started", "done")}
+    if not all(type(event.get("sequence")) is int and isinstance(event.get("action"), str)
+               and "subject" in event for event in actions.values()):
+        raise StateError("unreadable")
+    return actions
+
+
+def _next_sequence(events):
+    """`at` has whole seconds, so the order of actions is kept as a number of its own."""
+    return 1 + max((event["sequence"] for event in _action_events(events).values()), default=0)
+
+
+def start_action(home, action, *, subject, at, fields):
+    """Log an operator action BEFORE it consumes an approval or changes anything; returns the event's name.
+    `fields` carries the approval's fields, with its reason. A failed write refuses the action."""
+    reason = fields.get("reason") if isinstance(fields, dict) else None
+    if not (isinstance(action, str) and action and (subject is None or isinstance(subject, str))
+            and isinstance(reason, str) and reason.strip()):
+        raise StateError("invalid argument")
+    return write_event(home, {"at": at, "stage": "started", "action": action, "subject": subject,
+                              "sequence": _next_sequence(_read_events(home)), "reason": reason,
+                              "fields": fields})
+
+
+def finish_action(home, started, *, at):
+    """Log that the action of the event `started` is done."""
+    events = _read_events(home)
+    event = _action_events(events).get(started)
+    if event is None or event["stage"] != "started":
+        raise StateError("invalid argument")
+    return write_event(home, {"at": at, "stage": "done", "of": started, "action": event["action"],
+                              "subject": event["subject"], "sequence": _next_sequence(events)})
+
+
+def unfinished_actions(home):
+    """Started events that no `done` names and no later `done` of the same action and subject covers, oldest
+    first, each with its `name`."""
+    actions = _action_events(_read_events(home))
+    done = [event for event in actions.values() if event["stage"] == "done"]
+    named = {event.get("of") for event in done}
+
+    def covered(event):
+        return any((item["action"], item["subject"]) == (event["action"], event["subject"])
+                   and item["sequence"] > event["sequence"] for item in done)
+
+    found = [{**event, "name": name} for name, event in actions.items()
+             if event["stage"] == "started" and name not in named and not covered(event)]
+    return sorted(found, key=lambda item: (item["sequence"], item["name"]))
 
 
 def retire(now):

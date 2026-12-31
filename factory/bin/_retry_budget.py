@@ -1,6 +1,10 @@
-"""Bounded retry budget for confirmed pre-dispatch failures: a STANDALONE, UNWIRED API (AC-311, D-07, DR-12; plan 08-07).
+"""Bounded retry budget for confirmed pre-dispatch failures (AC-311, D-07, DR-12; plan 08-07; D-11, plan 11-04).
 
-UNWIRED BY MAINTAINER DECISION (P8-D3). No module under factory/bin imports this one, and none may: the
+Two budgets. `OrdinaryRetries` counts the retries of an ordinary job's GitHub writes that were recorded as not
+sent; its one consumer is `factory/bin/job` (D-11). `RetryBudget`, for nomination-bound jobs, stays a STANDALONE,
+UNWIRED API and the text below is about it.
+
+UNWIRED BY MAINTAINER DECISION (P8-D3). No module under factory/bin uses `RetryBudget`: the
 failure-recording path of the runner (a PreDispatchRefused is recorded as a refused action and the run
 becomes BLOCKED) has no narrow, real consult point and no consumer, because re-dispatch after a refusal
 would need a BLOCKED-to-PAUSED transition and a new proposal of the same operation inside a digest-bound
@@ -183,3 +187,87 @@ class RetryBudget:
             return self.registry.issue(job, effect)
         except FenceError as fence:
             raise RetryError("claim not held" if fence.category == "claim not held" else "state unreadable") from None
+
+
+class OrdinaryRetries:
+    """Retries of one ordinary job's writes against a declared finite limit (D-11). It has no authority, registry
+    or claim object: the caller's controller command already holds the target. Only a PreDispatchRefused is
+    eligible. The count is per job and name, in `retry/o-<job>.json` with the witness `o-<job>`, and is never
+    reset."""
+
+    def __init__(self, state_root, *, retry_limit):
+        if not (type(retry_limit) is int and retry_limit > 0):
+            raise RetryError("invalid argument")
+        self.state_root = Path(os.path.abspath(state_root))
+        self.retry_limit = retry_limit
+
+    @staticmethod
+    def _check(job_id, name):
+        if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id) and isinstance(name, str)
+                and EFFECT.fullmatch(name)):
+            raise RetryError("invalid argument")
+
+    def _missing(self, job_id):
+        """No count on disk: empty only when none was ever written."""
+        try:
+            witnessed = witness_present(self.state_root, f"o-{job_id}")
+        except OSError:
+            raise RetryError("state unreadable") from None
+        if witnessed:
+            raise RetryError("state unreadable")
+        return {"version": 1, "retries": {}}
+
+    def _read(self, handle, job_id):
+        try:
+            data = json.loads(read_regular(handle, f"o-{job_id}.json", MAX_BYTES, private=True))
+        except FileNotFoundError:
+            return self._missing(job_id)
+        except (OSError, ValueError, ValidationError):
+            raise RetryError("state unreadable") from None
+        if not (_valid(data) and "genesis_id" not in data and type(data["version"]) is int):
+            raise RetryError("state unreadable")
+        return data
+
+    def used(self, job_id, name):
+        """The persisted number of retries already taken under `name` (read only)."""
+        self._check(job_id, name)
+        path = self.state_root / RETRY_DIRECTORY
+        if not path.is_dir():
+            return self._missing(job_id)["retries"].get(name, 0)
+        try:
+            with open_directory(path) as handle:
+                return self._read(handle, job_id)["retries"].get(name, 0)
+        except OSError:
+            raise RetryError("state unreadable") from None
+
+    def take(self, job_id, name, error):
+        """Spend one retry of `name` after `error` and return how many are now used. Refused (nothing spent):
+        not retry-eligible, retry limit reached, state unreadable. The count is durable on return."""
+        self._check(job_id, name)
+        if classify(error) != RETRY_ELIGIBLE:
+            raise RetryError("not retry-eligible")
+        path = self.state_root / RETRY_DIRECTORY
+        try:
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with open_directory(path) as handle:
+                metadata = os.fstat(handle)
+                if metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+                    raise RetryError("state unreadable")
+                lock = os.open(f".o-{job_id}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=handle)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    data = self._read(handle, job_id)
+                    count = data["retries"].get(name, 0)
+                    if count >= self.retry_limit:
+                        raise RetryError("retry limit reached")
+                    if name not in data["retries"] and len(data["retries"]) >= MAX_EFFECTS:
+                        raise RetryError("state unreadable")
+                    data["retries"][name] = count + 1
+                    record_witness(self.state_root, f"o-{job_id}")  # before the count: a lost count is refused
+                    write_private(handle, f"o-{job_id}.json", (json.dumps(data, sort_keys=True) + "\n").encode(),
+                                  replace=True)
+                finally:
+                    os.close(lock)
+        except (OSError, ValidationError):
+            raise RetryError("state unreadable") from None
+        return count + 1

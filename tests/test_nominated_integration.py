@@ -19,6 +19,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
+import controller_fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
@@ -91,6 +92,7 @@ class NominatedIntegrationTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", head)
         self.run = create(self.state, self.root, "jasonpanggit/software-factory-v2-sandbox",
                           "operator", 7)
+        controller_fixtures.hold_controller(self, checkout=self.root, repository="jasonpanggit/software-factory-v2-sandbox")
         guard = offline_effect_guard()
         guard.__enter__()
         self.addCleanup(guard.__exit__, None, None, None)

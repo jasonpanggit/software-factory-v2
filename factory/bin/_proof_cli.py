@@ -207,6 +207,9 @@ def capture_usage(usage, directory, session):
 
 def acp_has_model(cwd, env, prefix=(), model=MODEL):
     args = [*prefix, "copilot", "--no-auto-update", "--available-tools=view", "--acp"]
+    # No probe gets the controller session (HOST-03).
+    env = {key: value for key, value in (os.environ if env is None else env).items()
+           if key not in ("FACTORY_CONTROLLER", "FACTORY_CONTROLLER_COMMAND")}
     try:
         with subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, bufsize=0) as cli:

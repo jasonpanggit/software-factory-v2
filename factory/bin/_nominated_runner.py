@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
@@ -163,6 +163,337 @@ def require_nomination(root, run, grant):
         raise PreDispatchRefused(f"nomination check refused: {exc}; transition not dispatched") from None
 
 
+# ---- the controller check (D-01, D-05, D-06) ----
+
+CONTROLLER_TOKEN = "FACTORY_CONTROLLER"
+CONTROLLER_NONCE = "FACTORY_CONTROLLER_COMMAND"
+# The ways out of a shared pause (D-07); every other command is refused while one is recorded.
+PAUSE_EXEMPT = frozenset({"reconcile", "clear-pause", "abandon", "controller-release", "record-verified-merge"})
+_REFUSAL_TEXT = {"not holder": "not the controller", "contended": "controller busy"}
+# The session of the running command, kept here while the token and nonce are out of os.environ.
+_CONTROLLER = None
+
+
+class ControllerRefused(ValidationError):
+    """The controller check refused; only fixed text is carried."""
+
+    def __init__(self, text):
+        super().__init__(f"controller check refused: {text}")
+
+
+def _refusal(error):
+    """A ClaimError or StateError as a refusal."""
+    return ControllerRefused(_REFUSAL_TEXT.get(error.category, str(error)))
+
+
+def _kept_session():
+    """The session of a checked command already running in this process, or None."""
+    return _CONTROLLER if _CONTROLLER is not None and _CONTROLLER["pid"] == os.getpid() else None
+
+
+def _absolute_home(environment):
+    home = environment.get("HOME")
+    if not (home and os.path.isabs(home)):
+        raise ControllerRefused("home not set")
+    return home
+
+
+def _controller_session(environment):
+    """Who is asking: the kept values of a command already running in this process, else the adopted session,
+    else the environment. Reads nothing under HOME."""
+    from _controller_claim import ClaimError, adopted_session, session_digest
+
+    token = environment.get(CONTROLLER_TOKEN) or None
+    digest = None
+    if token is not None:
+        try:
+            digest = session_digest(token)
+        except ClaimError:
+            raise ControllerRefused("no controller session") from None
+    kept = _kept_session()
+    known = kept or adopted_session()
+    if known is not None and digest not in (None, known["digest"]):
+        raise ControllerRefused(_REFUSAL_TEXT["not holder"])
+    if kept is not None:
+        return kept
+    adopted = known
+    if adopted is None and digest is None:
+        raise ControllerRefused("no controller session")
+    return {"pid": os.getpid(), "token": token, "nonce": environment.get(CONTROLLER_NONCE) or None,
+            "adopted": adopted, "digest": adopted["digest"] if adopted else digest,
+            "home": adopted["home"] if adopted else _absolute_home(environment)}
+
+
+def require_state_origin(checkout, repository):
+    """Refuse unless `origin` of `checkout` reads and writes only the state repository (D-06, proposal Q8).
+    A rewrite to a local path is accepted: it keeps a write on this machine. No URL is reported."""
+    github = re.compile(r"(?:https://(?:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)?@)?github\.com/|ssh://git@github\.com/"
+                        rf"|git@github\.com:){re.escape(repository)}(?:\.git)?/?", re.IGNORECASE)
+
+    def read(*args, allowed=(0,)):
+        try:
+            result = git(checkout, *args, allowed=allowed)
+            return result.returncode, [line for line in result.stdout.decode("utf-8").split("\n") if line]
+        except (OSError, UnicodeError, WorktreeError):
+            raise ControllerRefused("origin is missing or unreadable") from None
+        except ValidationError as error:  # the Git guard; its text is fixed
+            raise ControllerRefused(f"origin not read: {error}") from None
+
+    _, raw = read("config", "--get", "remote.origin.url")
+    if not (len(raw) == 1 and github.fullmatch(raw[0])):
+        raise ControllerRefused("origin is not the state repository on GitHub")
+    if read("config", "--get", "remote.origin.pushurl", allowed=(0, 1))[0] != 1:
+        raise ControllerRefused("origin has a configured push URL")
+    for direction in ((), ("--push",)):
+        _, urls = read("remote", "get-url", *direction, "--all", "origin")
+        if not urls or not all(github.fullmatch(url) or url.startswith(("/", "file:///")) for url in urls):
+            raise ControllerRefused("origin is rewritten to another remote host or repository")
+
+
+class _ControllerLease:
+    """What a checked command holds. `record` is the safety existence record, `claim` the session claim."""
+
+    def __init__(self, home, state_root, record, claim, verify_origin):
+        self.home, self.state_root, self.record, self.claim = home, state_root, record, claim
+        self.verify_origin = verify_origin
+
+    def require_job(self, job, *, command, role=None):
+        """Refuse a job this command (and role) may not act on."""
+        from _controller_claim import started_before
+
+        abandon = command == "abandon"  # D-06: old and foreign jobs can still be abandoned
+        repository = self.record["repository"]
+        if "issue_url" in job and not abandon:
+            url = job["issue_url"]
+            if not (isinstance(url, str) and re.fullmatch(
+                    rf"https://github\.com/{re.escape(repository)}/issues/[0-9]+", url, re.IGNORECASE)):
+                raise ControllerRefused("job is not an issue of the state repository")
+        if not abandon and started_before(job, self.record["created_at"]):
+            raise ControllerRefused("job is older than the safety state; it can only be abandoned")
+        if not abandon and job.get("stage") == "abandoned":
+            raise ControllerRefused("job is abandoned")
+        if not abandon:
+            self._require_not_retired(job)
+        if role == "builder" and "resume_check" in job:
+            raise ControllerRefused("builder is refused while the job has an open resume check")
+        if self.verify_origin and not abandon and "worktree" in job:
+            self._require_worktree_origin(job["worktree"], repository)
+
+    def _require_not_retired(self, job):
+        """An interrupted abandon has retired the job before its record says so; only abandon goes on."""
+        from _controller_claim import ClaimError, retired_record
+
+        try:
+            retired = retired_record(self.state_root, job.get("id"))
+        except ClaimError as error:
+            raise _refusal(error) from None
+        if retired is not None and retired["issue"] == job.get("issue"):
+            raise ControllerRefused("job is retired; run job abandon to finish it")
+
+    def _require_worktree_origin(self, worktree, repository):
+        """Merge and publish push from the job worktree, which per-worktree configuration or `includeIf` can
+        give its own URL. Git resolves the repository it would really use, also without `<worktree>/.git`."""
+        if not (isinstance(worktree, str) and os.path.isabs(worktree)):
+            raise ControllerRefused("job worktree is invalid")
+        if not os.path.isdir(worktree):
+            return
+        try:
+            found = git(worktree, "rev-parse", "--git-dir", allowed=(0, 128)).returncode == 0
+        except (OSError, WorktreeError):
+            raise ControllerRefused("job worktree repository cannot be read") from None
+        except ValidationError as error:
+            raise ControllerRefused(f"origin not read: {error}") from None
+        if found:
+            require_state_origin(worktree, repository)
+
+
+def _restore_environment(name, value):
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
+
+
+def _enter_controller(held, session, checkout, command, verify_origin, ledger_later, verifying):
+    """The checks, in their fixed order. Everything taken here is released through `held`."""
+    from _controller_claim import (ClaimError, active_command_state, code_digest, command_lock, command_nonce,
+                                   convert_barrier, require_session, session_record, set_command_state,
+                                   shared_pause_state)
+    from _safety_state import StateError, locked, read_record, require_state, state_directory
+    from _state_genesis import verify
+
+    home = session["home"]
+    # Safety state, under the shared state lock that setup and reset take exclusively.
+    read_record(home=home)  # creates nothing, so a HOME without state gets no lock file
+    held.enter_context(locked(exclusive=False, home=home))
+    record = read_record(home=home)
+    try:
+        require_state(checkout, record["repository_id"], verify_genesis=verify, home=home)
+    except StateError as error:
+        if not (ledger_later and error.category == "ledger unavailable"):
+            raise
+    state_root = state_directory(home=home)
+    target = {"repository_id": record["repository_id"], "repository": record["repository"]}
+    adopted = session["adopted"]
+    if adopted is not None and (os.path.realpath(adopted["state_root"]), adopted["target"]) != (str(state_root),
+                                                                                                target):
+        raise ClaimError("target mismatch")
+    if command in PAUSE_EXEMPT:
+        convert_barrier(state_root)  # a mode-0 barrier keeps blocking, as a marker the holder can get past
+    # The command lock, then the holder.
+    held.enter_context(command_lock(state_root, target, nonce=session["nonce"]))
+    session["nonce"] = command_nonce()
+    claim = session_record(state_root, target)
+    release = command == "controller-release"  # changed code can still release; otherwise takeover re-pins
+    require_session(claim, session["digest"],
+                    checkout=claim.get("checkout") if verifying else Path(checkout).resolve(),
+                    pins=None if verifying or release else code_digest(Path(__file__).resolve().parent))
+    if command not in PAUSE_EXEMPT and not verifying and shared_pause_state(state_root) is not None:
+        raise ClaimError("shared pause")
+    if verify_origin:
+        require_state_origin(checkout, record["repository"])
+    held.callback(_restore_environment, "GH_REPO", os.environ.get("GH_REPO"))
+    os.environ["GH_REPO"] = f"github.com/{record['repository']}"
+    previous = active_command_state() or {"state_root": None, "record": None}
+    held.callback(set_command_state, previous["state_root"], previous["record"])
+    set_command_state(state_root, record)
+    return _ControllerLease(Path(home), state_root, record, claim, verify_origin)
+
+
+@contextmanager
+def _checked(checkout, *, command, environment, verify_origin, ledger_later, verifying):
+    global _CONTROLLER
+    from _controller_claim import ClaimError
+    from _safety_state import StateError
+
+    session = _controller_session(environment)
+    # Hooks, gh, checks, probes and role processes started during the command get neither value.
+    removed = {name: os.environ.pop(name) for name in (CONTROLLER_TOKEN, CONTROLLER_NONCE) if name in os.environ}
+    previous, _CONTROLLER = _CONTROLLER, session
+    try:
+        with ExitStack() as held:
+            try:
+                lease = _enter_controller(held, session, checkout, command, verify_origin, ledger_later, verifying)
+            except (ClaimError, StateError) as error:
+                raise _refusal(error) from None
+            yield lease
+    finally:
+        _CONTROLLER = previous
+        os.environ.update(removed)
+
+
+def controller_child_environment(argv, root, environment):
+    """The environment for starting `argv`. A factory command under `root/factory/bin` that a command holding
+    the lock starts also gets the session token and the command nonce (D-01); every other start keeps
+    `environment`. An adopted session holds only the token's digest, so without a given token there is nothing
+    to pass on and the child is refused."""
+    from _controller_claim import command_nonce
+
+    nonce, session = command_nonce(), _kept_session()
+    if nonce is None or session is None or session["token"] is None:
+        return environment
+    program, *arguments = [str(item) for item in argv]
+    if program == sys.executable and arguments:
+        program, *arguments = arguments
+    if not os.path.isabs(program) or Path(program).resolve().parent != Path(root).resolve() / "factory" / "bin":
+        return environment
+    # `runner-inputs` runs no check, so the values would stay for its git calls in the job worktree.
+    if Path(program).name == "job" and arguments[:1] == ["runner-inputs"]:
+        return environment
+    return {**(os.environ if environment is None else environment),
+            CONTROLLER_TOKEN: session["token"], CONTROLLER_NONCE: nonce}
+
+
+@contextmanager
+def controller_command(checkout, *, command, environment, verify_origin=False, ledger_later=False):
+    """The one check of a state-changing command, held for its whole run. In order: the session; the safety
+    state under the shared state lock; the command lock; the holder, checkout and code; the shared pause; the
+    origin. It writes only the command nonce. There is no queue: a second caller is refused.
+
+    `ledger_later` passes over "ledger unavailable" alone, for the runner, whose creation claim refuses it."""
+    with _checked(checkout, command=command, environment=environment, verify_origin=verify_origin,
+                  ledger_later=ledger_later, verifying=False) as lease:
+        yield lease
+
+
+class _RunLease:
+    """The runner's lease. `command` is None when it yielded without a command lock."""
+
+    def __init__(self, command, check):
+        self.command = command
+        self._check = check
+
+    def confirm(self, *, ledger_later=False):
+        """Run the whole check again, immediately before a transition."""
+        try:
+            with self._check(ledger_later=ledger_later, verifying=False):
+                pass
+        except ControllerRefused as error:
+            raise PreDispatchRefused(f"{error}; transition not dispatched") from None
+
+
+@contextmanager
+def controller_run_lease(root, repository, environment, *, verifying=False):
+    """The runner's hold on the target for one `drive` or `execute`.
+
+    It establishes the same command state as a job command. Without readable safety state, or before any claim
+    record was created, it yields without a command lock (still under the shared state lock when the existence
+    record or the account lock file is there). `verifying` is for `verify-*` steps, which only record work
+    already done: a pause, another checkout and changed code do not refuse them. `repository` None is not
+    compared."""
+    from _controller_claim import adopted_session, claim_recorded
+    from _safety_state import (LOCK_NAME, RECORD_NAME, StateError, locked, read_record, require_state,
+                               state_directory)
+    from _state_genesis import verify
+
+    known = _kept_session() or adopted_session()
+    home = known["home"] if known else _absolute_home(environment)
+
+    @contextmanager
+    def check(*, ledger_later, verifying):
+        with _checked(root, command="run", environment=environment, verify_origin=False,
+                      ledger_later=ledger_later, verifying=verifying) as lease:
+            if repository is not None and repository != lease.record["repository"]:
+                raise ControllerRefused("target mismatch")
+            yield lease
+
+    with ExitStack() as held:
+        command = None
+        if any(os.path.lexists(os.path.join(home, name)) for name in (RECORD_NAME, LOCK_NAME)):
+            try:
+                held.enter_context(locked(exclusive=False, home=home))
+            except StateError as error:
+                raise _refusal(error) from None
+            try:
+                record = read_record(home=home)
+                require_state(root, record["repository_id"], verify_genesis=verify, home=home)
+                readable = True
+            except StateError as error:
+                readable = error.category == "ledger unavailable"
+            if readable and claim_recorded(state_directory(home=home)):
+                command = held.enter_context(check(ledger_later=True, verifying=verifying))
+        if command is None:  # no check ran, so nothing has taken the session values out of the environment
+            held.enter_context(_session_values_kept_back(environment))
+        yield _RunLease(command, check)
+
+
+@contextmanager
+def _session_values_kept_back(environment):
+    """Keep the token and nonce from this process's subprocesses. The session stays in memory, so a later
+    check in this process still knows who is asking."""
+    global _CONTROLLER
+    previous = _CONTROLLER
+    if environment.get(CONTROLLER_TOKEN):
+        with suppress(ControllerRefused):  # a malformed token is nobody's session
+            _CONTROLLER = _controller_session(environment)
+    removed = {name: os.environ.pop(name) for name in (CONTROLLER_TOKEN, CONTROLLER_NONCE) if name in os.environ}
+    try:
+        yield
+    finally:
+        _CONTROLLER = previous
+        os.environ.update(removed)
+
+
 class UncertainAction(ValidationError):
     """The uncertain outcome was saved and published."""
 
@@ -295,6 +626,35 @@ def _check_path(run, root):
     require(run["version"] in (2, 3), "legacy runs are read-only; use a fresh validation record")
     if run.get("checkout") is not None:
         require(Path(run["checkout"]).resolve() == Path(root).resolve(), "validation checkout changed")
+
+
+def _verifying_step(run):
+    """Whether the step at the run's cursor only records work already done; False when that cannot be told."""
+    try:
+        steps = ordinary_steps(run) if run.get("mode") == ORDINARY else STEPS[run["scenario"]]
+        cursor = run["cursor"]
+        return type(cursor) is int and cursor >= 0 and steps[cursor].startswith("verify-")
+    except (KeyError, IndexError, TypeError, AttributeError, ValidationError):
+        return False
+
+
+@contextmanager
+def _held_run(root, run):
+    """The refusals of a run, then the controller lease for the whole `drive` or `execute` (D-05), so that
+    nothing of the run is saved or published for anybody but the holder."""
+    _check_path(run, root)
+    require_unprotected_run(root, run)
+    with controller_run_lease(root, run.get("repository"), os.environ, verifying=_verifying_step(run)):
+        yield
+
+
+@contextmanager
+def _admission_command(root, run, command):
+    """The controller command of an admission recovery or cancellation (D-05, D-06)."""
+    with controller_command(root, command=command, environment=os.environ) as lease:
+        if run.get("repository") != lease.record["repository"]:
+            raise ControllerRefused("target mismatch")
+        yield
 
 
 def _record_skip(path, root, run):
@@ -644,6 +1004,18 @@ def _run_action(path, root, run, approval, operation_executor, read_context, obs
     require(isinstance(pending, dict), "no action is pending")
     expected = next_operation(root, run)
     require(pending["operation"] == expected, "pending action no longer matches the cursor")
+    # The command is reentrant; entering again refuses a pause, another checkout or changed code before `begin`.
+    with controller_run_lease(root, run.get("repository"), os.environ,
+                              verifying=expected.startswith("verify-")) as lease:
+        _perform_action(lease, path, root, run, approval, operation_executor, read_context, observer, report_error,
+                        grant=grant, granted=granted)
+
+
+def _perform_action(lease, path, root, run, approval, operation_executor, read_context, observer, report_error,
+                    *, grant, granted):
+    """`_run_action` for a pending action that matches the cursor, inside its controller lease."""
+    pending = run["pending"]
+    expected = pending["operation"]
     if grant is not None and grant.get("hook_mode") == "local-risk":
         if expected != "preflight":
             _require_confirmed_preflight(run, grant)
@@ -687,6 +1059,11 @@ def _run_action(path, root, run, approval, operation_executor, read_context, obs
                 raise PreDispatchRefused("create authority durability guard refused") from exc
         if needs_nomination_check(expected):
             require_nomination(root, run, grant)
+        if not expected.startswith("verify-"):  # those only record work already done
+            # Lost state refuses here, as a recorded step. A nomination run's preflight and create go on with a
+            # lost ledger alone: creation's own claim refuses it before anything is published.
+            lease.confirm(ledger_later=expected in ("preflight", "create")
+                          and grant is not None and "nomination" in grant)
         operation_executor(root, run, expected, approval)
         executor_returned = True
         if grant is not None and expected == "preflight":
@@ -780,9 +1157,7 @@ def execute(path, root, approval, operation_executor, context_reader=context, *,
         require_unprotected_run(root, read_run(path))
     with locked_run(path) as run, (git_guard_scope(root, path, run)
                                    if staged_run(run) or (run.get("grant") or {}).get("hook_mode") == "local-risk"
-                                   else nullcontext()):
-        _check_path(run, root)
-        require_unprotected_run(root, run)
+                                   else nullcontext()), _held_run(root, run):
         grant = read_scope(path, run) if run["version"] == 3 else None
         if run.get("mode") == ORDINARY:
             operation = next_operation(root, run)
@@ -825,12 +1200,13 @@ def recover_admission(path, root, *, report_error=None):
     """Confirm exact interrupted local publication, or permanently close it as unpublished."""
     from _nominated_executor import with_job_intake
 
-    with locked_run(path, nonblocking=True) as run:
+    with locked_run(path, nonblocking=True) as run, ExitStack() as held:
         _check_path(run, root)
         require_unprotected_run(root, run)
         require(staged_run(run), "historical intake jobs cannot use local admission recovery")
         grant = read_scope(path, run)
         action, expected = _intake_create_action(run, grant)
+        held.enter_context(_admission_command(root, run, "recover-admission"))
         prior = run.get("intake_recovery")
         if prior is not None:
             require(prior["action_digest"] == action["digest"], "intake recovery binding changed")
@@ -868,7 +1244,7 @@ def cancel_admission(path, root, approval, *, report_error=None):
     """Consume an exact local cancellation while later effects are still provably absent."""
     from _nominated_executor import with_job_intake
 
-    with locked_run(path, nonblocking=True) as run:
+    with locked_run(path, nonblocking=True) as run, ExitStack() as held:
         _check_path(run, root)
         require_unprotected_run(root, run)
         require(staged_run(run), "historical intake jobs cannot use local admission cancellation")
@@ -894,6 +1270,7 @@ def cancel_admission(path, root, approval, *, report_error=None):
                         or (item["operation"] == "advance-spec" and item["outcome"] != "confirmed")
                         for item in run["history"]),
                 "later work may have started; do not cancel or release this job")
+        held.enter_context(_admission_command(root, run, "cancel-admission"))
         with_job_intake(root, grant, "cancel_intake", expected, approval["reason"])
         if active is not None:
             finish(run, "uncertain", blocker="An interrupted controller action was closed by cancellation.")
@@ -1146,9 +1523,7 @@ def drive(path, root, operation_executor, context_reader=context, *, observer=ob
         require_unprotected_run(root, read_run(path))
     with locked_run(path) as run, (git_guard_scope(root, path, run)
                                    if staged_run(run) or (run.get("grant") or {}).get("hook_mode") == "local-risk"
-                                   else nullcontext()):
-        _check_path(run, root)
-        require_unprotected_run(root, run)
+                                   else nullcontext()), _held_run(root, run):
         require(run["version"] == 3, "drive requires a scoped run and Gate B receipt")
         while True:
             grant = read_scope(path, run)

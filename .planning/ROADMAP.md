@@ -343,7 +343,35 @@ Plans:
   4. The operator can clear a pause, including one covering several jobs, by a logged action that is refused while any of those jobs has an unconfirmed effect (O-03).
   5. The operator can abandon a failed, hand-merged, interrupted or stuck-UNKNOWN job by a logged action, which frees its slot and its hold on the issue and retires its job and branch identities; a late result from the old job cannot advance any other job, though it may still land on the old branch or pull request (accepted under P-03) (O-22).
 **Notes**: OPER-02 is mapped here, but its "nominate again" part needs the connected intake and is shown in Phase 12; OPER-02 is not accepted before that. Before planning, settle what "a controller" is when work is a series of short-lived commands, and how HOST-04 and HOST-05 apply to ordinary (unmarked) runs. The claim must not sit behind `git_guard_active()`, which ordinary launches do not set. Takeover may be enabled only if O-05 closed in Phase 10. Every module connected here is pinned as it is connected (O-11; SAFE-02 is accepted in Phase 12), and the claim binding left open by O-16 is passed. Durable nomination intake is not connected in this phase; the reduced operator-run path keeps its current checks.
-**Plans**: TBD
+**Plans**: 9/9 plans executed (planned 2026-12-30; revised twice after plan review; Gate A granted 2026-12-30; executed offline 2026-12-31, not verified)
+
+Plans:
+**Wave 1**
+- [x] 11-01-PLAN.md — Controller session core: claim, command lock, composite check, runner lease (not yet connected)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 11-02-PLAN.md — Session commands: claim, check, release, approved takeover, checkout rules (not yet connected)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 11-03-PLAN.md — Abandon, approved replacement, clear, retired records (not yet connected)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 11-04-PLAN.md — Write intents and read-back, takeover builder check, retry limit (not yet connected)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [x] 11-05-PLAN.md — Nested factory commands, stripped role environments, pins (nothing enforced)
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [x] 11-06-PLAN.md — Test setup helper, real-HOME guard, exact-text test-edit gate, lock record (nothing enforced)
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [x] 11-07-PLAN.md — Remaining approved setup-only test steps (nothing enforced)
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [x] 11-08-PLAN.md — Switch on every affected command together, operator instructions, full suite
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [x] 11-09-PLAN.md — README limits, open-item records, independent review
 
 ### Phase 12: Connected Nomination Intake and Enforcement
 **Goal**: A maintainer's `/factory run` comment enters one durable, deduplicated intake on the path that runs, is re-checked before every protected effect, and cannot be bypassed by another command or a changed module.
@@ -390,7 +418,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 08.2. Operator-Run Nomination Path and Dashboard View (v0.3) | 2/2 | Executed, not verified (reduced slice, 2026-12-29, offline against fakes): 854 tests OK, legacy tests byte-identical; code review shallow (08.2-REVIEW.md); runbook not executed live; INTAKE-01 and HOST-02 remain unmet; Gate A used, Gate B not granted | - |
 | 9. Optional Controlled Live Proof (v0.3) | 0/0 | Run 2026-12-29 (09-RUN.md): attempt 1 BLOCKED by an operator setup error; attempt 2 COMPLETE, PASS for the reduced operator-run path. Refusal cases not exercised live; INTAKE-01 and HOST-02 remain unmet | 2026-12-29 |
 | 10. Durable Safety State and Known Defects (v0.4) | 4/4 | Complete offline (verification passed, one override): 942 tests OK; Gate A used, no Gate B; HOST-06 not accepted until Phase 11 | 2026-12-30 |
-| 11. Single-Host Controller Safety and Operator Exits (v0.4) | 0/TBD | Not started; no gate granted | - |
+| 11. Single-Host Controller Safety and Operator Exits (v0.4) | 9/9 | Executed offline, not verified (2026-12-31): 1183 tests OK; verification returned gaps_found, three limits then accepted and the queued-merge gap fixed without re-verification; Gate A used, no Gate B; no requirement accepted | - |
 | 12. Connected Nomination Intake and Enforcement (v0.4) | 0/TBD | Not started; no gate granted | - |
 | 13. Conditional Live Proof (v0.4) | 0/TBD | Not started; needs a separate Gate B | - |
 

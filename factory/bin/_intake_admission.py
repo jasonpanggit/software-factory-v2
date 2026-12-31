@@ -81,7 +81,7 @@ def _read_intent(directory, name):
                                 if record.get("status") == "cancelled"
                                 else {"identity", "files", "status", "initial"})
             and _intent_name(record["identity"]) == name
-            and record["status"] in ("pending", "published", "unpublished", "cancelled")
+            and record["status"] in ("pending", "published", "unpublished", "cancelled", "abandoned")
             and (record["status"] != "cancelled" or isinstance(record["cancel_digest"], str)
                  and SHA256.fullmatch(record["cancel_digest"]))
             and isinstance(record["files"], dict) and set(record["files"]) == set(FILES)
@@ -92,6 +92,7 @@ def _read_intent(directory, name):
     return record
 
 
+_CLOSED = ("unpublished", "abandoned")  # intent states that hold nothing
 _JOB_BINDING = ("id", "issue", "issue_url", "title", "pipeline", "branch", "worktree",
                 "model_policy", "started", "intake")
 
@@ -157,6 +158,7 @@ def recover(jobs, expected):
             _verify_folder(jobs / (STAGE_PREFIX + expected["action"]), record)
             os.fsync(directory)
             return False
+        require(record["status"] != "abandoned", "intake job was abandoned; this admission cannot be recovered")
         target = jobs / expected["job"]
         if os.path.lexists(target):
             require(not os.path.lexists(jobs / (STAGE_PREFIX + expected["action"])),
@@ -378,10 +380,39 @@ def _live_intents(directory):
         if name.startswith(INTENT_PREFIX):
             record = _read_intent(directory, name)
             job_id = record["identity"]["job"]
-            if record["status"] != "unpublished":
+            if record["status"] not in _CLOSED:
                 require(job_id not in by_job, "conflicting intake intents hold capacity")
                 by_job[job_id] = record
     return by_job
+
+
+def _job_intents(directory, job_id):
+    """(name, record) of each intent of `job_id` that still holds. Unlike `_live_intents` it accepts two of
+    them: abandoning the job is the way out of that conflict."""
+    for name in sorted(os.listdir(directory)):
+        if name.startswith(INTENT_PREFIX):
+            record = _read_intent(directory, name)
+            if record["identity"]["job"] == job_id and record["status"] not in _CLOSED:
+                yield name, record
+
+
+def live_intent(jobs, job_id):
+    """The intent that still holds for `job_id`, or None. Read only."""
+    if not jobs.exists():
+        return None
+    with open_directory(jobs) as directory:
+        return next((record for _, record in _job_intents(directory, job_id)), None)
+
+
+def close_intents(jobs, job_id):
+    """Durably close each live intent of an abandoned job. Staging and job folders stay."""
+    if not jobs.exists():
+        return
+    with open_directory(jobs) as directory:
+        for name, record in list(_job_intents(directory, job_id)):
+            record.pop("cancel_digest", None)
+            write_private(directory, name, _encode({**record, "status": "abandoned"}))
+        os.fsync(directory)
 
 
 def is_admitted(jobs, job):
@@ -410,7 +441,8 @@ def holds(jobs, records):
                 if record["status"] == "published" and data["effect"] == "cancelled":
                     held.append(record["identity"])
         for job_id, job in records.items():
-            if "admission" in job or job.get("stage") in {"accepted", "cancelled"}:
+            if job.get("stage") != "abandoned" and ("admission" in job
+                                                    or job.get("stage") in {"accepted", "cancelled"}):
                 require(job_id in live, "intake intent is missing; reconcile before admitting another job")
         os.fsync(directory)
         return held

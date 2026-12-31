@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import controller_fixtures
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from nomination_fixtures import (FIXTURE_EPOCH, REPOSITORY, ROOT, FixtureClock, FixtureLimits, FakePermissionReader,
@@ -60,6 +61,7 @@ class NominationTracerTests(CheckoutMixin, unittest.TestCase):
         self.clock = FixtureClock()
         _nomination_store.reset_gate()
         self.addCleanup(_nomination_store.reset_gate)
+        controller_fixtures.claim_after(self, self, "make_checkout", lambda: self.root, repository=REPOSITORY)
 
     def plain_store(self, **overrides):
         """A store with no checkout, for tests that never run job creation."""

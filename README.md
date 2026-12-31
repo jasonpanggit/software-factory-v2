@@ -50,6 +50,9 @@ Follow [INSTALL.md](INSTALL.md) to install into an existing GitHub repository,
 adapt its checks and create its labels. Do not run jobs from a folder-only App
 session or initialize a new remote just to satisfy the factory.
 
+Every run also needs
+[safety state and a controller session](#safety-state-and-the-controller-session-needed-for-every-run).
+
 From that target repository:
 
 ```bash
@@ -78,6 +81,8 @@ CLI-only single-role fallback:
 factory/bin/dispatch <job-id> builder --print  # print argv, no model call
 factory/bin/dispatch <job-id> builder          # interactive role session
 ```
+
+The second form needs the session token (`FACTORY_CONTROLLER=<token>`).
 
 This executes **one role**, not the whole pipeline; the orchestrator still
 advances state. It preserves normal permission prompts and exports that
@@ -121,22 +126,29 @@ The authorized synthetic proof passed both failure and success scenarios using
 a temporary Copilot home and synthetic-only hooks. This does not verify the
 normal hook configuration or establish production reliability.
 
-### Safety state (needed for nomination runs)
+### Safety state and the controller session (needed for every run)
 
-A nomination run is one bound to a `/factory run` issue comment. It now needs
-safety state for your user account, kept directly under HOME and outside every
-checkout, in three records:
+Every run, ordinary or nominated, needs safety state for your user account and
+a controller session. Every command that changes a job refuses without them:
+`job`, `gate`, `route`, `dispatch` without `--print`, and `resume`, `drive`,
+`recover-admission` and `cancel-admission` of
+`tests/nominated_validation.py`. The exceptions are listed under
+[What this does not cover](#what-this-does-not-cover).
+
+A nomination run is one bound to a `/factory run` issue comment. Safety state
+is kept directly under HOME and outside every checkout, in three records:
 
 | Path | What it holds |
 |---|---|
-| `~/.factory-safety-state/` | the state directory: genesis record and setup/reset log |
+| `~/.factory-safety-state/` | the state directory: genesis record, operator log, controller claim, shared pause and retired jobs |
 | `~/.factory-nomination-ledger/` | the replay ledger: one entry per comment that admitted a job |
 | `~/.software-factory-record.json` | the existence record: target repository, setup time, `genesis_id` |
 
 (`~/.software-factory-state.lock` and, after a reset,
-`~/.software-factory-reset` sit beside them.) Nomination runs refuse until this
-command has been run once for the account, with the numeric repository id and
-`owner/name` that the nomination grant targets:
+`~/.software-factory-reset` sit beside them.) Run this once for the account,
+with the numeric repository id and `owner/name` of the target repository (the
+one a nomination grant targets). In a `/factory` session the orchestrator asks
+you first.
 
 ```bash
 factory/bin/job state-setup REPOSITORY_ID OWNER/NAME
@@ -144,13 +156,91 @@ factory/bin/job state-setup REPOSITORY_ID OWNER/NAME
 
 - Comments created at or before the setup time are refused, and there is no
   option to change that. Post `/factory run` **after** setup.
-- Finish or cancel nomination runs started before this change first. Their
-  comments are older than any setup, so they cannot continue afterwards.
+- A job started before the setup time, ordinary or nominated, can only be
+  abandoned. Finish or cancel unfinished jobs first.
 - Setup refuses if the checkout still holds `factory/.local-state`, or if the
   account already has safety state or part of it. A replay ledger written before
   this change is adopted as it is; its entries are not read.
 
-**Refusals.** Admission refuses with
+**One target repository per account.** Runs in any other repository are
+refused. `origin` of the checkout must be the target on github.com (HTTPS,
+`ssh://git@github.com/` or `git@github.com:`). A missing or non-GitHub origin,
+an SSH host alias or a configured push URL is refused.
+
+#### The controller session
+
+A controller is one orchestrator session that holds the target. `/factory run`
+follows [the factory skill](.github/skills/factory/SKILL.md), which does these
+steps for you.
+
+| Command | What it does |
+|---|---|
+| `job controller-status` | Read only: target, holder, checkout, shared pause and unfinished operator actions. |
+| `job controller-init` | Creates the claim record, once per state. Needed again after a reset. |
+| `job controller-claim [OVERRIDE_FILE]` | Takes an unheld target and prints `FACTORY_CONTROLLER=<token>` once. |
+| `job controller-check [JOB ROLE]` | What the orchestrator runs before it spawns an agent or writes to GitHub. |
+| `job controller-release` | Gives the target up at a clean finish. |
+| `job controller-takeover [APPROVAL_FILE [OVERRIDE_FILE]]` | Moves a held claim to a new session. |
+
+- Prefix each command that acts with the token, for example
+  `FACTORY_CONTROLLER=<token> factory/bin/job queue`. Do not export it. This
+  also applies to a `dispatch` you run by hand without `--print`.
+- `controller-status`, `controller-init`, `controller-claim`,
+  `controller-takeover`, `state-setup`, `summary`, `runner-inputs` and
+  `dispatch --print` need no token. Do not give it to `doctor`, `nominate` or
+  `model-settings`.
+- Elapsed time never releases or transfers a claim. Only one factory command
+  runs at a time; a second one is refused as busy.
+- `controller-release` refuses while a job holds a slot or anything is
+  unconfirmed. The claim then stays held.
+- The claim records its checkout, also after a release. Another checkout cannot
+  claim while that one has unfinished or unconfirmed jobs. If it is gone, an
+  approved `claim-override` is needed. This reads the local `factory/jobs/`
+  records, and a deleted `factory/jobs/` reads as no jobs.
+- The claim also records a digest of the source files in `factory/bin`. After
+  they change, commands refuse with `code changed`: release and claim again, or
+  take over if release is refused.
+
+#### Operator exits
+
+"Approved" means an owner-only (`chmod 600`) JSON file outside the checkout
+with exactly the keys of that action. It is used once and records the reason.
+In a `/factory` session the orchestrator asks you in a form, writes the file
+and runs the command. The keys and the form texts are under
+[Approvals](.github/skills/factory/SKILL.md#approvals) in the skill.
+
+| Situation | Way out | Approval |
+|---|---|---|
+| A GitHub write of an ordinary job is unconfirmed | `job reconcile JOB` reads back and never sends. If it stays unknown, abandon. | none |
+| The token is lost, or a closed or crashed session still holds the claim | `job controller-takeover APPROVAL_FILE` | `controller-takeover` |
+| `controller-status` shows `barrier: mode 0` | `job controller-takeover` with no file first; nothing is taken over. | none |
+| A job will never finish, is missing or unreadable, or is from before the safety state | `job abandon JOB APPROVAL_FILE` | `abandon` |
+| A new job is wanted for an abandoned job's issue | `job allow-new JOB APPROVAL_FILE` | `allow-new` |
+| A shared pause or barrier | Reconcile or abandon the jobs it names, then `job clear-pause APPROVAL_FILE`. | `clear-pause` |
+| Safety state is lost or unreadable, or the target repository changes | The reset below | `state-reset` |
+| `controller-status` lists an unfinished operator action | Run it again with a new approval. | the same action |
+
+- For an ordinary job, `job` records each of its own GitHub writes before
+  sending it and reads it back after an interruption. A write recorded as not
+  sent may be sent again at most twice.
+- A shared pause stops every job. Among the commands that act on jobs, only
+  `reconcile`, `abandon`, `clear-pause`, `controller-release` and
+  `record-verified-merge` still run (but see `verify-*` below). The clear needs
+  every job the pause names and every unfinished job to be confirmed or
+  abandoned.
+- A takeover is refused while a factory command or its child process runs. It
+  flags every ordinary job in `build`: no builder is spawned for it, and it
+  goes on to `gate` only if `build.md` says `STATUS: READY` with a log entry
+  for the round, the worktree is clean, and the branch and its one open pull
+  request are at the local head.
+- Abandon frees the job's slot and its hold on the issue, retires its job
+  number and branch name, writes nothing to GitHub and reports the pull
+  request, branch and labels left behind. `job queue` shows the issue as
+  skipped until `allow-new`. Abandon is refused for a finished job, while a
+  command holds the job's lock, or while something listens on the job's ports.
+
+**Refusals.** A command refuses with `controller check refused: ...`.
+Admission refuses with
 `safety state refused: <category>; the nomination path stays stopped`, and the re-check
 before each later effectful action with `nomination check refused: ...`. A
 problem with the ledger itself is not refused by the first admission check: it
@@ -160,8 +250,9 @@ uses that text for any state refusal it meets (for example `busy` during a
 reset), even when no entry was written; post a new comment once the cause is
 fixed. Nothing is repaired automatically.
 
-**Reset.** Lost, partial or unreadable state, and switching to another target
-repository, need a maintainer's approved reset:
+**Reset.** Lost, partial or unreadable state (including a lost or damaged
+claim or retired-job record), and switching to another target repository, need
+a maintainer's approved reset:
 
 ```bash
 factory/bin/job state-setup REPOSITORY_ID OWNER/NAME --reset APPROVAL_FILE
@@ -182,31 +273,122 @@ exactly these keys:
 
 A well-formed approval file is deleted when it is used, even if the reset is
 then refused. A reset is refused as `healthy` when the state is healthy for the
-same repository; on healthy state for another repository it is allowed. It
-keeps the ledger entries, retires the old state directory (renamed, not
-deleted), refuses comments created at or before the reset and rules out a later
-plain setup. A setup or reset that was interrupted leaves partial state, which
+same repository; on healthy state for another repository it is allowed. It is
+refused while a factory command runs. It keeps the ledger entries, retires the
+old state directory (renamed, not deleted) with its claim and shared pause,
+carries the retired-job records over, refuses comments created at or before the
+reset and rules out a later plain setup. Run `controller-init` and
+`controller-claim` again afterwards; jobs started before the reset can only be
+abandoned. A setup or reset that was interrupted leaves partial state, which
 only a reset recovers.
 
-**What this does not cover.**
+#### What this does not cover
 
-- HOST-06 (durable safety state) is **not accepted**.
-- Only nomination admission and the runner's re-check are stopped. Labeled-queue
-  runs, other runs without a nomination, and `publish`, merge or `dispatch`
-  commands run by hand are not.
+HOST-03, HOST-04, HOST-05, HOST-06, OPER-01 and OPER-02 are **not accepted**.
+OPER-02 also needs a new nomination after an abandon, which is left to Phase 12.
+The controller session and the operator exits were tested offline against fakes
+on one macOS host with Python 3.14. They were not run on Linux, on Python 3.10,
+in CI or against real GitHub, and no orchestrator session has followed the
+skill's new instructions.
+
+**What code does not enforce**
+
+- In an ordinary run the agent spawn and the orchestrator's and builder's own
+  GitHub writes are controlled by instruction only. Code refuses a second
+  controller only in factory commands and `dispatch`.
+- What happens inside a role is UNKNOWN, and its execute tools are not a
+  sandbox.
+- The same OS user is not defended against. Another HOME, user or host is not
+  covered.
+- `nominate`, `model-settings`, `doctor` and the validation runner's `init`,
+  `status`, `view` and `prepare` are unguarded. So is the validation proof
+  harness (`GitHub.publish` in `_proof_cli.py`, run through
+  `tests/live_validation.py`).
+- `doctor` and `CopilotRoles.invoke` (that harness) do not remove the session
+  variables from what they start.
+- The session token is in the orchestrator session's transcript and command
+  lines, and a process listing may show it.
+- `gh` is bound to the target repository only for factory commands that check
+  the session and what they start, not for agents the orchestrator spawns or
+  its own writes.
+- The origin check accepts a rewrite to a local path and ignores
+  `remote.origin.vcs` and `core.sshCommand`. `gate`, `dispatch` and the
+  validation runner's lease check no origin.
+- `verify-*` steps of the validation runner are not refused by a shared pause,
+  another checkout, changed code or missing safety state. A `drive` that starts
+  at one can also save the next proposal then; that action is checked again
+  before it runs.
+- With a lost ledger a nomination run can still do its preflight, including the
+  model probe; it is refused at create.
+- The older recovery-gate clear (`clear_shared_pause`, reached only through
+  `RecoveryGate.resume`, which no command calls) does not wait for a failure
+  report that is still pausing jobs.
+
+**Statements nothing checks**
+
+- A takeover or abandon approval states that processes have stopped. A stopped
+  session does not prove that its roles or checks stopped. Abandon does not
+  detect a process that holds no factory lock and listens on none of the job's
+  ports.
+- For a missing or unreadable job that no intake intent names, the issue number
+  in the abandon approval cannot be checked.
+- An abandoned job may still change its old branch or pull request, and its
+  unconfirmed writes stay UNKNOWN.
+
+**Where a run can get stuck or surprise you**
+
+- If origin refuses a branch delete (a protected branch, missing permission),
+  `job merge` leaves the job held in `merging` although its pull request is
+  merged; `job reject` likewise leaves it in `needs-info` or `needs-human`.
+  `reconcile` confirms the delete only once the branch is gone from origin.
+  While the branch exists, abandon is the only factory exit.
+- If `job merge` is interrupted while it escalates a job, running `reconcile`
+  and then `job merge` again reruns the gate. A different gate output can post
+  a second needs-human comment, and a gate that now passes can merge.
+- Retired jobs are recorded by job id alone. If two checkouts hold the same job
+  id (same number and title) for different issues, the second one cannot be
+  abandoned. If it is also older than the safety state it cannot be advanced,
+  holds its slot and has no logged way out.
+- If a retired record cannot be read, a state reset warns and does not carry it
+  over. Its job id, branch name and issue can then be used again without
+  `allow-new`; check the warning before creating jobs.
+- `job merge` confirms its merge only by reading the pull request back. If it is
+  not shown merged (for example it was only queued), the job stays in `merging`,
+  the branch is kept and the write is unconfirmed: it blocks `clear-pause` and
+  further writes until `reconcile` reads it as merged. After the queue merges it,
+  `reconcile` and `job merge` move the job to `merged` and leave the remote
+  branch. If the queue drops it, abandon is the only factory exit. This was not
+  tried against GitHub; do not rely on `job merge` where a merge queue is
+  required.
+- If a push is unconfirmed and the read-back finds a different head, even a
+  later legitimate one (such as a branch update made on GitHub), every job is
+  paused. That job has to be abandoned before the pause can be cleared.
+- After a takeover, a `build` job whose builder had not finished the round can
+  only be abandoned. A flagged job whose recorded pull request is already
+  merged can still move to `merged`.
+- Retry counts are never reset. Once a write's two retries are used up, that
+  write stays refused, and a later identical write of the job shares the count.
+- A lost token needs an approved takeover.
+
+**State**
+
 - Job records stay inside each checkout.
-- One target repository per user account.
+- One target repository per user account. The location follows HOME.
 - If every local record is wiped together, the path stays refused but cannot
   tell why: it looks like a first installation. On an account that ever had
   state, use a reset, not setup.
+- Retired-job records are lost if safety state is deleted by hand.
+- Removing `~/.software-factory-state.lock` by hand while a command runs
+  defeats the exclusion of a reset.
+- An interrupted reset keeps its reason only if the old state's `events/` could
+  be written; otherwise the reason is logged only when a reset completes.
 - Deleting a single ledger entry is not detected.
-- The location follows HOME. The same OS user is not defended against, nor is
-  another HOME, user or host covered.
 - Approval files are receipts, not proof of identity. One that was never run
   stays usable while the state it names is unchanged, as does a copy of a
-  `replaces: null` approval if the record becomes unreadable again.
+  `replaces: null` reset approval if the record becomes unreadable again.
 - The comment cutoff trusts the local clock.
-- The Phase 8 modules are not connected; their limits are listed in the
+- Durable nomination intake (the Phase 8 store and queue) is not connected.
+  Limits of the Phase 8 modules are listed in the
   [Phase 8 open items](.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md).
 
 ### Nominated-code validation report

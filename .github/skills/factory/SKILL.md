@@ -17,6 +17,10 @@ edit `job.json`: the scripts in `factory/bin/` change state and refuse illegal
 moves. When a script refuses, its message says why. Fix the cause or stop and
 tell the user; never work around it.
 
+Before anything else, take the controller session and keep to "Safety state and
+the controller session" at the end of this file: every factory command that
+acts needs its token, and every agent spawn needs `controller-check`.
+
 ```
 /factory run          drain the queue: every open `factory` issue, `concurrency` at a time; also resumes
 /factory run <n>      run one issue now
@@ -184,6 +188,10 @@ agent and for the human, not for you. Your context has to last the whole run.
 
 ## Spawning agents
 
+Before every spawn, and before every follow-up message that resumes an agent,
+run `factory/bin/job controller-check <id> <role>`; do neither when it refuses
+(D-05). Never put the session token in a prompt.
+
 Use Copilot's available custom-agent task tool, not Claude's Agent tool or
 `subagent_type`. Profile names are `factory-intake`, `factory-spec-writer`,
 `factory-builder`, `factory-reviewer-code`, `factory-reviewer-security`,
@@ -217,7 +225,7 @@ the orchestrator still performs all state transitions.
 Every prompt starts with the job's header, built from `job.json`:
 
 ```
-Job: <id>. Job folder: <repo>/factory/jobs/<id>/. Main checkout: <repo>. Worktree: <worktree>. Branch: <branch>. Base: origin/<base>. Issue: #<issue>.
+Job: <id>. Job folder: <repo>/factory/jobs/<id>/. Main checkout: <repo>. Worktree: <worktree>. Branch: <branch>. Base: origin/<base>. Issue: #<issue>. Repository: <repository> (pass --repo <repository> to every gh write).
 ```
 
 `<header>` below means that line. Add the role, round and assigned port where
@@ -258,7 +266,8 @@ gate's `round-<N-1>/checks.md`, the reviews in `round-<N-1>/`, or
 
 - `STATUS: READY`: `factory/bin/job advance <id> gate`, then go to **gate**. If
   `advance` refuses (nothing pushed, no PR, a dirty tree), resume the builder
-  once with the refusal. If it refuses again, stop this job and tell the user.
+  once with the refusal, and only when `factory/bin/job controller-check <id>
+  builder` passes. If it refuses again, stop this job and tell the user.
 - `STATUS: BLOCKED`: `factory/bin/job advance <id> needs-human`.
 
 **gate.** Run `factory/bin/gate <id>`. It prints `GATE: PASS` or `GATE: FAIL`.
@@ -289,8 +298,12 @@ finished:
   authorized unattended merging for this repository. Otherwise request a
   revised ESCALATE decision and go to needs-human. Only with that authority
   run `factory/bin/job merge <id>`. It syncs the branch with the base,
-  runs the gate again, pushes, and merges the PR, ending in `merged`. If any
-  of that fails it moves the job to `needs-human` and says why.
+  runs the gate again, pushes, and merges the PR, ending in `merged`. A
+  conflict or a failed gate moves the job to `needs-human` and says why. An
+  unconfirmed push, ready, merge or branch delete leaves the job held in
+  `merging`: run `factory/bin/job reconcile <id>`, then `job merge` again; if
+  reconcile stays unknown the only way out is abandon. A gate that the
+  controller check refused changes nothing.
 - `ESCALATE`: `factory/bin/job advance <id> needs-human`. It marks the PR ready,
   posts the decision on it and labels the issue `factory:needs-human`.
 
@@ -312,21 +325,28 @@ then moves the job to `merged`; stop any agents still running for it.
 2. Start every `resume` and `new` line, nothing else. Don't judge issues
    yourself: every new issue goes to intake, which decides whether it gets
    built. For a new issue, `factory/bin/job create <n>` prints the job id;
-   start it at **intake**.
+   start it at **intake**. A `hold` line for an unconfirmed write means
+   `factory/bin/job reconcile <id>`. A `skip` line for an abandoned issue stays
+   skipped until the maintainer approves `allow-new`.
 3. Each time a job finishes, run `factory/bin/job queue` again and start its
    `resume` lines you aren't already running and its `new` lines.
 4. When nothing is queued or running, print `factory/bin/job summary <ids>`
    for the jobs this run touched, then list what waits on a human: PRs to
    review (merge one to approve it, or give feedback with `/factory`) and
-   questions waiting on authors.
+   questions waiting on authors. Then run `factory/bin/job controller-release`;
+   if it refuses, say why and leave the claim held.
 
 **Resuming.** State lives in files, so a new session picks up where a dead one
-stopped. For a `resume` job, run its stage's step again: `intake` and `spec`
-respawn their agent; `build` spawns a new builder told it is resuming (it reads
-`build.md` and `git log` to see how far the last one got); `gate` runs the
+stopped. Run `factory/bin/job controller-status` first: a new session takes
+over a held claim only after the maintainer approves the takeover. For a
+`resume` job, run its stage's step again, spawning an agent only after
+`controller-check`: `intake` and `spec` respawn their agent; `gate` runs the
 gate; `review` spawns only the reviewers whose `review-<r>.md` is missing in
 the current round; `approve` respawns the approver; `merging` runs
-`factory/bin/job merge <id>` only with the same explicit merge authority.
+`factory/bin/job merge <id>` only with the same explicit merge authority, after
+`factory/bin/job reconcile <id>` when the job is held. For a job in `build`:
+do not spawn a builder; run `factory/bin/job advance <id> gate` without one.
+If it refuses, the builder outcome is UNKNOWN: ask to abandon the job (D-09).
 For resumed reviews, read existing files' COMMIT headers: reuse only reviews
 bound to the current gated SHA; rerun stale/malformed ones.
 A `needs-info` job the author has answered shows
@@ -375,15 +395,21 @@ new feature, ask.
   It saves `rejection.md`, posts the reason on the issue, removes the factory
   labels, closes the job's PR if it has one, and moves the job to Done. The
   issue stays open; to bring it back, delete `factory/jobs/<id>` and add the
-  `factory` label again.
-- **An answer to a `needs-info` question**: post their words on the issue with
-  `gh issue comment <n> --body "<their answer>"`, then
+  `factory` label again. A job that a pause names, or whose record cannot be
+  read, is not deleted: it is abandoned (with approval), and a new job for its
+  issue then needs `allow-new`.
+- **A job that is stuck** (unconfirmed write, shared pause, lost builder): use
+  "Ways out" under the safety state section; `factory/bin/job reconcile <id>`
+  comes first for an unconfirmed write.
+- **An answer to a `needs-info` question**: after `factory/bin/job
+  controller-check <id> github-write`, post their words on the issue with
+  `gh issue comment <n> --repo <repository> --body "<their answer>"`, then
   `factory/bin/job advance <id> intake` and go to **intake**.
-- **A new feature**: create the issue, then do **/factory run <n>** with the
-  new number:
+- **A new feature**: after `factory/bin/job controller-check`, create the
+  issue, then do **/factory run <n>** with the new number:
 
   ```bash
-  gh issue create --label factory --title "<short imperative title>" --body "<the feature, verbatim>"
+  gh issue create --repo <repository> --label factory --title "<short imperative title>" --body "<the feature, verbatim>"
   ```
 
 ## Guardrails
@@ -419,9 +445,136 @@ new feature, ask.
   `factory/bin/doctor --repo`. A folder-only App session cannot run GitHub jobs.
   Do not initialize git, create a remote, or enable auto_merge just to proceed.
 
-### Safety state (nomination runs)
+### Safety state and the controller session (every run)
 
-See "Safety state (needed for nomination runs)" in `README.md`.
+Every run, ordinary or nominated, needs safety state and a controller session.
+Only one session at a time acts on the target repository of this account.
+`README.md` describes the state files under "Safety state and the controller
+session (needed for every run)".
+
+At the start of a session:
+
+1. Run `factory/bin/job controller-status` (it needs no token). If it refuses
+   with `safety state refused: not set up`, this account has no state yet: ask
+   the maintainer in a form before `factory/bin/job state-setup
+   <repository_id> <owner/name>` (the id is from `gh api repos/<owner>/<name>
+   --jq .id`). Any other `safety state refused` needs the approved reset.
+2. If it says the claim is not initialized, run `factory/bin/job
+   controller-init`.
+3. Run `factory/bin/job controller-claim`. It prints
+   `FACTORY_CONTROLLER=<token>` once. If it refuses because the target is held,
+   see "Ways out" below.
+4. Prefix every factory command that acts with `FACTORY_CONTROLLER=<token>`:
+   `job`, `gate`, `dispatch`, `route` and the supervised validation runner
+   (`tests/nominated_validation.py`). Do
+   not export it. `controller-status`, `summary`, `runner-inputs` and
+   `state-setup` need no token, and `doctor`, `nominate` and `model-settings`
+   must not get it.
+
+While the session runs:
+
+- Before **every** agent spawn, run `factory/bin/job controller-check <job>
+  <role>`. The role is `intake`, `spec-writer`, `builder`, `reviewer-code`,
+  `reviewer-security`, `reviewer-ux`, `reviewer-ui` or `approver` (the profile
+  name without `factory-`). If it refuses, do not spawn.
+- Before your own GitHub writes (`gh issue comment`, `gh issue create`), run
+  `factory/bin/job controller-check <job> github-write`, or `factory/bin/job
+  controller-check` when there is no job yet. If it refuses, do not write.
+- A "controller busy" or "busy" refusal means another factory command is
+  running: retry when it ends. Never work around it.
+- Never repeat a GitHub write by hand, also not one that a factory command
+  reports as unconfirmed.
+- Pass `--repo <repository>` to your own `gh` writes and require it in agent
+  prompts. That is by instruction: factory commands bind `gh` to the state
+  repository themselves, agents and your own shell are not bound.
+- At a clean finish run `factory/bin/job controller-release`. It refuses while
+  a job holds a slot or anything is unconfirmed; then the claim stays held.
+
+**Limit.** In an ordinary run the agent spawn and the orchestrator's and
+builder's own GitHub writes are controlled by instruction only. Code refuses a
+non-holder only in factory commands and `dispatch`. What happens inside a role
+is not checked. The same OS user, another HOME, another user or another host
+are outside this protection.
+
+**The token.** It is never written to a file, a job record, an approval, an
+agent prompt, a commit or GitHub text, and you must not write it to any of
+these. Factory commands keep it from role, probe and check processes. It is in
+this session's transcript and command lines, which the host app may store and
+the model provider processes, and a process listing may show it while a command
+runs. Keep it only in the conversation: not in a plan, todo, notes or memory
+file. When the context is compacted or summarized, the summary must carry the
+current `FACTORY_CONTROLLER=<token>` line verbatim; this is a request nothing
+enforces. If the token is gone, do not search files, logs or transcripts for
+it: ask for an approved takeover (it flags every job in `build`, D-09).
+
+**Ways out.** Each needs the maintainer's approval unless it says otherwise.
+
+- A lost token, or a crashed or closed session that still holds the claim: a
+  takeover. If `controller-status` shows `barrier: mode 0`, first run
+  `factory/bin/job controller-takeover` without an approval (no approval
+  needed; nothing is taken over).
+- A "code changed" refusal: `controller-release` and `controller-claim` again
+  (no approval needed), or a takeover when release is refused.
+- Lost or unreadable safety state: the state reset. Afterwards start again at
+  step 1 above.
+- A job that is missing or unreadable, or that `queue` shows as `from a retired
+  state` (made before the safety state): abandon. It cannot be advanced.
+- A shared pause: it stops every job. Settle the jobs it names (`factory/bin/job
+  reconcile <id>`, or abandon), then clear the pause.
+- An unconfirmed write: `factory/bin/job reconcile <id>` (no approval needed; it
+  only reads). If it stays unknown, abandon.
+- An interrupted operator action listed by `controller-status`: run it again
+  with a new approval.
+
+#### Approvals
+
+Ask in a form first. Common keys of the file: `"approved": true`, `action`,
+`repository_id`, `repository`, `reason` (1 to 500 characters, from the form
+answer). Run `factory/bin/job controller-status` just before writing and copy
+`repository_id`, `repository`, `replaces`, `checkout` and `generation` from it.
+Job ids and issue numbers come from `factory/bin/job summary` or the status job
+list; for a job whose record is missing here, the maintainer gives the issue
+number.
+
+| `action` | extra keys | command |
+|---|---|---|
+| `controller-takeover` | `replaces`, `checkout` (both may be null), `old_session_stopped`: true | `job controller-takeover <file> [override-file]` |
+| `claim-override` | `checkout` (the recorded one that is gone) | `job controller-claim <file>`, or as the takeover's override file |
+| `abandon` | `job`, `issue`, `processes_stopped`: true | `job abandon <job> <file>` |
+| `allow-new` | `job`, `issue` | `job allow-new <job> <file>` |
+| `clear-pause` | `generation` (null when only a barrier is left) | `job clear-pause <file>` |
+| `state-reset` | `replaces`, `no_factory_process_running`: true | `job state-setup <repository_id> <owner/name> --reset <file>` |
+
+For `state-reset`, `replaces` is not the status value: it is the `genesis_id`
+in `~/.software-factory-record.json` (read it, never edit it), or null when the
+record cannot be read. `repository_id` and `repository` come from the same file;
+when it cannot be read, the maintainer confirms the repository in the form and
+its id is from `gh api repos/<owner>/<name> --jq .id`.
+`no_factory_process_running` is the maintainer's yes to that question.
+
+Only after a yes: make a new directory with `mktemp -d` (outside the checkout),
+create the JSON file in it with the file tool, `chmod 600` it, run the command
+at once, then delete the directory, whether the command used the file, refused
+or was not run. One file per action; never reuse an answer for another action
+or other values.
+
+The takeover form must say, each on its own line (also when the takeover is of
+this session's own claim because it lost its token):
+
+```
+A stopped session does not prove that the agents, checks or shells it started have stopped.
+By approving you state that they have. Nothing verifies this.
+```
+
+The abandon form lists the pull request, branch and labels that will be left
+behind, and must say, each on its own line:
+
+```
+A stopped session does not prove that the agents, checks or shells it started have stopped.
+By approving you state that they have. Nothing verifies this.
+```
+
+#### Rules that always hold
 
 - Run `factory/bin/job state-setup` or a reset (`--reset`) only after the
   maintainer approves it in a form.

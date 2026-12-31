@@ -30,8 +30,20 @@ Usage:
   job state-setup ID OWNER/NAME [--reset APPROVAL]
                                  create the account safety state for one repository, or replace it
                                  with a maintainer's approval file (never automatic)
+  job controller-init            create the ownership record of this account's target, once
+  job controller-status          holder, pause and interrupted operator actions (no token needed)
+  job controller-claim [OVERRIDE]  hold the target for a new session and print its token once
+  job controller-check [<job> <role>]  before spawning an agent or writing to GitHub
+  job controller-release         give the target up at a clean finish
+  job controller-takeover [APPROVAL [OVERRIDE]]  move a held claim on the maintainer's approval
+  job reconcile <job>            read back the job's unconfirmed GitHub writes; sends nothing
+  job clear-pause APPROVAL       remove the shared pause on the maintainer's approval
+  job abandon <job> APPROVAL     retire a job on the maintainer's approval
+  job allow-new <job> APPROVAL   allow a new job for an abandoned job's issue
 
 <job> is a job id (004-dark-mode) or an issue number (12).
+
+Every other command that acts needs the session token in FACTORY_CONTROLLER.
 """
 
 import fcntl
@@ -42,6 +54,7 @@ import stat
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
@@ -85,7 +98,7 @@ TRANSITIONS = {
     "merging": {"needs-human"},
     "needs-human": {"build", "rejected"},
 }
-TERMINAL = {"merged", "rejected", "cancelled"}
+TERMINAL = {"merged", "rejected", "cancelled", "abandoned"}
 # Any unfinished job can move to merged once its PR is merged on GitHub,
 # whether the factory merged it or a person did mid-round.
 WAITING = {"needs-info", "needs-human"}
@@ -288,7 +301,7 @@ def save_durable(job, operation):
             os.close(directory)
     except (OSError, NotImplementedError) as exc:
         raise Refused(f"cannot persist operation {operation}; inspect before recovery") from exc
-    if job.get("stage") in {"merged", "rejected"}:
+    if job.get("stage") in {"merged", "rejected", "abandoned"}:
         settle_nomination(job)  # only after the verified durable write above
 
 
@@ -364,6 +377,13 @@ def job_number(name):
 
 def unconfirmed_operation(job):
     if job.get("pipeline") != "nominated":
+        writes = job.get("writes", [])  # D-08: whatever is not clearly settled counts
+        if not isinstance(writes, list) or not all(isinstance(entry, dict) for entry in writes):
+            return "invalid operation state"
+        for entry in writes:
+            if entry.get("state") not in ("not-sent", "confirmed"):
+                kind = entry.get("kind")
+                return kind if isinstance(kind, str) and kind else "invalid operation state"
         return None
     candidate = job.get("candidate")
     if candidate is None:
@@ -428,6 +448,7 @@ def resolve(arg):
         number = int(arg)
         require(number not in retired_issue_numbers(REPO), "protected job requires separate reconciliation")
         matches = [j for j in all_jobs() if j["issue"] == number]
+        matches = [j for j in matches if j.get("stage") != "abandoned"] or matches
         if not matches:
             die(f"no job for issue #{arg}")
         if len(matches) != 1:
@@ -560,6 +581,203 @@ def label(kind, number, add=None, remove=None):
     if remove:
         args += ["--remove-label", remove]
     gh(*args)
+
+
+# ---- GitHub write intents of an ordinary job (Phase 11, D-08) ---------------
+
+WRITE_KINDS = ("issue-comment", "pr-comment", "label-add", "label-remove", "pr-close", "pr-ready",
+               "branch-push", "branch-delete", "pr-merge")
+RETRY_LIMIT = 2  # engineering choice (D-11): retries of one write that was recorded as not sent
+
+
+def _retries(state_root):
+    from _retry_budget import OrdinaryRetries  # the only import of this module (D-11)
+
+    return OrdinaryRetries(state_root, retry_limit=RETRY_LIMIT)
+
+
+def remote_head(cwd, branch):
+    """The head of `branch` on origin, "" when origin has no such branch, None when that cannot be read."""
+    ref = f"refs/heads/{branch}"
+    try:
+        result = run(["git", "ls-remote", "--heads", "origin", ref], cwd=cwd, check=False)
+    except (OSError, ValueError, ValidationError):
+        return None
+    if result.returncode != 0:
+        return None
+    return next((line.split("\t")[0] for line in result.stdout.splitlines() if line.split("\t")[1:] == [ref]), "")
+
+
+def observe(entry, cwd):
+    """Read only: what GitHub shows for one recorded write: "confirmed", "unknown" or "contradiction" (something
+    else happened). An absent effect is unknown, never proof that nothing was sent."""
+    try:
+        kind, target, value = entry["kind"], entry["target"], entry["value"]
+        if kind in ("issue-comment", "pr-comment"):
+            line = f"<!-- factory-write: {entry['id']} -->"
+            found = gh_json(kind.split("-")[0], "view", str(target), "--json", "comments")["comments"]
+            return "confirmed" if any(line in item["body"].splitlines() for item in found) else "unknown"
+        if kind in ("label-add", "label-remove"):
+            names = {item["name"] for item in gh_json("issue", "view", str(target), "--json", "labels")["labels"]}
+            wanted = set(value.split(","))
+            return "confirmed" if (wanted <= names if kind == "label-add" else not wanted & names) else "unknown"
+        if kind == "pr-close":
+            state = gh_json("pr", "view", str(target), "--json", "state")["state"]
+            return {"CLOSED": "confirmed", "MERGED": "contradiction"}.get(state, "unknown")
+        if kind == "pr-ready":
+            draft = gh_json("pr", "view", str(target), "--json", "isDraft")["isDraft"]
+            return "confirmed" if draft is False else "unknown"
+        if kind == "pr-merge":
+            pr = gh_json("pr", "view", str(target), "--json", "state,headRefOid,baseRefName")
+            if pr["state"] != "MERGED":
+                return "unknown"
+            return "confirmed" if (pr["headRefOid"], pr["baseRefName"]) == (value, entry.get("prior") or BASE) \
+                else "contradiction"
+        if kind in ("branch-push", "branch-delete"):
+            head = remote_head(cwd, target)
+            if head is None:
+                return "unknown"
+            if kind == "branch-delete":
+                return "confirmed" if head == "" else "unknown"
+            if head == value:
+                return "confirmed"
+            return "unknown" if head in ("", entry["prior"]) else "contradiction"
+    except Exception:  # whatever cannot be read confirms nothing
+        return "unknown"
+    return "unknown"
+
+
+def report_contradiction(job_id, entry):
+    """A read-back shows something other than what was sent: a shared pause (D-07), then a refusal. The entry
+    stays intended."""
+    from types import SimpleNamespace
+
+    from _controller_claim import ClaimError, active_command_state, report_failure
+    from _intake_admission import JOB_ID
+
+    note = "no controller command, so no pause was recorded"
+    state = active_command_state()
+    if state is not None:
+        names = sorted({job_id, *(name for name in unfinished_jobs(str(REPO)) if JOB_ID.fullmatch(name))})
+        try:
+            report_failure(state["state_root"], "repository-safety signal",
+                           authority=SimpleNamespace(load=lambda job: None),
+                           store=SimpleNamespace(active_bound_jobs=lambda: [{"id": name} for name in names]),
+                           clock=epoch_seconds)
+            note = "every job is paused"
+        except ClaimError as error:
+            note = f"the shared pause could not be recorded: {error}"
+    raise Refused(f"{entry['kind']} of job {job_id} is contradicted by GitHub; {note}")
+
+
+def write_once(job, before, transition, kind, target, value, argv=None, cwd=None):
+    """D-08: send one GitHub write of an ordinary job at most once. `before` is the job as it was loaded: it
+    alone is saved, so a half-made transition is never persisted; `job` shares its `writes`. The intent is durable
+    before the send. While any write of the job is intended, nothing is sent. A confirmed match is skipped, and a
+    match recorded as not sent is sent again only as a counted retry, inside a controller command (D-11).
+
+    Comments (`target` a number, `value` the body) and labels (`value` comma-separated names, on an issue) are
+    sent here. For the other kinds the caller builds `argv` in its own body: a whole git command for a branch
+    (`target` the branch, `value` the pushed head, run in `cwd`), the arguments of `gh` for a pull request
+    (`target` its number; for a merge `value` the head)."""
+    from _controller_claim import active_command_state
+
+    require(job.get("pipeline") != "nominated", "write intents are only for ordinary jobs")
+    helper = kind in ("issue-comment", "pr-comment", "label-add", "label-remove")
+    require(kind in WRITE_KINDS and helper == (argv is None), "invalid write request")
+    pending = unconfirmed_operation(before) or unconfirmed_operation(job)
+    require(not pending, f"unconfirmed {pending}; run job reconcile")
+    writes = before.setdefault("writes", [])
+    job["writes"] = writes
+    wanted = (transition, kind, target, value)
+    entry = next((item for item in writes
+                  if (item.get("transition"), item.get("kind"), item.get("target"), item.get("value")) == wanted), None)
+    if entry is not None and entry["state"] == "confirmed":
+        return
+    cwd = cwd or REPO
+    prior = BASE if kind == "pr-merge" else None  # a merge is read back against the base it was sent into
+    if kind in ("branch-push", "branch-delete"):
+        prior = remote_head(cwd, target)
+        require(prior is not None, f"{kind} was not sent: origin cannot be read")
+    if entry is None:
+        entry = {"id": uuid.uuid4().hex, "transition": transition, "kind": kind, "target": target, "value": value,
+                 "prior": prior, "state": "intended"}
+        writes.append(entry)
+    else:  # recorded as not sent: sending it again is a counted retry, taken before the intent is saved
+        state = active_command_state()
+        require(state is not None, f"{kind} was not sent before; a retry needs a controller command")
+        try:
+            _retries(state["state_root"]).take(before["id"], f"{kind}-{evidence_digest(list(wanted))[:32]}",
+                                               PreDispatchRefused(f"{kind} was not sent"))
+        except Exception as exc:  # a retry error carries only a fixed category
+            raise Refused(f"{kind} was not sent again: {exc}") from None
+        entry.update(state="intended", prior=prior)
+    save_intent(before)
+    failed = False
+    try:
+        if kind in ("issue-comment", "pr-comment"):
+            comment(kind.split("-")[0], target, f"<!-- factory-write: {entry['id']} -->\n{value}")
+        elif helper:
+            label("issue", target, **{"add" if kind == "label-add" else "remove": value})
+        elif kind.startswith("branch-"):
+            run(argv, cwd=cwd)
+        else:
+            gh(*argv)
+    except (OSError, ValidationError) as exc:  # the process never started, or the Git guard refused first
+        entry["state"] = "not-sent"
+        save_durable(before, "write not sent")
+        why = str(exc) if isinstance(exc, ValidationError) else "the command could not be started"
+        raise Refused(f"{kind} was not sent: {why}") from None
+    except Exception:  # a failed exit or a timeout proves nothing: read back once
+        failed = True
+    if failed or kind == "pr-merge":  # exit 0 of a merge may only mean it was queued
+        outcome = observe(entry, cwd)
+        if outcome == "contradiction":
+            report_contradiction(before["id"], entry)
+        require(outcome == "confirmed", f"{kind} outcome is unconfirmed; run job reconcile")
+    entry["state"] = "confirmed"
+    save_confirmation(before)
+
+
+def cmd_reconcile(job):
+    """D-08, D-09: read back every intended write of an ordinary job in recorded order, then record a passed
+    builder check of a flagged job. Nothing is ever sent and the job does not advance. Runs inside a controller
+    command, also during a pause. Refused while anything stays unknown."""
+    from _controller_claim import active_command_state
+
+    require(active_command_state() is not None, "reconcile runs inside a controller command")
+    require(job.get("pipeline") != "nominated",
+            "reconcile is for ordinary jobs; a nominated outcome is recovered by its own commands")
+    writes = job.get("writes", [])
+    require(isinstance(writes, list) and all(isinstance(entry, dict) for entry in writes),
+            f"{job['id']}: writes cannot be read; abandon is the way out")
+    worktree = job.get("worktree")
+    cwd = worktree if isinstance(worktree, str) and os.path.isdir(worktree) else REPO
+    unknown = []
+    for entry in writes:
+        if entry.get("state") in ("not-sent", "confirmed"):
+            continue
+        outcome = observe(entry, cwd) if entry.get("state") == "intended" else "unknown"
+        if outcome == "contradiction":
+            report_contradiction(job["id"], entry)
+        if outcome != "confirmed":
+            unknown.append(f"{entry.get('kind') or 'a write'} is not confirmed")
+            continue
+        entry["state"] = "confirmed"
+        save_confirmation(job)
+        print(f"{job['id']}: {entry['kind']} confirmed by read-back")
+    record = job.get("resume_check")
+    if job.get("stage") == "build" and "resume_check" in job \
+            and not (isinstance(record, dict) and record.get("passed") is True):
+        failure = resume_check_failure(job)
+        if failure:
+            unknown.append(f"the builder outcome ({failure}), for which abandon is the way out")
+        else:  # the key stays: a builder stays refused until the job reaches gate
+            job["resume_check"] = {**(record if isinstance(record, dict) else {}), "passed": True}
+            save_durable(job, "resume check")
+            print(f"{job['id']}: builder check passed; advance to gate runs it again")
+    require(not unknown, f"{job['id']}: still UNKNOWN, nothing was sent: {'; '.join(unknown)}")
+    print(f"{job['id']}: reconciled")
 
 
 # ---- Sync: fields derived from files ---------------------------------------
@@ -757,6 +975,31 @@ def check_nominated_approver_evidence(job, head, decision):
             "exact-head approver invocation evidence is missing")
 
 
+def resume_check_failure(job):
+    """D-09: why the builder of the current round cannot be taken as finished after a takeover, or None. It needs
+    STATUS: READY, a `### Round <round>` entry under `## Log`, a clean tree, and the branch on origin and the one
+    open pull request at the local head. Read only; whatever cannot be read is a failure."""
+    try:
+        report = job_dir(job["id"]) / "build.md"
+        if first_line(report) != "STATUS: READY":
+            return "build.md does not say STATUS: READY"
+        if not re.search(rf"^### Round {int(job['round'])}(?![\w.])", section(report, "Log") or "", re.M):
+            return f"build.md has no '### Round {job['round']}' entry under ## Log"
+        if git(job, "status", "--porcelain").stdout.strip():
+            return "the worktree has uncommitted changes"
+        head = git(job, "rev-parse", "HEAD").stdout.strip()
+        if remote_head(job["worktree"], job["branch"]) != head:
+            return "the branch on origin is not at the local head"
+        prs = gh_json("pr", "list", "--head", job["branch"], "--state", "open",
+                      "--json", "number,headRefOid,isCrossRepository")
+        if not (len(prs) == 1 and prs[0]["headRefOid"] == head and prs[0]["isCrossRepository"] is False
+                and (not job.get("pr") or prs[0]["number"] == job["pr"])):
+            return "there is no single open pull request of the branch at the local head"
+    except Exception:  # not BaseException: an interrupt is never contained
+        return "its evidence cannot be read"
+    return None
+
+
 def next_round(job):
     job["round"] += 1
     round_dir(job).mkdir(exist_ok=True)
@@ -765,30 +1008,42 @@ def next_round(job):
 
 
 def advance(job, stage, *, expected_remote=None):
-    require_confirmed_outcome(job)
+    import copy
+
+    if stage != "abandoned":
+        require_confirmed_outcome(job)  # an abandon keeps the outcome UNKNOWN (D-13, D-15)
     old = job["stage"]
-    require(stage in TRANSITIONS.get(old, set()) or (stage == "merged" and old not in TERMINAL),
+    # `abandoned` needs the record only cmd_abandon sets, so `job advance` cannot reach it.
+    require(stage in TRANSITIONS.get(old, set()) or (stage == "merged" and old not in TERMINAL)
+            or (stage == "abandoned" and old not in TERMINAL and isinstance(job.get("abandoned"), dict)),
             f"{job['id']}: {old} → {stage} is not a legal transition")
     d = job_dir(job["id"])
     decision = header(d / "intake.md").get("DECISION") if (d / "intake.md").exists() else None
     intake_body = lambda: "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
+    # D-08: an ordinary job's GitHub writes go through write_once, which saves only the job as it was loaded.
+    before = None if job.get("pipeline") == "nominated" else copy.deepcopy(job)
+    step = f"{old}-{stage}"
 
-    if stage == "merged":
+    if stage == "abandoned":
+        pass  # nothing is read, written or removed for it (D-13)
+
+    elif stage == "merged":
         require(job["pr"] and pr_state(job) == "MERGED", "the PR isn't merged")
         if old == "needs-human" and job.get("pipeline") != "nominated":
-            label("issue", job["issue"], remove=LABELS["needs_human"])
+            write_once(job, before, step, "label-remove", job["issue"], LABELS["needs_human"])
 
     elif stage == "rejected" and old in WAITING:
         require(job.get("pipeline") != "nominated",
                 "nominated job rejection requires an operator-led recovery")
         require((d / "rejection.md").exists(), "use `job reject` to reject a waiting job")
         reason = (d / "rejection.md").read_text().split("\n", 1)[1].strip()
-        comment("issue", job["issue"], f"### Factory: rejected\n\n{reason}")
+        write_once(job, before, step, "issue-comment", job["issue"], f"### Factory: rejected\n\n{reason}")
         waiting = LABELS["needs_info"] if old == "needs-info" else LABELS["needs_human"]
-        label("issue", job["issue"], remove=f"{LABELS['queue']},{waiting}")
+        write_once(job, before, step, "label-remove", job["issue"], f"{LABELS['queue']},{waiting}")
         if job["pr"]:
-            gh("pr", "close", str(job["pr"]))
-            run(["git", "push", "origin", "--delete", job["branch"]], check=False)
+            write_once(job, before, step, "pr-close", job["pr"], "", ["pr", "close", str(job["pr"])])
+            write_once(job, before, step, "branch-delete", job["branch"], "",
+                       ["git", "push", "origin", "--delete", job["branch"]])
 
     elif old in {"intake", "accepted"}:
         want = {"needs-info": "NEEDS-INFO", "rejected": "REJECT", "spec": "ACCEPT"}[stage]
@@ -799,11 +1054,11 @@ def advance(job, stage, *, expected_remote=None):
             i = job["intake"]
             title += f" (risk {i['risk']}, surfaces: {', '.join(i['surfaces']) or 'none'})"
         if job.get("pipeline") != "nominated":
-            comment("issue", job["issue"], f"{title}\n\n{intake_body()}")
+            write_once(job, before, step, "issue-comment", job["issue"], f"{title}\n\n{intake_body()}")
         if stage == "needs-info" and job.get("pipeline") != "nominated":
-            label("issue", job["issue"], add=LABELS["needs_info"])
+            write_once(job, before, step, "label-add", job["issue"], LABELS["needs_info"])
         elif stage == "rejected" and job.get("pipeline") != "nominated":
-            label("issue", job["issue"], remove=LABELS["queue"])
+            write_once(job, before, step, "label-remove", job["issue"], LABELS["queue"])
         elif stage == "spec":
             run(["git", "fetch", "origin", BASE])
             Path(job["worktree"]).parent.mkdir(parents=True, exist_ok=True)
@@ -811,18 +1066,23 @@ def advance(job, stage, *, expected_remote=None):
 
     elif old == "needs-info":
         require_slot(job["id"])
-        k = len(list(d.glob("intake-*.md"))) + 1
-        (d / "intake.md").rename(d / f"intake-{k}.md")
+        if job.get("pipeline") == "nominated" or (d / "intake.md").exists():  # a repeated run finds it moved
+            k = len(list(d.glob("intake-*.md"))) + 1
+            (d / "intake.md").rename(d / f"intake-{k}.md")
         job["intake"] = None
         write_issue_md(job)
         if job.get("pipeline") != "nominated":
-            label("issue", job["issue"], remove=LABELS["needs_info"])
+            write_once(job, before, step, "label-remove", job["issue"], LABELS["needs_info"])
 
     elif old == "spec":
         require((d / "spec.md").exists(), "spec.md doesn't exist")
         next_round(job)
 
     elif old == "build" and stage == "gate":
+        if "resume_check" in job:  # D-09: after a takeover nobody knows whether the builder finished
+            failure = resume_check_failure(job)
+            require(not failure, f"the builder outcome is UNKNOWN after the takeover ({failure}); "
+                                 "abandon is the way out")
         status = first_line(d / "build.md")
         nominated = job.get("pipeline") == "nominated"
         if status == "STATUS: BLOCKED" and nominated:
@@ -853,8 +1113,11 @@ def advance(job, stage, *, expected_remote=None):
             prs = gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
             require(len(prs) == 1, f"expected one open PR from {job['branch']}, found {len(prs)}")
             job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
+        job.pop("resume_check", None)
 
     elif old == "build":  # → needs-human
+        require("resume_check" not in job,
+                "the builder outcome is UNKNOWN after the takeover; abandon is the way out")
         status = first_line(d / "build.md")
         require(status == "STATUS: BLOCKED", f"build.md starts with {status!r}, not STATUS: BLOCKED")
         escalate(job, "The builder is blocked:\n\n" + (section(d / "build.md", "Blocked") or "(no Blocked section)"))
@@ -924,7 +1187,7 @@ def advance(job, stage, *, expected_remote=None):
         job["round_limit"] = job["round"] + CONFIG["max_rounds"]
         next_round(job)
         if job.get("pipeline") != "nominated":
-            label("issue", job["issue"], remove=LABELS["needs_human"])
+            write_once(job, before, step, "label-remove", job["issue"], LABELS["needs_human"])
 
     if stage == "needs-human":
         body = f"### Factory: needs a human\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
@@ -932,17 +1195,19 @@ def advance(job, stage, *, expected_remote=None):
             job["blocker"] = body
         elif job["pr"]:
             if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
-                gh("pr", "ready", str(job["pr"]))
-            comment("pr", job["pr"], body)
+                write_once(job, before, step, "pr-ready", job["pr"], "", ["pr", "ready", str(job["pr"])])
+            write_once(job, before, step, "pr-comment", job["pr"], body)
         else:
-            comment("issue", job["issue"], body)
+            write_once(job, before, step, "issue-comment", job["issue"], body)
         if job.get("pipeline") != "nominated":
-            label("issue", job["issue"], add=LABELS["needs_human"])
+            write_once(job, before, step, "label-add", job["issue"], LABELS["needs_human"])
 
-    if stage in TERMINAL and Path(job["worktree"]).exists():
+    if stage in TERMINAL and stage != "abandoned" and Path(job["worktree"]).exists():
         run(["git", "worktree", "remove", "--force", job["worktree"]])
         run(["git", "branch", "-D", job["branch"]], check=False)
 
+    if stage != "abandoned":
+        job.pop("writes", None)  # D-08: a completed transition needs its write intents no more
     job["stage"] = stage
     job["ended"] = now() if stage in TERMINAL | WAITING else None
     return job
@@ -1003,7 +1268,13 @@ def nomination_gate(nomination, number, action):
             "the nomination does not match the requested issue")
 
     def active_jobs(issue):
-        return [job["id"] for job in all_jobs() if job.get("issue") == issue and blocks_new_nomination(job)]
+        from _controller_claim import active_retired_records
+
+        # An approved (or foreign) abandoned job is out of the way, also without the nomination marker.
+        released = {name for name, record in active_retired_records().items()
+                    if record["allowed"] or record["issue"] is None}
+        return [job["id"] for job in all_jobs() if job.get("issue") == issue and blocks_new_nomination(job)
+                and not (job.get("stage") == "abandoned" and job["id"] in released)]
 
     def capacity():
         try:
@@ -1061,11 +1332,21 @@ def nomination_published(nomination):
 
 def cmd_state_setup(repository_id, repository, *, approval=None):
     """The one command that creates the account safety state; `approval` names a maintainer's reset approval."""
+    import contextlib
     import time
 
+    from _controller_claim import ClaimError, carry_retired, require_intact
     from _safety_state import (StateError, finish, locked, prepare_state_directory, read_reset_approval,
                                require_fresh, retire, state_directory, use_reset_approval)
     from _state_genesis import GenesisError, create_genesis, verify
+    from _validation_state import write_private
+
+    def intact(state_root, target):
+        """A reset treats lost or damaged session and retired state as unhealthy too."""
+        found = verify(state_root, target)
+        require_intact(state_root, target)
+        return found
+
 
     require(type(repository_id) is int and repository_id > 0, "repository id must be a positive integer")
     require(isinstance(repository, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository),
@@ -1081,17 +1362,29 @@ def cmd_state_setup(repository_id, repository, *, approval=None):
                 require_fresh(REPO)
             else:
                 approved = read_reset_approval(approval, REPO, repository_id, repository)
-                use_reset_approval(approval, REPO, approved, verify_genesis=verify)
+                use_reset_approval(approval, REPO, approved, verify_genesis=intact)
+                events = state_directory() / "events"
+                if events.is_dir():  # kept with the retired state if the reset stops before it ends
+                    started = {"version": 1, "kind": "reset-started", "at": now, "reason": approved["reason"],
+                               "replaces": approved["replaces"]}
+                    with contextlib.suppress(OSError, ValidationError), open_directory(events) as directory:
+                        write_private(directory, f"e-{now}-{uuid.uuid4().hex}.json",
+                                      (json.dumps(started, sort_keys=True) + "\n").encode(), replace=False)
                 event.update(kind="reset", reason=approved["reason"], replaces=approved["replaces"],
                              retired=retire(now))
             prepare_state_directory()
             genesis = create_genesis(state_directory(), target, clock=lambda: now)
+            unread = carry_retired(state_directory()) if approval is not None else []
+            if unread:
+                event["unread_retired"] = unread
             finish({**target, "genesis_id": genesis["genesis_id"], "created_at": now, "comment_cutoff": now},
                    {**event, "genesis_id": genesis["genesis_id"]})
-    except (StateError, GenesisError) as exc:
+    except (StateError, GenesisError, ClaimError) as exc:
         raise Refused(str(exc)) from None
     print(f"safety state {event['kind']} done for {repository}; "
           "/factory run comments created up to now are refused")
+    if unread:
+        print(f"warning: these retired records cannot be read and are not carried over: {', '.join(unread)}")
 
 
 def require_safety_state(block):
@@ -1153,12 +1446,24 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
         if admission is not None and "nomination" in grant:
             require_safety_state(grant["nomination"])
         acquire_creation_lock()
+        from _controller_claim import active_retired_records
+        try:
+            retired = active_retired_records()
+        except ValidationError as exc:
+            raise Refused(str(exc)) from None
+        waiting = sorted(name for name, record in retired.items()
+                         if record["issue"] == int(number) and not record["allowed"])
+        if waiting:
+            unavailable(f"issue #{number} has abandoned job {waiting[0]}; "
+                        "a new job needs the maintainer's approval (allow-new)")
         if nomination is not None:
             disposition = nomination_gate(nomination, number, admission[0]["action"])
             if disposition != "ADMITTED":
                 return disposition
             admitted = True
-        existing = [j for j in all_jobs() if j["issue"] == int(number)]
+        existing = [j for j in all_jobs() if j["issue"] == int(number)
+                    and not (j.get("stage") == "abandoned" and j["id"] in retired
+                             and (retired[j["id"]]["allowed"] or retired[j["id"]]["issue"] is None))]
         # A nomination may also create a job when every job of the issue is finished and nomination-bound.
         if existing and not (nominated and retry_of and len(existing) == 1
                              and existing[0]["id"] == retry_of) \
@@ -1168,6 +1473,7 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
             entries = list(JOBS.iterdir()) if JOBS.exists() else []
         except OSError as exc:
             raise Refused("cannot enumerate job state; inspect before recovery") from exc
+        entries += [Path(name) for name in retired]  # a retired number is never reused
         job_id = next_job_id(entries, issue["title"])
         require(expected_job_id is None or expected_job_id == job_id, "nominated job identity changed")
         try:
@@ -1335,18 +1641,44 @@ def cancel_intake(expected, reason):
 def cmd_queue():
     """Rows in the order to start them. `resume` and `new` rows fit in the
     concurrency slots; the rest show as `hold` until a running job finishes."""
+    from _controller_claim import active_retired_records, predates_state
+
     acquire_creation_lock()
     all_current = all_jobs()
     pending = holds(JOBS, {job["id"]: job for job in all_current})
     protected = protected_capacity_subjects(REPO, all_current)
+    retired = active_retired_records()
+    # An abandoned issue waits for the maintainer (D-14); an approved or foreign one counts for nothing.
+    abandoned = "abandoned; a new job needs the maintainer's approval"
+    waiting = {record["issue"]: name for name, record in sorted(retired.items())
+               if record["issue"] is not None and not record["allowed"]}
+    held_back = {name for name, record in retired.items() if record["issue"] is not None and not record["allowed"]}
+    released = {name for name, record in retired.items() if record["allowed"] or record["issue"] is None}
     nominated = {j["issue"] for j in all_current if j.get("pipeline") == "nominated"}
     excluded_issues = nominated | retired_issue_numbers(REPO)
-    jobs = {j["issue"]: j for j in all_current if j["issue"] not in nominated}
+    # A live job of an issue wins over an abandoned one.
+    jobs = {j["issue"]: j for j in sorted(all_current, key=lambda job: job.get("stage") != "abandoned")
+            if j["issue"] not in nominated and not (j.get("stage") == "abandoned" and j["id"] in released)}
     for j in jobs.values():
         require_unprotected_effect(REPO, job_id=j["id"], issue=j["issue"])
+    blocked = {}  # jobs that get their own row and are not advanced
+    for j in jobs.values():
+        writes = j.get("writes", [])
+        # An approval allows a new job; it never brings back a retired one whose abandon was not finished here.
+        unfinished_retired = j["id"] in retired and retired[j["id"]]["issue"] == j["issue"]
+        if j.get("stage") == "abandoned" or j["id"] in held_back or unfinished_retired:
+            blocked[j["id"]] = ("skip", abandoned)
+        elif j.get("stage") in TERMINAL:
+            continue
+        elif predates_state(j):
+            blocked[j["id"]] = ("skip", "from a retired state; abandon it")
+        elif not isinstance(writes, list) or any(
+                not isinstance(entry, dict) or entry.get("state") not in ("not-sent", "confirmed")
+                for entry in writes):
+            blocked[j["id"]] = ("hold", "a write outcome is unconfirmed; inspect before recovery")
     # A job is done once its PR is merged on GitHub, which also closes the issue.
     for j in jobs.values():
-        if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
+        if j["id"] not in blocked and j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
             save(advance(sync(j), "merged"))
     issues = gh_json("issue", "list", "--label", LABELS["queue"], "--state", "open",
                      "--limit", "200", "--json", "number,title")
@@ -1356,7 +1688,12 @@ def cmd_queue():
                         key=lambda i: i["number"]):
         n = issue["number"]
         j = jobs.get(n)
-        if not j:
+        if j and j["id"] in blocked:
+            verb, why = blocked[j["id"]]
+            other_rows.append((verb, n, j["id"], j["stage"], why))
+        elif not j and n in waiting:  # also without a job folder
+            other_rows.append(("skip", n, waiting[n], "abandoned", abandoned))
+        elif not j:
             new_rows.append(("new", n, "-", "-", issue["title"]))
         elif j["stage"] == "needs-info":
             if replied_since_question(fetch_issue(n)):
@@ -1392,9 +1729,12 @@ def cmd_queue():
 
 
 def cmd_merge(job):
+    import copy
+
     require(job.get("pipeline") != "nominated",
             "nominated merge requires separate attempt-specific authorization")
     sync(job)
+    require_confirmed_outcome(job)  # D-08: before any fetch, merge, gate or push
     require(CONFIG.get("auto_merge") is True,
             "auto_merge is disabled; a human must merge the PR on GitHub")
     if job["stage"] == "approve":
@@ -1416,21 +1756,29 @@ def cmd_merge(job):
     if merged.returncode != 0:
         git(job, "merge", "--abort", check=False)
         return fail(f"The branch conflicts with {BASE}:\n\n```\n{merged.stdout.strip()}\n```")
-    gate = subprocess.run([str(BIN / "gate"), job["id"], "--merge"], capture_output=True, text=True)
+    from _nominated_runner import controller_child_environment
+
+    argv = [str(BIN / "gate"), job["id"], "--merge"]
+    environment = controller_child_environment(argv, REPO, None)
+    gate = subprocess.run(argv, capture_output=True, text=True,
+                          **({} if environment is None else {"env": environment}))
     if gate.returncode != 0:
+        # A gate that the controller check refused did not fail: nothing is written.
+        require("controller check refused" not in (gate.stderr or ""), (gate.stderr or "").strip())
         return fail(f"The gate failed after syncing with {BASE}. "
                     f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")
-    try:
-        git(job, "push", "origin", job["branch"])
-        if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
-            gh("pr", "ready", str(job["pr"]))
-        head = git(job, "rev-parse", "HEAD").stdout.strip()
-        gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}",
-           "--match-head-commit", head)
-    except Refused as e:
-        return fail(f"The merge failed:\n\n```\n{e}\n```")
-    # GitHub may already have deleted the branch on merge.
-    run(["git", "push", "origin", "--delete", job["branch"]], check=False)
+    # D-08: from the first write on, an unknown outcome holds the job for `job reconcile`; it never moves on.
+    before = copy.deepcopy(job)
+    head = git(job, "rev-parse", "HEAD").stdout.strip()
+    write_once(job, before, "merge", "branch-push", job["branch"], head,
+               ["git", "push", "origin", job["branch"]], job["worktree"])
+    if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
+        write_once(job, before, "merge", "pr-ready", job["pr"], "", ["pr", "ready", str(job["pr"])])
+    write_once(job, before, "merge", "pr-merge", job["pr"], head,
+               ["pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}", "--match-head-commit", head])
+    # GitHub may already have deleted the branch on merge; the read-back then confirms the delete.
+    write_once(job, before, "merge", "branch-delete", job["branch"], "",
+               ["git", "push", "origin", "--delete", job["branch"]])
     save(advance(sync(job), "merged"))
     print(f"{job['id']}: merged PR #{job['pr']}")
 
@@ -2024,20 +2372,740 @@ def cmd_summary(args):
     print("Per-job billing unavailable; use Copilot /usage and GitHub billing.")
 
 
+# ---- the controller session (Phase 11, D-01 to D-04, D-06) -------------------
+
+CONTROLLER_ROLES = ("intake", "spec-writer", "builder", "reviewer-code", "reviewer-security", "reviewer-ux",
+                    "reviewer-ui", "approver", "github-write")
+
+
+def epoch_seconds():
+    return int(datetime.now(timezone.utc).timestamp())
+
+
+def controller_home():
+    """HOME from the environment only, never from the account database."""
+    home = os.environ.get("HOME")
+    require(home and os.path.isabs(home), "controller commands need HOME")
+    return home
+
+
+@contextmanager
+def controller_refusals():
+    from _controller_claim import ClaimError
+    from _safety_state import StateError
+
+    try:
+        yield
+    except (ClaimError, StateError, ValidationError) as exc:
+        raise Refused(str(exc)) from None
+
+
+@contextmanager
+def controller_state():
+    """(home, state root, target, genesis id) of valid safety state, held under the shared state lock so that
+    no reset runs beside the caller. A HOME without state is refused before the lock and gets no lock file."""
+    from _safety_state import locked, read_record, require_state, state_directory
+    from _state_genesis import verify
+
+    home = controller_home()
+    with controller_refusals():
+        read_record(home=home)  # creates nothing
+        with locked(exclusive=False, home=home):
+            record = read_record(home=home)
+            require_state(REPO, record["repository_id"], verify_genesis=verify, home=home)
+            target = {"repository_id": record["repository_id"], "repository": record["repository"]}
+            yield home, state_directory(home=home), target, record["genesis_id"]
+
+
+def print_session_token(token):
+    print(f"prefix every factory command of this session with FACTORY_CONTROLLER={token}")
+
+
+def unconfirmed_write(job):
+    """Whether `job` records a write that is still intended. Writes that cannot be read count."""
+    writes = job.get("writes", [])
+    return not isinstance(writes, list) or any(
+        not isinstance(entry, dict) or entry.get("state") not in ("not-sent", "confirmed") for entry in writes)
+
+
+def unfinished_jobs(checkout):
+    """Read only: what is unfinished or unconfirmed among the jobs of `checkout` (D-04). Whatever cannot be read
+    counts. An intake staging folder alone does not: a pending attempt is a hold, a closed one keeps its folder
+    for good, and a folder without an intent can never be published."""
+    jobs = Path(checkout) / "factory" / "jobs"
+    try:
+        if not stat.S_ISDIR(os.lstat(jobs).st_mode):
+            return ["factory/jobs cannot be read"]
+        paths = sorted(jobs.iterdir())
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return ["factory/jobs cannot be read"]
+    found, records = [], {}
+    for path in paths:
+        name = path.name
+        if name.startswith(("proof-", ".")):
+            continue
+        numbered = job_number(name) is not None
+        try:
+            mode = os.lstat(path).st_mode
+            if stat.S_ISDIR(mode) and not numbered:
+                os.lstat(path / "job.json")  # a folder without a record is not a job
+        except FileNotFoundError:
+            continue
+        except OSError:
+            found.append(name)
+            continue
+        if not stat.S_ISDIR(mode):
+            if numbered or stat.S_ISLNK(mode):
+                found.append(name)
+            continue
+        job = read_job_record(path)
+        if job is None or job.get("id") != name:
+            found.append(name)
+            continue
+        records[name] = job
+        stage = job.get("stage")
+        if stage != "abandoned" and (not isinstance(stage, str) or stage not in TERMINAL or unconfirmed_write(job)
+                                     or unconfirmed_operation(job)):
+            found.append(name)
+    try:
+        pending = holds(jobs, records)
+    except Exception:  # an intake state that cannot be read is not "no unfinished work"
+        found.append("intake state cannot be read")
+    else:
+        found.extend(target["job"] for target in pending if target["job"] not in found)
+    return found
+
+
+def require_previous_checkout(recorded, override, target):
+    """D-04: refuse unless the claim may leave the checkout it records. Nothing is consumed: the override
+    approval is returned when it is what allows the move, else None."""
+    from _safety_state import read_approval
+
+    if recorded is None or recorded == str(REPO):
+        return None
+    try:
+        present = stat.S_ISREG(os.stat(os.path.join(recorded, "factory", "bin", "job")).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        present = False
+    except OSError:
+        raise Refused(f"previous checkout {recorded} cannot be inspected") from None
+    if present:
+        found = unfinished_jobs(recorded)
+        require(not found, f"previous checkout {recorded} has unfinished or unconfirmed work: {', '.join(found)}")
+        return None
+    require(override is not None,
+            f"previous checkout {recorded} is gone; a claim-override approval naming it is needed")
+    approval = read_approval(override, REPO, action="claim-override", extra_keys=("checkout",))
+    require(approval["repository_id"] == target["repository_id"] and approval["repository"] == target["repository"],
+            "claim-override approval names another repository")
+    require(approval["checkout"] == recorded, "claim-override approval names another checkout")
+    return approval
+
+
+def cmd_controller_init():
+    """Create the ownership record of this account's target, once."""
+    from _controller_claim import create_session_record
+    from _safety_state import write_event
+
+    with controller_state() as (home, state_root, target, genesis_id):
+        create_session_record(state_root, target, genesis_id=genesis_id)
+        write_event(home, {"kind": "controller-init", "at": epoch_seconds(), **target})
+    print(f"controller record created for {target['repository']}")
+
+
+def print_controller_status(home, record):
+    from _controller_claim import ClaimError, barrier_report, claim_recorded, session_record
+    from _safety_state import StateError, state_directory, unfinished_actions
+
+    def show(name, value):
+        print(f"{name}: {json.dumps(value)}")
+
+    state_root = state_directory(home=home)
+    target = {"repository_id": record["repository_id"], "repository": record["repository"]}
+    show("repository_id", target["repository_id"])
+    show("repository", target["repository"])
+    report = barrier_report(state_root)
+    if report["barrier"]:
+        print(f"barrier: {report['barrier']}")
+    if report["barrier"] == "mode 0":
+        print("open it with: factory/bin/job controller-takeover (no approval; nothing is removed or taken over)")
+    else:
+        try:
+            claim = session_record(state_root, target)
+        except ClaimError as error:
+            if error.category == "not initialized" and not claim_recorded(state_root):
+                print("claim: not initialized; run factory/bin/job controller-init")
+            else:
+                print(f"claim: {error.category}; only the approved state reset recovers it")
+        else:
+            released = claim["epoch"] == 0 or claim.get("released_at") is not None
+            show("replaces", None if released else claim["controller_id"])
+            show("checkout", claim.get("checkout"))
+            show("epoch", claim["epoch"])
+            pause = report["record"]
+            if pause == "unreadable":
+                print("pause: unreadable record; only the approved state reset recovers it")
+            else:
+                pause = pause or {}
+                show("generation", pause.get("generation"))
+                show("kinds", pause.get("kinds", []))
+                show("jobs", pause.get("jobs", []))
+    try:
+        actions = unfinished_actions(home)
+    except StateError:
+        print("unfinished_actions: unreadable")
+    else:
+        show("unfinished_actions", [{key: item.get(key) for key in ("name", "action", "subject", "reason", "at")}
+                                    for item in actions])
+
+
+def cmd_controller_status():
+    """Read only, without a token: what an approval needs and what an interrupted operator action left."""
+    from _safety_state import read_record
+
+    home = controller_home()
+    with controller_refusals():
+        print_controller_status(home, read_record(home=home))
+
+
+def cmd_controller_claim(override=None):
+    """Hold the target for a new session and print its token once (D-01, D-04, D-06)."""
+    from _controller_claim import ClaimError, code_digest, new_token, session_digest, start_session
+    from _nominated_runner import require_state_origin
+    from _safety_state import StateError, finish_action, start_action, use_approval, write_event
+
+    with controller_state() as (home, state_root, target, _):
+        require_state_origin(REPO, target["repository"])
+        token = new_token()
+        refusal, started = [], []
+
+        def may_start(claim):
+            """Runs under claim.lock on the record read there."""
+            try:
+                allowed = require_previous_checkout(claim.get("checkout"), override, target)
+                write_event(home, {"kind": "controller-claim", "at": epoch_seconds(), "checkout": str(REPO)})
+                if allowed:
+                    started.append(start_action(home, "claim-override", subject=None, at=epoch_seconds(),
+                                                fields=allowed))
+                    use_approval(override)
+            except (Refused, StateError) as exc:
+                refusal.append(str(exc))
+                return False
+            return True
+
+        try:
+            start_session(state_root, target, session_digest(token), clock=epoch_seconds, checkout=str(REPO),
+                          pins=code_digest(BIN), may_start=may_start)
+        except ClaimError as error:
+            if refusal:
+                raise Refused(refusal[0]) from None
+            if error.category == "transfer not authorized":
+                raise Refused("the target is held by another session; it releases at a clean finish, or "
+                              "job controller-takeover needs the maintainer's approval") from None
+            raise
+        for name in started:
+            finish_action(home, name, at=epoch_seconds())
+    print_session_token(token)
+
+
+def cmd_controller_check(subject=None, role=None):
+    """What the factory skill runs before it spawns an agent or writes to GitHub (D-05)."""
+    from _nominated_runner import controller_command
+
+    require((subject is None and role is None) or (subject is not None and role in CONTROLLER_ROLES),
+            f"controller check takes a job and a role together; the role is one of {', '.join(CONTROLLER_ROLES)}")
+    with controller_refusals():
+        with controller_command(REPO, command="controller-check", environment=os.environ,
+                                verify_origin=True) as lease:
+            if subject is not None:
+                job = resolve(subject)
+                lease.require_job(job, command="controller-check", role=role)
+                require_confirmed_outcome(job)
+                require(not unconfirmed_write(job), "a write outcome is unconfirmed; inspect before recovery")
+    print("controller check: ok")
+
+
+def cmd_controller_release():
+    """Give the target up at a clean finish (D-03). The record keeps its checkout."""
+    from _controller_claim import release_session
+    from _nominated_runner import controller_command
+    from _safety_state import finish_action, start_action
+
+    with controller_refusals():
+        with controller_command(REPO, command="controller-release", environment=os.environ) as lease:
+            jobs = all_jobs()
+            live = [job for job in jobs if job.get("stage") != "abandoned"]
+            busy = [job["id"] for job in running(live)]
+            gone = {job["id"] for job in jobs if job.get("stage") == "abandoned"}
+            busy += [name for name in protected_capacity_subjects(REPO, jobs)  # as require_slot counts them
+                     if name not in gone and name not in busy]
+            require(not busy, f"release refused; jobs hold a slot: {', '.join(busy)}")
+            pending = [target["job"] for target in holds(JOBS, {job["id"]: job for job in jobs})]
+            require(not pending, f"release refused; intake is pending: {', '.join(pending)}")
+            unsettled = [job["id"] for job in live
+                         if unconfirmed_write(job) or unconfirmed_operation(job)
+                         or job["stage"] not in TERMINAL and "resume_check" in job
+                         and not (isinstance(job["resume_check"], dict) and job["resume_check"].get("passed") is True)]
+            require(not unsettled, f"release refused; unconfirmed work: {', '.join(unsettled)}")
+            started = start_action(lease.home, "controller-release", subject=None, at=epoch_seconds(),
+                                   fields={"reason": "clean finish"})
+            target = {key: lease.record[key] for key in ("repository_id", "repository")}
+            release_session(lease.state_root, target, lease.claim["controller_id"], clock=epoch_seconds)
+            finish_action(lease.home, started, at=epoch_seconds())
+    print("controller released")
+
+
+def flag_resume_checks():
+    """D-09: after a takeover nobody knows whether a builder ran, so every ordinary job in build must pass the
+    resume check. Returns the numbered folders that cannot be read; they are reported and not refused, because
+    abandoning one needs the session this takeover gives."""
+    require(not JOBS.is_symlink(), "invalid jobs directory; inspect before recovery")
+    if not JOBS.exists():
+        return []
+    unread = []
+    for path in sorted(JOBS.iterdir()):
+        name = path.name
+        if name.startswith(("proof-", ".")):
+            continue
+        record = None if path.is_symlink() else read_job_record(path)
+        if record is None or record.get("id") != name:
+            if job_number(name) is not None:
+                unread.append(name)
+        elif record.get("stage") == "build" and record.get("pipeline") not in ("nominated", "single-issue"):
+            job = load(name)  # a job in use stops the takeover here; it can be run again
+            job["resume_check"] = {"at": now(), "round": job.get("round"), "passed": False}
+            save_durable(job, "takeover resume check")
+    return unread
+
+
+def cmd_controller_takeover(approval=None, override=None):
+    """D-02, D-16: move a held claim to a new session on the maintainer's approval. Nothing checks that the old
+    session is stopped. Without an approval it only turns a mode-0 barrier into the marker and reports."""
+    from types import SimpleNamespace
+
+    from _controller_claim import (CLAIM_DIRECTORY, TAKEOVER_RUN_NAME, ClaimError, barrier_report, bind_session,
+                                   code_digest, convert_barrier, new_token, no_children, reset_claim,
+                                   session_digest, session_record)
+    from _nominated_runner import require_state_origin
+    from _nomination_authority import NominationAuthority
+    from _recovery_gate import RecoveryGate
+    from _safety_state import StateError, finish_action, read_approval, start_action, use_approval
+
+    with controller_state() as (home, state_root, target, _):
+        require_state_origin(REPO, target["repository"])
+        if approval is None:
+            converted = convert_barrier(state_root)
+            print("mode 0 barrier turned into the marker; it blocks until an approved clear" if converted
+                  else "no mode 0 barrier to convert")
+            print("nothing was taken over")
+            print_controller_status(home, target)
+            return
+        allowed = read_approval(approval, REPO, action="controller-takeover",
+                                extra_keys=("replaces", "checkout", "old_session_stopped"))
+        require(allowed["repository_id"] == target["repository_id"]
+                and allowed["repository"] == target["repository"], "takeover approval names another repository")
+        require(allowed["old_session_stopped"] is True, "takeover approval must state old_session_stopped true")
+        require(barrier_report(state_root)["barrier"] != "mode 0",
+                "takeover refused: barrier mode 0; run job controller-takeover without an approval first")
+        # An epoch only grows, so this holds at the transfer; a claim with no prior epoch asks no confirmation.
+        require(session_record(state_root, target)["epoch"] > 0,
+                "takeover refused: nothing was ever claimed; run job controller-claim")
+        refusal, started = [], []
+
+        def confirm(previous):
+            """Runs under claim.lock on the record read there, immediately before the transfer."""
+            try:
+                holder = None if previous.get("released_at") is not None else previous["controller_id"]
+                require(allowed["replaces"] == holder,
+                        "takeover approval does not name the current holder; read job controller-status")
+                require(allowed["checkout"] == previous.get("checkout"),
+                        "takeover approval does not name the recorded checkout")
+                overriding = require_previous_checkout(previous.get("checkout"), override, target)
+                fields = {**allowed, "claim_override": overriding} if overriding else allowed
+                started.append(start_action(home, "controller-takeover", subject=None, at=epoch_seconds(),
+                                            fields=fields))
+                use_approval(approval)
+                if overriding:
+                    use_approval(override)
+            except (Refused, StateError) as exc:
+                refusal.append(str(exc))  # the claim only reports "transfer not authorized"
+                return False
+            return True
+
+        token = new_token()
+        store = SimpleNamespace(directory=state_root / "nominations")
+        gate = RecoveryGate(state_root, target, NominationAuthority(store, None, None, None), None, epoch_seconds,
+                            attempt_limit=1)
+        try:
+            # claim.lock is not taken here: the claim reports "contended" while any command holds it (D-02).
+            with no_children(state_root):
+                result = gate.take_over_or_release(session_digest(token), [],
+                                                   state_root / CLAIM_DIRECTORY / TAKEOVER_RUN_NAME,
+                                                   confirm=confirm)
+                if not result["established"]:
+                    if result["category"] == "contended":
+                        raise Refused("takeover refused: a factory command is running")
+                    raise Refused(refusal[0] if refusal else f"takeover refused: {result['category']}")
+                unread = flag_resume_checks()
+                bind_session(str(REPO), code_digest(BIN))
+        except ClaimError as error:
+            if error.category != "contended":
+                raise
+            raise Refused("takeover refused: a process started by a factory command is still running") from None
+        finally:
+            reset_claim()
+        finish_action(home, started[0], at=epoch_seconds())
+    for name in unread:
+        print(f"warning: job {name} cannot be read and has no resume check; abandon it")
+    print("attested, not verified: the old session and the agents, checks and shells it started are stopped")
+    print("controller takeover done")
+    print_session_token(token)
+
+
+# ---- operator exits (Phase 11, D-13 to D-15) -----------------------------------
+
+ATTESTED_STOPPED = ("attested, not verified: nothing from this job, including background agents and checks, "
+                    "is still running")
+
+
+def operator_command():
+    """(state root, safety record) of the controller command an operator action runs in."""
+    from _controller_claim import active_command_state
+
+    state = active_command_state()
+    require(state is not None, "operator actions run inside a controller command")
+    return state["state_root"], state["record"]
+
+
+def read_operator_approval(path, record, action, *extra_keys):
+    """A single-use approval of `action` naming the state's repository. Nothing is consumed."""
+    from _safety_state import read_approval
+
+    approval = read_approval(path, REPO, action=action, extra_keys=extra_keys)
+    require(approval["repository_id"] == record["repository_id"] and approval["repository"] == record["repository"],
+            f"{action} approval names another repository")
+    return approval
+
+
+def require_no_listener(job_id):
+    """Refuse while something accepts on a loopback port assigned to the job (the ports `dispatch` gives its
+    roles). A process that holds no factory lock and listens on none of them cannot be detected."""
+    import errno
+    import socket
+
+    first = CONFIG["ports"]["base"] + job_number(job_id) * CONFIG["ports"]["step"]
+    for port in range(first, min(first + 3, 65536)):
+        for host in ("127.0.0.1", "::1"):
+            try:
+                socket.create_connection((host, port), timeout=2).close()
+            except ConnectionRefusedError:
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT, errno.ENETUNREACH):
+                    continue  # this host has no such loopback
+                raise Refused(f"abandon refused: port {port} of this job cannot be probed") from exc
+            raise Refused(f"abandon refused: something listens on port {port} of this job; stop it first")
+
+
+def left_labels(number):
+    """The factory labels still on the issue, as one line. A failed read is not a refusal."""
+    try:
+        names = {entry["name"] for entry in gh_json("issue", "view", str(number), "--json", "labels")["labels"]}
+    except (Refused, OSError, ValueError, KeyError, TypeError):
+        return "labels unknown"
+    return f"labels left on issue #{number}: {', '.join(sorted(names & set(LABELS.values()))) or 'none'}"
+
+
+def unknown_outcomes(job):
+    """What stays UNKNOWN when a job is abandoned: each intended write and the unconfirmed operation."""
+    writes = job.get("writes", [])
+    found = ([entry for entry in writes
+              if not isinstance(entry, dict) or entry.get("state") not in ("not-sent", "confirmed")]
+             if isinstance(writes, list) else [{"writes": "unreadable"}])
+    # An ordinary job's operation is its write entry, which is already listed.
+    operation = unconfirmed_operation(job) if job.get("pipeline") == "nominated" else None
+    return found + ([{"operation": operation}] if operation else [])
+
+
+def lock_unrecorded_job(job_id):
+    """The job lock of a folder whose record `load` cannot read."""
+    if job_id in _locks:
+        return
+    handle = None
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+        handle = os.fdopen(os.open(job_dir(job_id) / ".lock", flags, 0o666), "a")
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError("job lock is not a regular file")
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if handle is not None:
+            handle.close()
+        if isinstance(exc, BlockingIOError):
+            raise Refused(f"job {job_id} is active; retry when it is idle") from exc
+        raise Refused("cannot acquire job lock; inspect before recovery") from exc
+    _locks[job_id] = handle
+
+
+def cmd_abandon(job_id, approval_path):
+    """D-13: retire a job on the maintainer's approval. It frees the job's slot and its hold on the issue, retires
+    its number and branch and writes nothing to GitHub. Every step after the approval can be repeated, so an
+    interrupted abandon is completed by running it again with a new approval."""
+    from _controller_claim import ClaimError, retired_record
+    from _intake_admission import JOB_ID
+
+    state_root, safety_record = operator_command()
+    require(isinstance(job_id, str) and JOB_ID.fullmatch(job_id), "invalid job identity; inspect before recovery")
+    require(not JOBS.is_symlink() and not job_dir(job_id).is_symlink(),
+            "invalid job state path; inspect before recovery")
+    with controller_refusals():
+        approval = read_operator_approval(approval_path, safety_record, "abandon", "job", "issue",
+                                          "processes_stopped")
+        require(approval["job"] == job_id, "abandon approval names another job")
+        require(type(approval["issue"]) is int and approval["issue"] > 0,
+                "abandon approval needs a positive issue number")
+        require(approval["processes_stopped"] is True, "abandon approval must state processes_stopped true")
+        try:
+            existing = retired_record(state_root, job_id)  # left by an interrupted abandon
+        except ClaimError:
+            existing = None  # lost or damaged: record_retired writes it again, or refuses
+        require(existing is None or existing["issue"] == approval["issue"],
+                f"the retired record of {job_id} names another issue")
+        record = read_job_record(job_dir(job_id))
+        readable = (record is not None and record.get("id") == job_id and type(record.get("issue")) is int
+                    and record["issue"] > 0 and isinstance(record.get("stage"), str) and bool(record["stage"]))
+        retire = retire_job if readable else retire_unrecorded_job
+        retire(state_root, safety_record, job_id, approval_path, approval, existing)
+
+
+def retire_job(state_root, safety_record, job_id, approval_path, approval, existing):
+    """`cmd_abandon` for a job whose record can be read."""
+    from _controller_claim import record_retired
+    from _intake_admission import close_intents, live_intent
+    from _safety_state import finish_action, start_action, use_approval
+
+    job = resolve(job_id)  # takes the job lock: a command still running for the job refuses here
+    require_unprotected_effect(REPO, job_id=job_id, issue=job["issue"])
+    if job.get("retry_of") is not None:
+        require_unprotected_effect(REPO, job_id=job["retry_of"])
+    require_unprotected_worktree(REPO, job_id, job.get("worktree"))
+    require(job["stage"] == "abandoned" or job["stage"] not in TERMINAL,
+            f"{job_id} is {job['stage']}; a finished job cannot be abandoned")
+    require(approval["issue"] == job["issue"], "abandon approval names another issue than the job")
+    require_no_listener(job_id)
+    live_intent(JOBS, job_id)  # an intake state that cannot be read refuses before anything is consumed
+    url = job.get("issue_url")
+    foreign = "issue_url" in job and not (isinstance(url, str) and re.fullmatch(
+        rf"https://github\.com/{re.escape(safety_record['repository'])}/issues/[0-9]+", url, re.IGNORECASE))
+    branch = job.get("branch") or f"factory/{job_id}"
+    home = state_root.parent
+    started = start_action(home, "abandon", subject=job_id, at=epoch_seconds(), fields=approval)
+    use_approval(approval_path)
+    labels = "labels unknown" if foreign else left_labels(job["issue"])
+    if existing is None:
+        record_retired(state_root, job_id, repository_id=None if foreign else safety_record["repository_id"],
+                       issue=job["issue"], branch=branch)
+    close_intents(JOBS, job_id)
+    if job["stage"] != "abandoned":
+        job["abandoned"] = {"at": now(), "reason": approval["reason"], "from": job["stage"],
+                            "unknown_writes": unknown_outcomes(job)}
+        job = advance(job, "abandoned")
+    save_durable(job, "abandon")
+    finish_action(home, started, at=epoch_seconds())
+    detail = job.get("abandoned") or {}
+    print(f"{job_id}: abandoned (was {detail.get('from', 'unknown')})")
+    pr = f"#{job['pr']} {job.get('pr_url') or ''}".rstrip() if job.get("pr") else "none recorded"
+    print(f"pull request left: {pr}")
+    print(f"branch left: {branch}")
+    print(f"worktree left: {job.get('worktree') or 'none recorded'}")
+    print(labels)
+    if detail.get("unknown_writes"):
+        print("unconfirmed effects stay UNKNOWN and could still land late")
+    print(ATTESTED_STOPPED)
+
+
+def retire_unrecorded_job(state_root, safety_record, job_id, approval_path, approval, existing):
+    """`cmd_abandon` for a record that is missing here or cannot be read. Only for a folder here, an id the pause
+    or a live intake attempt names, or one already being retired. Its effects stay UNKNOWN."""
+    from _controller_claim import barrier_report, record_retired, retired_known
+    from _intake_admission import close_intents, live_intent
+    from _safety_state import finish_action, start_action, use_approval
+
+    folder = job_dir(job_id)
+    present = folder.is_dir()
+    require(present or not os.path.lexists(folder), "invalid numbered job entry; inspect before recovery")
+    issue = approval["issue"]
+    pause = barrier_report(state_root)["record"]
+    intent = live_intent(JOBS, job_id)
+    require(present or isinstance(pause, dict) and job_id in pause["jobs"] or intent is not None
+            or retired_known(state_root, job_id),
+            f"no job {job_id}: not a folder here, not named by the pause and not in a live intake attempt")
+    require(intent is None or intent["identity"]["issue"] == issue,
+            "abandon approval names another issue than the intake attempt")
+    require_unprotected_effect(REPO, job_id=job_id, issue=issue)
+    record_path, kept = folder / "job.json", folder / "job.json.unreadable"
+    aside = JOBS / f".unreadable-{job_id}"  # the dot keeps it out of every job listing
+    if present:
+        require(not os.path.lexists(aside) and not (os.path.lexists(record_path) and os.path.lexists(kept)),
+                f"{job_id} was set aside before; inspect before recovery")
+        lock_unrecorded_job(job_id)
+    require_no_listener(job_id)
+    kind = "unreadable" if os.path.lexists(record_path) or os.path.lexists(kept) else "missing"
+    home = state_root.parent
+    started = start_action(home, "abandon", subject=job_id, at=epoch_seconds(),
+                           fields={**approval, "record": kind, "effects": "UNKNOWN"})
+    use_approval(approval_path)
+    labels = left_labels(issue)
+    if existing is None:
+        record_retired(state_root, job_id, repository_id=safety_record["repository_id"], issue=issue,
+                       branch=f"factory/{job_id}")
+    close_intents(JOBS, job_id)
+    if present:
+        try:
+            if os.path.lexists(record_path):
+                os.rename(record_path, kept)
+            os.rename(folder, aside)
+            with open_directory(JOBS) as directory:
+                os.fsync(directory)
+        except OSError as exc:
+            raise Refused("cannot set the job folder aside; inspect before recovery") from exc
+    finish_action(home, started, at=epoch_seconds())
+    print(f"{job_id}: abandoned; its job record is {kind} here")
+    print("pull request, worktree and effects: UNKNOWN")
+    print(f"branch left: factory/{job_id}")
+    print(labels)
+    print(ATTESTED_STOPPED)
+
+
+def cmd_allow_new(job_id, approval_path):
+    """D-14: the maintainer allows a new job for the issue of an abandoned one. The job folder is not needed."""
+    from _controller_claim import allow_retired, retired_records
+    from _safety_state import finish_action, start_action, use_approval
+
+    state_root, safety_record = operator_command()
+    with controller_refusals():
+        approval = read_operator_approval(approval_path, safety_record, "allow-new", "job", "issue")
+        require(approval["job"] == job_id, "allow-new approval names another job")
+        record = retired_records(state_root).get(job_id)
+        require(record is not None and type(approval["issue"]) is int and record["issue"] == approval["issue"]
+                and record["repository_id"] == safety_record["repository_id"],
+                f"there is no retired record of {job_id} for that issue")
+        here = read_job_record(job_dir(job_id))
+        require(here is None or here.get("issue") != approval["issue"] or here.get("stage") == "abandoned",
+                f"the abandon of {job_id} is not finished; run job abandon first")
+        home = state_root.parent
+        started = start_action(home, "allow-new", subject=job_id, at=epoch_seconds(), fields=approval)
+        use_approval(approval_path)
+        allow_retired(state_root, job_id)
+        finish_action(home, started, at=epoch_seconds())
+    print(f"a new job for issue #{approval['issue']} is allowed")
+
+
+def cmd_clear_pause(approval_path):
+    """OPER-01: remove the shared pause or barrier on the maintainer's approval naming its current generation, once
+    every job it names and every unfinished job is confirmed or abandoned. It runs its own controller command and
+    never touches the claim record, genesis or any other safety state."""
+    from _controller_claim import ClaimError, clear_barrier
+    from _nominated_runner import controller_command
+    from _safety_state import StateError, finish_action, start_action, use_approval
+
+    with controller_refusals():
+        with controller_command(REPO, command="clear-pause", environment=os.environ) as lease:
+            approval = read_operator_approval(approval_path, lease.record, "clear-pause", "generation")
+            asked, refusal, started = [], [], []
+
+            def may_clear(record):
+                """Runs under the reporters' lock on the record read there, immediately before the removal."""
+                asked.append(True)
+                try:
+                    require(approval["generation"] == (None if record is None else record.get("generation")),
+                            "clear refused: the approval does not name the current pause generation; "
+                            "read job controller-status")
+                    found = unsettled_for_clear(lease.state_root, record)
+                    require(not found, f"clear refused; not confirmed or abandoned: {', '.join(found)}")
+                    # Logged before the first removal.
+                    started.append(start_action(lease.home, "clear-pause", subject=None, at=epoch_seconds(),
+                                                fields=approval))
+                    use_approval(approval_path)
+                except (Refused, StateError, ClaimError, ValidationError) as exc:
+                    refusal.append(str(exc))  # the clear only reports that it did not happen
+                    return False
+                except Exception:
+                    refusal.append("clear refused: the job records cannot be checked")
+                    return False
+                return True
+
+            try:
+                cleared = clear_barrier(lease.state_root, may_clear)
+            except ClaimError as error:
+                if error.category != "contended":
+                    raise
+                raise Refused("clear refused: a failure report is in progress; try again when it is done") from None
+            if not cleared:
+                if refusal:
+                    raise Refused(refusal[0])
+                if not asked:
+                    raise Refused("clear refused: the pause record cannot be read; only the approved state reset "
+                                  "recovers it")
+                raise Refused("clear did not finish; whatever was not removed still blocks")
+            finish_action(lease.home, started[0], at=epoch_seconds())
+    print("shared pause cleared")
+
+
+def unsettled_for_clear(state_root, record):
+    """What still keeps the pause `record` (None: a barrier alone) from being cleared: each named job that is
+    neither here nor retired, and each named or unfinished job with an open effect that is not abandoned (D-15)."""
+    from _controller_claim import retired_record
+
+    jobs = {job["id"]: job for job in all_jobs()}  # refuses a record that cannot be read
+    named = set() if record is None else set(record["jobs"])
+    found = []
+    for name in sorted(named | {name for name, job in jobs.items() if job.get("stage") not in TERMINAL}):
+        job = jobs.get(name)
+        if job is None:
+            if retired_record(state_root, name) is None:
+                found.append(f"{name} (not found here)")
+        elif job.get("stage") != "abandoned" and (
+                unconfirmed_write(job) or unconfirmed_operation(job) or "resume_check" in job
+                and not (isinstance(job["resume_check"], dict) and job["resume_check"].get("passed") is True)):
+            found.append(name)
+    return found
+
+
 def main(argv):
     if not argv or argv[0] in {"-h", "--help"}:
         print(__doc__.strip())
         return
     cmd, args = argv[0], argv[1:]
+    held = lease = None
 
     def effect():
-        return resolve_for_effect(args[0], cmd, args[1] if cmd == "advance" else None)
+        job = resolve_for_effect(args[0], cmd, args[1] if cmd == "advance" else None)
+        if lease is not None:
+            lease.require_job(job, command=cmd)
+        return job
 
     try:
-        if cmd not in {"queue", "create", "summary", "state-setup"} and args:
+        # The first argument of these three is an approval file, not a job.
+        if cmd not in {"queue", "create", "summary", "state-setup", "controller-claim", "controller-takeover",
+                       "clear-pause"} and args:
             subject = args[0]
             require_unprotected_effect(REPO, issue=int(subject) if subject.isdigit() else None,
                                        job_id=None if subject.isdigit() else subject)
+        if cmd in {"state-setup", "summary", "runner-inputs"}:
+            # They run no controller check, so nothing else keeps the session from the git and gh they start.
+            for name in ("FACTORY_CONTROLLER", "FACTORY_CONTROLLER_COMMAND"):
+                os.environ.pop(name, None)
+        elif cmd not in {"controller-init", "controller-status", "controller-claim", "controller-check",
+                         "controller-takeover", "controller-release", "clear-pause"}:  # each checks for itself
+            from contextlib import ExitStack
+            from _nominated_runner import controller_command
+
+            held = ExitStack()  # D-05: held for the whole command
+            lease = held.enter_context(controller_command(REPO, command=cmd, environment=os.environ,
+                                                          verify_origin=True))
         if cmd == "queue" and not args:
             cmd_queue()
         elif cmd == "create" and len(args) == 1 and args[0].isdigit():
@@ -2107,12 +3175,38 @@ def main(argv):
             cmd_summary(args)
         elif cmd == "state-setup" and len(args) in (2, 4) and args[0].isdigit() and args[2:3] in ([], ["--reset"]):
             cmd_state_setup(int(args[0]), args[1], approval=args[3] if len(args) == 4 else None)
+        elif cmd == "controller-init" and not args:
+            cmd_controller_init()
+        elif cmd == "controller-status" and not args:
+            cmd_controller_status()
+        elif cmd == "controller-claim" and len(args) <= 1:
+            cmd_controller_claim(*args)
+        elif cmd == "controller-check" and len(args) in (0, 2):
+            cmd_controller_check(*args)
+        elif cmd == "controller-release" and not args:
+            cmd_controller_release()
+        elif cmd == "controller-takeover" and len(args) <= 2:
+            cmd_controller_takeover(*args)
+        elif cmd == "reconcile" and len(args) == 1:
+            job = resolve(args[0])
+            require_unprotected_effect(REPO, job_id=job["id"], issue=job["issue"])
+            lease.require_job(job, command=cmd)
+            cmd_reconcile(job)
+        elif cmd == "clear-pause" and len(args) == 1:
+            cmd_clear_pause(args[0])
+        elif cmd == "abandon" and len(args) == 2:
+            cmd_abandon(*args)
+        elif cmd == "allow-new" and len(args) == 2:
+            cmd_allow_new(*args)
         else:
             die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
     except (Refused, ValueError, ValidationError) as e:
         die(str(e))
     except OSError:
         die("local job state is unavailable; inspect before retrying")
+    finally:
+        if held is not None:
+            held.close()
 
 
 if __name__ == "__main__":

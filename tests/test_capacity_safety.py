@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import controller_fixtures
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -156,6 +157,8 @@ class CapacitySafetyTests(unittest.TestCase):
     def test_main_catches_creation_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
             self.ns["FACTORY"] = Path(directory)
+            self.ns["REPO"] = controller_fixtures.github_origin(Path(directory) / "checkout", "example/project")
+            controller_fixtures.hold_controller(self, checkout=self.ns["REPO"], repository="example/project")
             (Path(directory) / ".creation.lock").symlink_to(Path(directory) / "missing")
             self.ns["cmd_queue"] = self.ns["acquire_creation_lock"]
             messages = []

@@ -4,17 +4,17 @@ milestone: v0.4
 milestone_name: Single-Host Intake and Controller Safety
 current_phase: 11
 current_phase_name: Single-Host Controller Safety and Operator Exits
-status: planning
-stopped_at: Phase 10 complete, ready to plan Phase 11
-last_updated: "2026-12-30T07:28:53.035Z"
-last_activity: 2026-12-30
-last_activity_desc: Phase 10 complete, transitioned to Phase 11
-state_head: 814535f9ac72fba61d6c3b3e9e9c48598b24dc09
+status: verifying
+stopped_at: Phase 11 executed offline, not verified; three limits accepted
+last_updated: "2026-12-31T07:00:00.000Z"
+last_activity: 2026-12-31
+last_activity_desc: Phase 11 plans executed; verification gaps_found, limits accepted
+state_head: 1eeffa6
 progress:
   total_phases: 4
   completed_phases: 1
-  total_plans: 4
-  completed_plans: 4
+  total_plans: 13
+  completed_plans: 13
   percent: 25
 ---
 
@@ -25,17 +25,21 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-30)
 
 **Core value:** A maintainer can nominate a well-scoped issue and see it carried through implementation, verification, review, and an accurately reported merge outcome.
-**Current focus:** v0.4: single-host intake and controller safety on the path that runs (maintainer scope confirmation, 2026-12-30: option "A"). The Phase 10 Gate A is open (below); no Gate B is open.
+**Current focus:** Phase 11 — Single-Host Controller Safety and Operator Exits (v0.4: single-host intake and controller safety on the path that runs; maintainer scope confirmation, 2026-12-30: option "A"). The Phase 11 Gate A is open (below); no Gate B is open.
 
 v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 and HOST-02 were carried forward as unmet. Open items are in `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md` (O-24 is rated a blocker before production use). `.planning/phases/` is kept in place, not archived.
 
 ## Current Position
 
-Phase: 11 — Single-Host Controller Safety and Operator Exits
-Plan: Not started
-Status: Ready to plan. v0.4 roadmap approved on 2026-12-30 (a receipt of the decision, not proof of identity). The Phase 10 Gate A below is used; no gate is open for Phase 11 and no Gate B is open. Nothing pushed.
-Last activity: 2026-12-30 — Phase 10 complete offline. Full suite 942 tests OK, no skips, temporary HOME. Lock check under the real HOME: PASS (approved once). Security check: 23 of 23 threats closed. Verification passed, 45/45 with one override. Maintainer decision "fix_two_and_close" (two fixes made, barrier crash limit and witness-on-load accepted); the fixes commit `814535f` had no independent code review. HOST-06 is NOT accepted: only nomination admission and the runner re-check stop until Phase 11.
-Next action: plan Phase 11 (`/gsd-plan-phase 11`, after its context is gathered). Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from this code refuse until that is approved; the branch is not pushed.
+Phase: 11 (Single-Host Controller Safety and Operator Exits) — EXECUTED OFFLINE, NOT VERIFIED
+Plan: 9 of 9 executed
+Status: Verification returned `gaps_found`; three limits accepted, one gap fixed and not re-verified (record below). No requirement is accepted.
+Last activity: 2026-12-31 — Phase 11 executed, reviewed and verified
+Next action: maintainer decision on pushing `jasonpanggit-phase-11-execution` (local, not pushed; Gate A does not cover it). CI may time out: the suite took 1135 to 1216 s on macOS and `offline-tests.yml` allows 1200 s. Separately pending: `state-setup` has not been run against the real HOME; every state-changing run of this code refuses until that is approved.
+
+Addition 2026-12-30, later: the maintainer chose to fix the four remaining findings and check only those. Fixed in `9478970`; the targeted check returned REVISE (one resolved; two partly open: the older unwired clear path and lock failure in a report, and a worktree without `.git`; one wording error). Those three were then edited in plan text and **not independently checked**.
+
+Addition 2026-12-30: a Rubber Duck frontier review of the plans returned REVISE (7 blocking findings). The plans were revised (`78f9f3f`) and re-checked once: **REVISE**. Takeover race, barrier conversion and the token statement are resolved. Still open and blocking: (1) a clear can remove the shared pause while a failure report is still pausing jobs; (2) the target check looks at the checkout, not at the job worktree that writes are made from. Also open, not blocking: init, claim and takeover can create the account lock file in a HOME without state; an interrupted state reset can lose its reason.
 
 
 ## Phase 10 push and draft PR (authorized 2026-12-30 by the maintainer)
@@ -49,6 +53,81 @@ Maintainer decision: "push_draft_pr" ("Approve: push and open a draft PR, then c
 Result: draft PR #4 opened. CI `offline-tests` on head `2b66cf4` (run 52703723155, `ubuntu-latest`, Python 3.14): `Ran 942 tests`, `OK`. This is CI test evidence, not a proof of lock semantics on Linux; Python 3.10 is still NOT RUN.
 
 Maintainer decision 2026-12-30, later: "merge" ("Approve: merge after CI passes"). Permitted: marking PR #4 ready and merging it into `master` once CI passes on its latest head. Not permitted: `state-setup` against the real HOME, live runs, Phase 11 implementation. Commit `814535f` had no independent code review; the maintainer was told this.
+
+Addition 2026-12-30 (read with `gh pr view 4` and `gh run list` in the Phase 11 context session): PR #4 is **merged** into `master` as `11525ae` at 07:46:51Z. CI `Offline tests` run 52705030900 on its final head `51ea8b4` concluded `success` before the merge. This supersedes "Nothing pushed" and "the branch is not pushed" under Current Position.
+
+## Phase 11 context (authorized 2026-12-30 by the maintainer)
+
+Maintainer decision: "Approve: start Phase 11 context in a new session". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** planning records and local commits for Phase 11 context.
+
+**Not permitted:** product code; push; merge; live runs. No Gate A or Gate B is open for Phase 11. `state-setup` against the real HOME still needs its own approval.
+
+Addition 2026-12-30: context gathered. The maintainer's answers in forms are D-01 to D-15 in `phases/11-single-host-controller-safety-and-operator-exits/11-CONTEXT.md`. They include two permitted existing-test changes for the plan (D-10, D-11); nothing changes before Gate A. The "Nothing pushed" wording under Current Position is superseded by the PR #4 addition above; the Phase 11 context commits are local only.
+
+## Phase 11 planning (authorized 2026-12-30 by the maintainer)
+
+Maintainer decision: "plan" ("Approve: plan Phase 11"). This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** research, plans, an independent plan check and local commits of planning records.
+
+**Not permitted:** product code; push; merge; live runs; `state-setup` against the real HOME. This is NOT Gate A, which is asked after plan review with the exact existing-test edits.
+
+Maintainer decision 2026-12-30, after research: "both" ("Approve both changes"): the plan may change the two existing assertions recorded as D-16 and D-17 in `11-CONTEXT.md`. No code or test changes before Gate A.
+
+## Phase 11 merge (authorized 2026-12-31 by the maintainer)
+
+Maintainer decisions: "review_then_merge" ("Recommended: review the two fixes, then merge if nothing blocks and CI passes"), then, told that the re-check returned REVISE and that the last one-line fix (`14d6e92`) had no independent check, "push_and_merge" ("Recommended: push, then merge once CI passes"). These are receipts of the operator's decisions, not proof of identity.
+
+**Permitted:** pushing the branch, marking PR #7 ready and merging it into `master` once CI passes on its latest head; one CI re-run if the same browser timeout recurs.
+
+**Not permitted:** any use of the real HOME, including `state-setup`; live factory runs; factory model calls.
+
+Suite at `14d6e92`, macOS arm64, Python 3.14.7, temporary HOME: 1185 tests OK, 0 real-home fallbacks, 1234 s; edit gate 14 of 14. Python 3.10 NOT RUN. The merge does not accept any requirement.
+
+## Phase 11 push and draft PR (authorized 2026-12-31 by the maintainer)
+
+Maintainer decision: "push_draft_pr" ("Approve: raise the CI limit, push, open a draft PR and check CI"). This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** raising the `offline-tests` job limit from 20 to 30 minutes, pushing `jasonpanggit-phase-11-execution`, opening a draft pull request against `master` and reading its CI result.
+
+**Not permitted:** merging; any use of the real HOME; live factory runs; factory model calls.
+
+Result: draft PR #7 opened. CI `Offline tests` run 52919602076 on head `a3cb5a5` (`ubuntu-latest`, Python 3.14): `Ran 1183 tests in 609.756s`, `OK`, concluded `success`. This is CI test evidence, not a proof of lock semantics on Linux; Python 3.10 is still NOT RUN. The run fitted the old 20-minute limit. This supersedes "local, not pushed" under Current Position.
+
+Correction 2026-12-31, later: CI run 52928872138 on the next head `b9c4696` (only `STATE.md` changed) concluded `failure`: `Ran 1183 tests in 641.110s`, `FAILED (failures=1)`: `test_dashboard_proof...test_ordinary_checkpoint_renders_only_its_exact_outcome`, reason `browser-timeout`. The module passed locally (14 tests). Inference, not proven: an intermittent headless-Chrome timeout.
+
+## Phase 11 execution (2026-12-31)
+
+
+Plans 11-01 to 11-09 executed offline under the Gate A below, on branch `jasonpanggit-phase-11-execution`, local commits only. At `1eeffa6`, macOS arm64, Python 3.14.7, temporary HOME: `tests/real_home_guard.py` ran 1183 tests, OK, 0 real-home fallbacks, 1135 s; `11-test-edit-gate.py` ok, 14 of 14 files. Linux, Python 3.10, CI and real GitHub: NOT RUN. Review: `phases/11-single-host-controller-safety-and-operator-exits/11-REVIEW.md` (re-check REVISE). Verification: `11-VERIFICATION.md`, `gaps_found`. The fixes `daf5202` and `1eeffa6` have no independent review.
+
+Maintainer decision 2026-12-31, answered on a form: "accept_limits" ("Recommended: accept items 1, 2 and 3 as named limits"). This is a receipt of the operator's decision, not proof of identity. Accepted: (1) the second of two jobs with the same id and different issues cannot be abandoned; (2) a reset does not carry a retired record it cannot read; (3) rerunning `job merge` after an interrupted escalation can post a second comment. **Not permitted by it:** push, PR, merge, real-HOME use; no requirement is ticked. OPER-02 is not accepted before Phase 12.
+
+Before that answer the maintainer was once unavailable to a form; the orchestrator then applied its recommended option (fix review findings 1, 2 and 4, record the rest).
+
+## Gate A — Phase 11 (granted 2026-12-30 by the maintainer)
+
+Maintainer decision: "grant_new_session" ("Approve: grant Gate A and execute in a new session"), answered on a form that listed the items below. This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** running plans 11-01 to 11-09 offline, on a branch based on `jasonpanggit-phase-11-discuss-context`: code, documentation, tests and local commits.
+
+**Not permitted:** push; PR; merge; model calls by the factory; GitHub or sandbox use; `state-setup`, a reset or the lock check against the real HOME. This is NOT Gate B.
+
+**Existing-test edits approved, exactly as written in the plans, and no others:**
+- 11-02: D-16, `tests/test_safety_defects.py`, one takeover caller (`job`, `cmd_controller_takeover`).
+- 11-04: D-11, `tests/test_retry_budget.py`, `job` is the one consumer of `_retry_budget`.
+- 11-06 (exact list; applied by 11-06 and 11-07, and 11-08 where the plans say so): D-10 setup-only steps in `test_factory`, `test_capacity_safety`, `test_disposition_integration_offline`, `test_nominated_integration`, `test_nominated_runner`, `test_nominated_grant`, `test_nomination_run`, `test_nomination_tracer`, `test_nomination_queue`, `test_nomination_store` and `test_controller_claim`, with the new helper `tests/controller_fixtures.py`; **including the D-10 extension** (`git init`, a GitHub-style origin with an `insteadOf` rewrite to a local repository, and repointing `REPO` in one capacity test).
+- 11-08: D-17, `tests/test_safety_state.py`, a run without a nomination and without safety state expects a refusal.
+
+**Exceptions to requirements and ROADMAP criteria accepted:** nomination preflight, including the model probe, with a lost ledger; `verify-*` steps with no safety state and not blocked by a pause; ordinary agent launches and the orchestrator's and builder's own GitHub writes controlled by instruction only; the session token in the session transcript and command lines; unverifiable takeover and abandon statements.
+
+**Behaviour changes accepted:** jobs older than the safety state can only be abandoned; a merge with an unknown outcome blocks the job instead of moving it to needs-human; a missing or non-GitHub origin, or an SSH host alias, is refused; a lost token needs an approved takeover.
+
+**Proposals Q4 to Q12 are confirmed** as the plans implement them ("confirm at plan review" markers are satisfied by this record). The limits listed in `11-09-PLAN.md` stand as stated there.
+
+**Told to the maintainer with the question:** the targeted frontier check returned REVISE, and the last edit after it (`3f33140`) was not independently checked. The code review in 11-09 is still required.
 
 ## Gate A — Phase 10 (granted 2026-12-30 by the maintainer)
 
@@ -396,11 +475,11 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 ## Session Continuity
 
-Last offline verification: 2026-12-30 (Phase 10, 942 tests OK)
-Last session: 2026-12-30T04:09:12.484Z
-Stopped at: Phase 10 complete, ready to plan Phase 11
-Evidence: [Phase 10 verification](phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md)
-Resume file: .planning/phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md
+Last offline verification: 2026-12-31 (Phase 11 at `1eeffa6`, 1183 tests OK; phase verification `gaps_found`)
+Last session: 2026-12-31
+Stopped at: Phase 11 executed offline, not verified; three limits accepted
+Evidence: [Phase 11 verification](phases/11-single-host-controller-safety-and-operator-exits/11-VERIFICATION.md)
+Resume file: .planning/phases/11-single-host-controller-safety-and-operator-exits/11-VERIFICATION.md
 
 The frontier plan review flagged GSD's default commit behavior and a
 confirmation-before-presentation ordering risk. The maintainer's

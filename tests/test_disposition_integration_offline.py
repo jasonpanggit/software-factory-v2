@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 import stat
 from unittest.mock import Mock, patch
+import controller_fixtures
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -439,6 +440,8 @@ class RealCreationProbe(unittest.TestCase):
         self.addCleanup(self.close_locks)
         self.issue = {"number": 2, "title": "New", "body": "Fabricated",
                       "url": "https://example.invalid/issues/2"}
+        controller_fixtures.github_origin(self.root, "example/project")
+        controller_fixtures.hold_controller(self, checkout=self.root, repository="example/project")
 
     def close_locks(self):
         for handle in self.ns["_locks"].values():
@@ -788,6 +791,7 @@ class RealGrantProbe(unittest.TestCase):
             "poll": {"reads": 1, "seconds": 1, "interval": 1},
             "source_paths": ["fixture/arithmetic.py", "fixture/test_arithmetic.py"],
         }
+        controller_fixtures.hold_controller(self, checkout=self.checkout, repository=SANDBOX)
 
     @staticmethod
     def write_private(path, value):
