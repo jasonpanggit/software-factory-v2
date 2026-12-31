@@ -1,0 +1,279 @@
+"""Offline fixtures for the Phase 12 intake tests. Fakes and fabricated values only.
+
+A temporary checkout whose origin is rewritten to a local bare repository, a temporary HOME held by a session
+(`controller_fixtures.hold_controller`), an owner-only allowlist outside the checkout and a fake `gh` that serves
+reads from one JSON file. Every command under test is the checkout's real `job`, run as a subprocess.
+
+`activate` writes the activation witness, the store header and the version 2 existence record. It is the only way
+to activate until plan 12-11 adds the production writer; no product code writes these.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+import controller_fixtures  # first: it puts factory/bin on sys.path
+from _nomination_store import Limits, NominationStore
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "factory" / "bin"
+REPOSITORY = "example/project"
+REPOSITORY_ID = 9001
+ISSUE = 7
+AUTHOR_ID = 7001
+LOGIN = "maintainer"
+STATE_DIRECTORY = ".factory-safety-state"
+RECORD_NAME = ".software-factory-record.json"
+WITNESS_NAME = ".software-factory-activation.json"
+LIMITS = {"window_seconds": 604800, "skew_margin_seconds": 300, "retention_seconds": 2592000,
+          "tombstone_ceiling": 1000, "resume_headroom": 100, "audit_retention": 200, "concurrency": 1}
+
+# Serves GET reads of one JSON state file. Anything else is logged to writes.log and fails. `mutations` change the
+# state after a request whose endpoint ends with `after` has been answered.
+FAKE_GH = r"""#!@PYTHON@
+import json, re, sys
+from pathlib import Path
+HERE = Path(@TOOLS@)
+args = sys.argv[1:]
+path = HERE / "gh.json"
+state = json.loads(path.read_text())
+with (HERE / "gh.log").open("a") as log:
+    log.write(json.dumps(args) + "\n")
+
+
+def fail(text="gh: Not Found (HTTP 404)"):
+    sys.stderr.write(text + "\n")
+    sys.exit(1)
+
+
+if args[:2] == ["issue", "list"]:
+    print("[]")
+    sys.exit(0)
+if args[:5] != ["api", "--hostname", "github.com", "--method", "GET"] or len(args) != 6:
+    with (HERE / "writes.log").open("a") as log:
+        log.write(json.dumps(args) + "\n")
+    fail("unexpected gh call")
+endpoint = args[5]
+prefix = "repos/" + state["repository"]
+
+
+def answer(value):
+    print(json.dumps(value))
+
+
+def issue_url(number):
+    return "https://api.github.com/" + prefix + "/issues/" + number
+
+
+if endpoint == prefix:
+    answer({"id": state["repository_id"], "full_name": state["repository"]})
+elif match := re.fullmatch(prefix + r"/issues/comments/([0-9]+)", endpoint):
+    wanted = int(match[1])
+    found = [(number, item) for number, items in state["comments"].items() for item in items
+             if item.get("id") == wanted]
+    if not found or wanted in state["gone"]:
+        fail()
+    answer({**found[0][1], "issue_url": issue_url(found[0][0])})
+elif match := re.fullmatch(prefix + r"/issues/([0-9]+)", endpoint):
+    number = match[1]
+    answer({**state["issues"][number], "number": int(number),
+            "comments": state["counts"].get(number, len(state["comments"].get(number, [])))})
+elif match := re.fullmatch(prefix + r"/issues/([0-9]+)/comments\?per_page=50&page=([0-9]+)", endpoint):
+    items, page = state["comments"].get(match[1], []), int(match[2])
+    answer(state["page_answer"] if "page_answer" in state else items[(page - 1) * 50:page * 50])
+elif match := re.fullmatch(prefix + r"/collaborators/([^/]+)/permission", endpoint):
+    person = state["people"].get(match[1])
+    if person is None or person["role"] is None:
+        fail("gh: Server Error (HTTP 500)")
+    answer({"user": {"id": person["id"], "login": match[1]}, "role_name": person["role"]})
+else:
+    fail()
+for mutation in list(state["mutations"]):
+    if endpoint.endswith(mutation["after"]):
+        items = state["comments"][mutation["issue"]]
+        items[:] = [item for item in items if item["id"] not in mutation["delete"]] + mutation["append"]
+        state["mutations"].remove(mutation)
+        path.write_text(json.dumps(state))
+"""
+
+
+def timestamp(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def comment(comment_id, *, created, body="/factory run", updated=None, author_id=AUTHOR_ID, login=LOGIN):
+    """One issue comment as the fake GitHub holds it."""
+    return {"id": comment_id, "user": {"id": author_id, "login": login}, "body": body,
+            "created_at": timestamp(created), "updated_at": timestamp(created if updated is None else updated)}
+
+
+def signed(body):
+    """`body` with the digest of the existence record and of the activation witness."""
+    return {**body, "digest": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()}
+
+
+def write_owner(path, value):
+    """Write `value` (JSON, or text as it is) to an owner-only file."""
+    path = Path(path)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(value if isinstance(value, str) else json.dumps(value, sort_keys=True) + "\n")
+    path.chmod(0o600)
+
+
+def store_for(home, checkout, *, now=None):
+    """A store over the account's nominations directory, for reading and for fixture records."""
+    return NominationStore(Path(home) / STATE_DIRECTORY / "nominations", Limits(**LIMITS),
+                           lambda: int(time.time()) if now is None else now,
+                           Path(checkout) / "factory" / ".creation.lock", Path(checkout) / "factory" / "jobs")
+
+
+def activate(home, *, checkout, repository, repository_id, allowlist, now):
+    """Activate the safety state already set up in the temporary `home`, as of `now`."""
+    home = Path(home).resolve()
+    if not home.is_relative_to(Path(tempfile.gettempdir()).resolve()):
+        raise AssertionError("a test never activates a HOME outside the temporary directory")
+    record = json.loads((home / RECORD_NAME).read_text())
+    store_for(home, checkout, now=now).stamp_genesis(record["genesis_id"])
+    write_owner(home / WITNESS_NAME, signed({
+        "version": 1, "genesis_id": record["genesis_id"], "repository_id": repository_id,
+        "repository": repository, "activated_at": now, "allowlist": str(allowlist)}))
+    body = {key: value for key, value in record.items() if key != "digest"}
+    write_owner(home / RECORD_NAME, signed({**body, "version": 2, "activated_at": now}))
+
+
+class IntakeCase(unittest.TestCase):
+    """A temporary checkout and HOME whose session holds the target. Nothing is activated until `activate`."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="factory-intake-")
+        self.addCleanup(temporary.cleanup)
+        self.tools = Path(temporary.name).resolve()
+        self.home, self.root, self.bare = self.tools / "home", self.tools / "checkout", self.tools / "origin.git"
+        self.home.mkdir()
+        fakes = self.tools / "fakes"
+        fakes.mkdir()
+        (fakes / "gh").write_text(FAKE_GH.replace("@PYTHON@", sys.executable)
+                                  .replace("@TOOLS@", repr(str(self.tools))))
+        # No intake command launches a model: a launch would be recorded and would fail.
+        (fakes / "copilot").write_text(f'#!/bin/sh\necho "$*" >> "{self.tools}/writes.log"\nexit 1\n')
+        for name in ("gh", "copilot"):
+            (fakes / name).chmod(0o700)
+        environment = patch.dict(os.environ, {
+            "HOME": str(self.home), "PATH": f"{fakes}{os.pathsep}{os.environ['PATH']}",
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+            "COPILOT_HOME": str(self.tools / "copilot-home"), "TMPDIR": tempfile.gettempdir()}, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.now = int(time.time())
+        self.activated_at = self.now - 3600
+        self.allowlist = self.tools / "allowlist.json"
+        write_owner(self.allowlist, {"version": 1, "users": [AUTHOR_ID]})
+        self.put_gh({"repository": REPOSITORY, "repository_id": REPOSITORY_ID,
+                     "issues": {str(ISSUE): {"title": "Add a number", "body": "An offline fixture."}},
+                     "comments": {str(ISSUE): []}, "counts": {}, "gone": [], "mutations": [],
+                     "people": {LOGIN: {"id": AUTHOR_ID, "role": "write"}}})
+        self.make_checkout()
+        self.jobs = self.root / "factory" / "jobs"
+        self.state = self.home / STATE_DIRECTORY
+        controller_fixtures.hold_controller(self, checkout=self.root, repository=REPOSITORY,
+                                            repository_id=REPOSITORY_ID, home=self.home)
+
+    def make_checkout(self):
+        shutil.copytree(BIN, self.root / "factory" / "bin", ignore=shutil.ignore_patterns("__pycache__"))
+        for name in ("config.json", "checks.sh", "dashboard.html"):
+            shutil.copy2(ROOT / "factory" / name, self.root / "factory" / name)
+        for name in ("agents", "skills"):
+            shutil.copytree(ROOT / ".github" / name, self.root / ".github" / name)
+        (self.root / ".gitignore").write_text(
+            "/factory/jobs/\n/factory/.creation.lock\n/.worktrees/\n__pycache__/\n")
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Factory Test")
+        self.git("config", "user.email", "factory-test@example.invalid")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Baseline")
+        self.git("init", "-q", "--bare", "-b", "main", str(self.bare))
+        controller_fixtures.github_origin(self.root, REPOSITORY, push_url=self.bare)
+        self.git("push", "-qu", "origin", "main")
+
+    def git(self, *args):
+        result = subprocess.run(["git", *args], cwd=self.root, capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise AssertionError(f"git {args[0]} failed: {result.stderr}")
+        return result.stdout.strip()
+
+    def activate(self, now=None):
+        self.activated_at = self.activated_at if now is None else now
+        activate(self.home, checkout=self.root, repository=REPOSITORY, repository_id=REPOSITORY_ID,
+                 allowlist=self.allowlist, now=self.activated_at)
+
+    # ---- the fake GitHub ----------------------------------------------------
+
+    def put_gh(self, state):
+        (self.tools / "gh.json").write_text(json.dumps(state))
+
+    def gh_state(self):
+        return json.loads((self.tools / "gh.json").read_text())
+
+    def set_gh(self, **values):
+        self.put_gh({**self.gh_state(), **values})
+
+    def comments(self, *items):
+        """Replace the comments of the issue."""
+        self.set_gh(comments={str(ISSUE): list(items)})
+
+    def comment(self, comment_id, *, age=60, **fields):
+        return comment(comment_id, created=fields.pop("created", self.now - age), **fields)
+
+    def gh_calls(self):
+        log = self.tools / "gh.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def assert_no_write(self):
+        log = self.tools / "writes.log"
+        self.assertEqual(log.read_text() if log.exists() else "", "")
+
+    # ---- running the checkout's real job ------------------------------------
+
+    def job(self, *args):
+        return subprocess.run([sys.executable, "-B", str(self.root / "factory" / "bin" / "job"), *map(str, args)],
+                              cwd=self.root, capture_output=True, text=True, check=False, timeout=120,
+                              stdin=subprocess.DEVNULL)
+
+    def ok(self, *args):
+        result = self.job(*args)
+        self.assertEqual(result.returncode, 0, f"{args}: {result.stdout}{result.stderr}")
+        return result.stdout
+
+    def refused(self, text, *args):
+        result = self.job(*args)
+        self.assertNotEqual(result.returncode, 0, f"{args}: {result.stdout}")
+        self.assertIn(text, result.stderr, args)
+        self.assertNotIn("Traceback", result.stderr, args)
+        return result.stderr
+
+    # ---- what the account holds ---------------------------------------------
+
+    def store(self):
+        return store_for(self.home, self.root)
+
+    def records(self):
+        """comment id -> disposition of every stored entry."""
+        if not (self.state / "nominations").is_dir():
+            return {}
+        return {record["comment_id"]: record["disposition"] for record in self.store().entries().values()}
+
+    def audit(self):
+        """The categories of the audit records, oldest first."""
+        path = self.state / "nominations" / "audit.json"
+        return [item["category"] for item in json.loads(path.read_text())["records"]] if path.exists() else []
