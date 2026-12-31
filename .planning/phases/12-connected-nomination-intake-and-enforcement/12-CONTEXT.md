@@ -1,7 +1,7 @@
 # Phase 12: Connected Nomination Intake and Enforcement - Context
 
 **Gathered:** 2026-12-31
-**Status:** Gathered, with four points open (Q-1 to Q-4). Settle them before planning. No Gate A or Gate B is open.
+**Status:** Ready for planning. Q-1 to Q-4 were settled later the same day (D-15 to D-18). No Gate A or Gate B is open.
 
 <domain>
 ## Phase Boundary
@@ -81,6 +81,66 @@ Each "proposed" line is the agent's suggestion only. Ask in a form before planni
   intake does not hold, recorded under the D-02 limit.
 - **Q-4: finishing a job when `auto_merge` is false (the default).** An admitted job merged by hand never becomes
   terminal (O-22), so abandon is its only exit today. No proposal; settle with D-03.
+
+### Decided 2026-12-31, later (delegated) — supersedes "Open" above
+Maintainer instruction: "recommend and use rubber-duck review agent to review to decide for me". The agent drafted
+recommendations; an independent rubber-duck agent returned CHANGE on all four; its rules are adopted below. These
+are delegated design decisions: not Gate A, not approval of any test edit, not live authority. No test was run.
+
+- **D-15 (Q-1, activation and the grant runner):**
+  - Phase 12 has one explicit, account-wide activation, under an exclusive controller fence, with a durable
+    activation witness and store genesis. All affected commands switch together.
+  - Before activation the Phase 12 path is inactive and its safety criteria are unmet; behavior is as today. It is
+    not a protected mode, and tests that never activate are no evidence that the activated path is safe.
+  - After activation, missing, partial or unreadable activation state refuses and never falls back.
+  - Comments created at or before the activation cutoff, including the skew margin, are refused.
+  - After activation, `nominate` and every protected step of a nomination-bound grant refuse, including grants
+    bound earlier. The new path keeps an equivalent admission and action binding without reopening that runner.
+  - Ordinary grants then cannot create or advance an unmarked nominated-pipeline job, so **the sandbox grant
+    runner can no longer create jobs**. Label runs keep the D-02 limit.
+- **D-16 (Q-2, receiving comments):**
+  - `/factory single <n>` reads only that issue's comments, with complete, bounded pagination; an incomplete or
+    ambiguous read refuses. No repository scan.
+  - Candidates are processed by creation time, then comment ID. The listing is only a pointer: each comment is
+    re-fetched and validated (exact, unedited, author, issue, current eligibility).
+  - Authorized dispositions are recorded atomically. Invalid, unauthorized, stale and uncertain requests get a
+    bounded audit rejection and no tombstone.
+  - Durable, skew-aware cutoffs apply for activation, the previous job's confirmed end or abandonment, a rejected
+    form and the current pause. A comment before, or ambiguous against, the relevant cutoff never starts or
+    resumes work. An otherwise authorized in-window obsolete or duplicate request is consumed as
+    `IGNORED_DUPLICATE`.
+  - A fresh eligible comment on a paused job takes the resume path, outside the queue and with no new slot.
+  - Queue order is durable receipt order. O-08 is fixed so an arrival cannot overtake a queued entry.
+- **D-17 (Q-3, work without a comment, after activation):**
+  - `job create --nominated` and the grant runner's non-comment create refuse unless they enter the connected,
+    durable admission path.
+  - `job retry` cannot create a second nomination-bound attempt: abandon and nominate again.
+  - Existing unmarked nominated-pipeline jobs get no further model launch or mutation (including candidate,
+    sandbox injection, runner check, publish and merge). Read-only inspection, outcome reconciliation and approved
+    abandon remain. No marker is manufactured for them.
+  - Marked jobs can still recover under D-12.
+- **D-18 (Q-4, finishing a job):**
+  - After an exact-head `APPROVE` with `auto_merge` true, the factory writes the bound merge approval and runs
+    `merge-nominated`; the per-job form must then say explicitly that it authorizes unattended ready and merge.
+  - With `auto_merge` false, a second form shows the PR, exact head, checks, review and decision; only approval
+    runs `merge-nominated`. Evidence and nomination authority are re-checked before each effect.
+  - Rejecting that form leaves the job held and offers abandon. It neither merges nor abandons by itself.
+  - `ESCALATE` never authorizes a merge: the job is held for the operator or abandoned.
+  - A held job keeps its slot, so at concurrency 1 queued work waits.
+  - A PR merged by hand stays merged; abandon closes the job and does not record a factory merge.
+
+**Correction to D-11 (2026-12-31):** an unmarked job is not necessarily a label job; the grant runner also creates
+nominated-pipeline jobs without the marker. D-11 applies to any finished unmarked job.
+
+**For the plan to close or bound, and show at plan review:**
+- Older code in another checkout does not know about activation, and a new controller claim there re-pins its own
+  code. This limits "from any checkout" (INTAKE-03, SAFE-01, SAFE-02). Agent's unverified idea: activation raises
+  the existence record's `version`, which Phase 10 and 11 code reads as unreadable and stops on; code older than
+  Phase 10 would still not. If the plan can only narrow a requirement, ask the maintainer.
+- Until activation, none of the Phase 12 protections apply. Requiring them without activation would need approval
+  to change existing tests (at least `tests/test_nomination_run.py` and `tests/test_factory.py`; full set unknown).
+- A job held for a merge decision or after `ESCALATE` has no reason in the D-09 set, and a started admitted job
+  cannot move to `needs-human`. DASH-04 must not show it as running.
 
 ### the agent's Discretion
 - Store limits (retention, tombstone ceiling and headroom, audit retention) and queue-pass bounds: declare them in

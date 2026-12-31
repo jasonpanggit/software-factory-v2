@@ -51,6 +51,18 @@
 
 Q-2 to Q-4 in `12-CONTEXT.md` were not asked.
 
+## Delegated decisions, 2026-12-31, later
+
+Maintainer: "recommend and use rubber-duck review agent to review to decide for me". This supersedes the
+"Unanswered" table above.
+
+| Point | Agent's draft | Review verdict and what changed | Result |
+|-------|---------------|---------------------------------|--------|
+| Q-1 | Grant runner refuses comment grants once the intake is initialised | CHANGE: one account-wide activation with cutoff and witness; also refuse unmarked nominated jobs from ordinary grants | D-15 |
+| Q-2 | Name the issue; read its comments; later ones become duplicates | CHANGE: only authorized ones are consumed, the rest are audit rejections; complete pagination; cutoffs | D-16 |
+| Q-3 | `create --nominated` without a comment refuses once initialised | CHANGE: also the grant runner's create; no nomination-bound retry; list of allowed operations | D-17 |
+| Q-4 | Factory writes the merge approval, or asks in a second form | CHANGE: explicit unattended authorization when `auto_merge` is true; held jobs keep the slot; `ESCALATE` never merges | D-18 |
+
 ## the agent's Discretion
 
 Store limits and queue bounds; names and formats; how the session builds the admission; the O-08 fix.
