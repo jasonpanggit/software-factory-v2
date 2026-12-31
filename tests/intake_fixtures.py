@@ -99,8 +99,12 @@ else:
     fail()
 for mutation in list(state["mutations"]):
     if endpoint.endswith(mutation["after"]):
-        items = state["comments"][mutation["issue"]]
-        items[:] = [item for item in items if item["id"] not in mutation["delete"]] + mutation["append"]
+        if "write" in mutation:  # a file that appears while the command runs
+            Path(mutation["write"]).write_text("{}")
+            Path(mutation["write"]).chmod(0o600)
+        else:
+            items = state["comments"][mutation["issue"]]
+            items[:] = [item for item in items if item["id"] not in mutation["delete"]] + mutation["append"]
         state["mutations"].remove(mutation)
         path.write_text(json.dumps(state))
 """
