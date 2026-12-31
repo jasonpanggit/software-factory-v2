@@ -1664,7 +1664,9 @@ def cmd_queue():
     blocked = {}  # jobs that get their own row and are not advanced
     for j in jobs.values():
         writes = j.get("writes", [])
-        if j.get("stage") == "abandoned" or j["id"] in held_back:
+        # An approval allows a new job; it never brings back a retired one whose abandon was not finished here.
+        unfinished_retired = j["id"] in retired and retired[j["id"]]["issue"] == j["issue"]
+        if j.get("stage") == "abandoned" or j["id"] in held_back or unfinished_retired:
             blocked[j["id"]] = ("skip", abandoned)
         elif j.get("stage") in TERMINAL:
             continue

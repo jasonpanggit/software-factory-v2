@@ -66,6 +66,19 @@ paths inspected.
 Python 3.14.7: 1183 tests, OK, 0 real-home fallbacks, 1187 s. `11-test-edit-gate.py`: ok, 14 of 14 files.
 Linux, Python 3.10 and CI: NOT RUN. The CI job limit is 20 minutes (1200 s), so CI may time out.
 
+## Third pass, 2026-12-31: review of `daf5202` and `1eeffa6`
+
+Maintainer form answer `review_then_merge`. A fresh independent agent reviewed the two fixes that had no review:
+**REVISE**, two findings rated blocking.
+
+| Finding | Fix | Re-check | Now |
+|---|---|---|---|
+| `allow-new` after an interrupted abandon let `queue` move the job on | `b79ad13`: `allow-new` refuses until the abandon is finished | partly: an approval given from another checkout still reached `queue` | `queue` skips an unfinished retired job, approved or not (one test). **Not independently checked** |
+| A merge read-back used the base configured at read time | `b79ad13`: the intent stores the base | partly: records without a base fall back to the configured one | Not changed. No such record can exist: `write_once` is new in this phase (0 occurrences in `0fd18d1` and `origin/master`), which is not merged |
+
+The re-check returned **REVISE**. Full guarded suite after the last change: 1185 tests OK, 0 real-home
+fallbacks, 1234 s; edit gate 14 of 14.
+
 ## Addition 2026-12-31, later
 
 - Goal verification (`11-VERIFICATION.md`) reproduced that finding 2's fix was incomplete: a queued merge was
