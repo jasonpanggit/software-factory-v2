@@ -331,6 +331,26 @@ class LaunchEnvironmentTests(unittest.TestCase):
                     self.assertEqual(received["GH_REPO"], "github.com/example/project")
                     self.assertEqual({name for name in SESSION if name in os.environ}, set(given))
 
+    def test_the_launch_sites_drop_a_session_that_reappears_during_the_command(self):
+        """The command takes both values out of os.environ (11-08); each launch still drops them itself."""
+        which, reappeared = shutil.which, []
+
+        def reappear(*args, **kwargs):  # `dispatch` looks up copilot after the check and before any launch
+            reappeared.append(True)
+            os.environ.update(GIVEN)
+            return which(*args, **kwargs)
+
+        del os.environ["FACTORY_CONTROLLER_COMMAND"]
+        for label, options, expected, _ in self.PATHS:
+            with self.subTest(label), patch.dict(os.environ), patch.object(shutil, "which", side_effect=reappear):
+                reappeared.clear()
+                call, received = self.launch(**options)
+                self.assertTrue(reappeared)
+                self.assertEqual(self.started(), expected)
+                self.assertEqual(set(call.kwargs), {"cwd", "env"})
+                self.assertEqual(set(SESSION) & set(call.kwargs["env"]), set())
+                self.assertEqual(set(SESSION) & set(received), set())
+
     def test_without_the_session_the_launches_are_built_as_before(self):
         for name in SESSION:
             del os.environ[name]  # restored by the patch.dict of setUp; the adopted session is still this one's
