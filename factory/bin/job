@@ -1860,8 +1860,14 @@ def queue_pass(context, admitter):
     from _nomination_queue import PassConfig, wake_up
     from _nomination_store import NominationStoreError
 
+    def reported(nomination):
+        try:
+            return admitter(nomination)
+        except (ValidationError, NominationStoreError) as exc:
+            raise Refused(str(exc)) from None  # the pass would only say that its admitter failed
+
     try:
-        return wake_up(context.store, admitter, provider=context.source, reader=context.source,
+        return wake_up(context.store, reported, provider=context.source, reader=context.source,
                        allowlist_check=context.allowlist_check, creation_lock=lambda: nullcontext(_creation_lock),
                        config=PassConfig(**PASS_LIMITS))
     except NominationStoreError as exc:
@@ -1931,8 +1937,6 @@ def cmd_intake_next():
 
 def cmd_admit(path):
     """D-05: admit the oldest queued nomination as the job the maintainer's per-job approval names."""
-    from _nomination_store import NominationStoreError
-
     context = require_intake()
     approval = read_admit_approval(path)
     comment_id = approval["comment_id"]
@@ -1943,12 +1947,9 @@ def cmd_admit(path):
     def admitter(nomination):
         if nomination.comment_id != comment_id:
             return None
-        try:
-            return cmd_create(str(approval["issue"]), nominated=True, expected_policy=approval["model_policy"],
-                              expected_issue_digest=approval["issue_digest"],
-                              expected_job_id=approval["target_job"], nomination=nomination, session=path)
-        except (ValidationError, NominationStoreError) as exc:
-            raise Refused(str(exc)) from None  # the pass would hide the reason
+        return cmd_create(str(approval["issue"]), nominated=True, expected_policy=approval["model_policy"],
+                          expected_issue_digest=approval["issue_digest"], expected_job_id=approval["target_job"],
+                          nomination=nomination, session=path)
 
     result = queue_pass(context, admitter)
     if result.admitted:
