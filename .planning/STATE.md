@@ -5,7 +5,7 @@ milestone_name: Single-Host Intake and Controller Safety
 current_phase: 12
 current_phase_name: Connected Nomination Intake and Enforcement
 status: planning
-stopped_at: Phase 12 planned (12 plans); awaiting Gate A
+stopped_at: Phase 12 Gate A granted; executing
 last_updated: "2026-12-31T12:52:59.000Z"
 last_activity: 2026-12-31
 last_activity_desc: Phase 12 planned and plan-reviewed; no Gate A
@@ -142,6 +142,16 @@ Plans 11-01 to 11-09 executed offline under the Gate A below, on branch `jasonpa
 Maintainer decision 2026-12-31, answered on a form: "accept_limits" ("Recommended: accept items 1, 2 and 3 as named limits"). This is a receipt of the operator's decision, not proof of identity. Accepted: (1) the second of two jobs with the same id and different issues cannot be abandoned; (2) a reset does not carry a retired record it cannot read; (3) rerunning `job merge` after an interrupted escalation can post a second comment. **Not permitted by it:** push, PR, merge, real-HOME use; no requirement is ticked. OPER-02 is not accepted before Phase 12.
 
 Before that answer the maintainer was once unavailable to a form; the orchestrator then applied its recommended option (fix review findings 1, 2 and 4, record the rest).
+
+## Gate A — Phase 12 (granted 2026-12-31 by the maintainer)
+
+Maintainer decision: "grant gate a", typed after a message that listed the items below and said to reply "grant Gate A" or name the item to change. No item was named, so the grant is read as accepting all of them. This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** running plans 12-01 to 12-12 offline: code, documentation, new tests and local commits, and raising the CI job limit from 30 to 45 minutes if 12-12's measurement calls for it. Executed in the Phase 12 session on `jasonpanggit-phase-12-context` (repository session rule), not in the new session the form recommended.
+
+**Not permitted:** push; PR; merge; model calls by the factory; GitHub or sandbox use; activation, `state-setup`, a reset or the lock check against the real HOME; **any existing-test edit**. This is NOT Gate B.
+
+**Accepted (items 1 to 10 of `12-01-PLAN.md`):** activation is one-way; (6) D-07 "admitted automatically" means offered automatically at session start and on job completion, admitted only on the per-job form; (8) limit L1: INTAKE-03, SAFE-01 and SAFE-02 hold only for checkouts containing Phase 12; (9) limit L2 as an operational risk that does **not** mark SAFE-01 met; (1) checks run branch code as the maintainer; (2) the builder shell control and its assumption; (3) the comment-listing assumptions; (4) the abandon-only recovery cases and the narrow hand-merge window; (5) approvals naming unseen heads; (7) two extra dashboard labels; (10) the builder's blocked-only marker plus the per-job form replaces the separate attestation for marked jobs.
 
 ## Gate A — Phase 11 (granted 2026-12-30 by the maintainer)
 
