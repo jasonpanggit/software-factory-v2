@@ -17,9 +17,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from _dashboard_proof import capture_ui_snapshot, dashboard_asset, observe_checkpoint
-from _effect_checkpoint import effect_checkpoint
+from _effect_checkpoint import (CheckpointRefused, bind_digest, configure as configure_checkpoint, effect_checkpoint,
+                                reset as reset_checkpoint)
 from _intake_admission import (REVISION, accepted_intake, active_action, check_action, identity as intake_identity,
                                staged_run)
+from _nominated_comment import Source
 from _nominated_evidence import ConfirmedMismatch
 from _nominated_git_guard import action_binding, scope as git_guard_scope
 from _nominated_grant import (NOMINATION_REFERENCE, PROTECTED, STEPS, capabilities, check_candidate, check_context,
@@ -516,16 +518,90 @@ def active_context():
     return _INTAKE
 
 
+class RecordedSource(Source):
+    """The source of an activated account. The per-effect checkpoint asks an author's permission before it
+    re-fetches the comment, and that read goes by login, so the login is the one last fetched in this command or
+    else the one recorded at receipt. `permission` still requires the answer to name the same numeric id, so a
+    renamed or reused login fails closed."""
+
+    def __init__(self, repository, state_root):
+        super().__init__(repository)
+        self.state_root = Path(state_root)
+        self.logins = {}
+
+    def get_comment(self, repository_id, comment_id):
+        comment = super().get_comment(repository_id, comment_id)
+        if type(comment["author_id"]) is int:
+            self.logins[comment["author_id"]] = self.login
+        return comment
+
+    def permission(self, repository_id, actor_id):
+        self.login = self.logins.get(actor_id) or _recorded_login(self.state_root, actor_id)
+        return super().permission(repository_id, actor_id)
+
+
+def _recorded_login(state_root, author_id):
+    """The login in the newest readable receipt note of this author, or None."""
+    try:
+        names = os.listdir(Path(state_root) / "intake")
+    except OSError:
+        return None
+    found = []
+    for name in names:
+        if name.startswith("c-") and name.endswith(".json"):
+            note = read_intake_note(state_root, name)
+            if note is not None and note.get("author_id") == author_id and type(note.get("received_at")) is int:
+                found.append((note["received_at"], name, note.get("login")))
+    return max(found)[2] if found else None
+
+
+LAUNCH_STAGES = ("before-acp", "after-acp", "before-role", "after-role")
+
+
+def check_marked_launch(root, job, role, stage, *, session_id):
+    """The launch check of a nomination-bound job, with or without the Git guard (INTAKE-06, O-13).
+
+    Around the model probe the active comment and its author's eligibility are read again; no effect is
+    recorded. Around the role run the shared per-effect checkpoint records the launch, bound to this session id,
+    so another launch of the same round is a new effect. A loss pauses the job and nothing more is sent."""
+    from _nomination_authority import AuthorityError
+    from _nomination_provenance import Rejected, _eligibility
+    from _nomination_store import NominationBindingError, NominationStoreError
+
+    require(stage in LAUNCH_STAGES, "unknown launch boundary")
+    context = active_context()
+    if context is None:
+        raise CheckpointRefused("unconfigured")
+    if stage.endswith("-role"):
+        digest = bind_digest("launch", job["id"], {
+            "role": role, "round": job["round"], "session": session_id,
+            "head": (job.get("candidate") or {}).get("head")})
+        effect_checkpoint(job, "launch", digest, stage.removesuffix("-role"))
+        return
+    try:
+        state = context.authority.load(job)
+        context.authority.revalidate(job, revision=state["revision"])  # pauses on a loss
+        try:
+            _eligibility(context.source, context.allowlist_check, state["active"]["repository_id"],
+                         state["active"]["author_id"])
+        except Rejected as rejected:
+            context.authority.pause(job, "eligibility lost", revision=state["revision"])
+            raise CheckpointRefused("permission uncertain" if rejected.category == "permission uncertain"
+                                    else "eligibility lost") from None
+    except (AuthorityError, NominationBindingError, NominationStoreError) as error:
+        raise CheckpointRefused(getattr(error, "category", "authority unreadable")) from None
+
+
 @contextmanager
 def intake_context(root, lease, claim=True):
-    """Connect the Phase 8 store to one checked command of an activated account.
+    """Connect the Phase 8 store and the per-effect checkpoint to one checked command of an activated account.
 
     Only `lease.record` and `lease.state_root` are read. With `claim`, the command that owns the command lock
     also holds the controller claim until it ends; a factory child never does."""
     global _INTAKE
     from _config import load_config
     from _controller_claim import ClaimError, command_claim, owns_command_lock, require_held
-    from _nominated_comment import Source, allowlisted
+    from _nominated_comment import allowlisted
     from _nomination_authority import NominationAuthority
     from _nomination_store import Limits, NominationStore, NominationStoreError, configure_gate, reset_gate
     from _safety_state import StateError, read_witness
@@ -551,13 +627,15 @@ def intake_context(root, lease, claim=True):
                 raise _refusal(error) from None
             except NominationStoreError:
                 raise ControllerRefused("nomination state is unavailable") from None
-            source = Source(record["repository"])
+            source = RecordedSource(record["repository"], state_root)
 
             def allowlist_check(user_id):
                 return allowlisted(allowlist, root, user_id)
 
             configure_gate(store)
             held.callback(reset_gate)
+            configure_checkpoint(store, source, source, allowlist_check)
+            held.callback(reset_checkpoint)
             _INTAKE = SimpleNamespace(
                 store=store, source=source, allowlist_check=allowlist_check, state_root=state_root,
                 authority=NominationAuthority(store, source, source, allowlist_check), record=record)

@@ -40,12 +40,15 @@ def guard_role_git(job):
         guard_git(worktree)
 
 
-def role_launch_boundary(job, role, approval, stage, *, local_writes=None):
+def role_launch_boundary(job, role, approval, stage, *, local_writes=None, session_id=None):
     require_unprotected_effect(REPO, job_id=job["id"], issue=job.get("issue"))
     if job.get("retry_of") is not None:
         require_unprotected_effect(REPO, job_id=job["retry_of"])
     require_unprotected_worktree(REPO, job["id"], job.get("worktree"))
-    if git_guard_active():
+    if "nomination" in job:  # INTAKE-06, O-13: with or without the Git guard
+        from _nominated_runner import check_marked_launch
+        check_marked_launch(REPO, job, role, stage, session_id=session_id)
+    elif git_guard_active():
         from _nominated_runner import check_launch_boundary
         check_launch_boundary(REPO, role, stage, job_id=job["id"], approval=approval,
                               local_writes=local_writes)
@@ -278,7 +281,13 @@ def main():
         # The job was read before the lock: a command that finished in between may have changed it.
         if json.loads((FACTORY / "jobs" / args.job_id / "job.json").read_text()) != job:
             raise ValueError("job changed while dispatch was starting; run dispatch again")
+        if lease.record["version"] == 2:  # activated (D-15); any other account behaves as before
+            from _nominated_runner import intake_context
+
+            held.enter_context(intake_context(REPO, lease))
         lease.require_job(job, command="dispatch", role=args.role)
+        if "nomination" in job and args.role == "intake":
+            raise ValueError("this job's intake was accepted in the per-job form; no intake agent runs for it")
         if not shutil.which("copilot"):
             raise ValueError("Copilot CLI is not installed")
         model = argv[argv.index("--model") + 1]
@@ -302,7 +311,8 @@ def main():
             if args.role == "builder":
                 argv.insert(argv.index("-p"), worktree_write_rule(job))
         guard_role_git(job)
-        role_launch_boundary(job, args.role, approval, "before-acp")
+        role_launch_boundary(job, args.role, approval, "before-acp",
+                             session_id=argv[argv.index("--session-id") + 1])
         reserve_role_launch(args.role, "acp")
         try:
             environment = os.environ.copy()
@@ -310,7 +320,8 @@ def main():
                 environment = provider_environment(environment)
             available = acp_has_model(REPO, environment, model=model)
         finally:
-            role_launch_boundary(job, args.role, approval, "after-acp")
+            role_launch_boundary(job, args.role, approval, "after-acp",
+                                 session_id=argv[argv.index("--session-id") + 1])
         if not available:
             raise ValueError(f"{model} is unavailable in this Copilot context")
         guard_role_git(job)
@@ -352,7 +363,8 @@ def main():
         local_writes[str(record.relative_to(job_folder))] = hashlib.sha256(
             (json.dumps(metadata, indent=2) + "\n").encode()).hexdigest()
         guard_role_git(job)
-        role_launch_boundary(job, args.role, approval, "before-role", local_writes=local_writes)
+        role_launch_boundary(job, args.role, approval, "before-role", local_writes=local_writes,
+                             session_id=argv[argv.index("--session-id") + 1])
         reserve_role_launch(args.role, "role")
         try:
             options = {"env": provider_environment(os.environ)} if git_guard_active() else {}
@@ -361,7 +373,8 @@ def main():
                 options = {"env": {key: value for key, value in os.environ.items() if key not in keys}}
             result = subprocess.run(argv, cwd=REPO, **options)
         finally:
-            role_launch_boundary(job, args.role, approval, "after-role")
+            role_launch_boundary(job, args.role, approval, "after-role",
+                                 session_id=argv[argv.index("--session-id") + 1])
         guard_role_git(job)
         verified = result.returncode == 0 and model_observed(metadata["id"], metadata["model"])
         failure = "requested model invocation could not be verified"
