@@ -42,6 +42,14 @@ Addition 2026-12-30, later: the maintainer chose to fix the four remaining findi
 Addition 2026-12-30: a Rubber Duck frontier review of the plans returned REVISE (7 blocking findings). The plans were revised (`78f9f3f`) and re-checked once: **REVISE**. Takeover race, barrier conversion and the token statement are resolved. Still open and blocking: (1) a clear can remove the shared pause while a failure report is still pausing jobs; (2) the target check looks at the checkout, not at the job worktree that writes are made from. Also open, not blocking: init, claim and takeover can create the account lock file in a HOME without state; an interrupted state reset can lose its reason.
 
 
+## Gate A — quick plan 270101-10i, dashboard truthfulness fixes (granted 2027-01-01 by the maintainer)
+
+Maintainer decision: "grant" on "Grant Gate A for plan 270101-10i (recommended)". This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** executing `.planning/quick/270101-10i-dashboard-truthfulness-fixes/270101-10i-PLAN.md` — local code edits, offline tests and local commits only.
+
+**Not permitted:** push; pull request; merge; live run; factory model calls; editing existing test files.
+
 ## Phase 10 push and draft PR (authorized 2026-12-30 by the maintainer)
 
 Maintainer decision: "push_draft_pr" ("Approve: push and open a draft PR, then check CI"). This is a receipt of the operator's decision, not proof of identity.
@@ -476,6 +484,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 | 261224-d41 | Record sanitized Phase 06 target-policy qualification | 2026-12-24 | — | [261224-d41-record-sanitized-phase-06-target-policy-](./quick/261224-d41-record-sanitized-phase-06-target-policy-/) |
 | 261224-dhq | Record planned v0.2 target and failed PR-head check evidence | 2026-12-24 | — | [261224-dhq-record-planned-target-selection-and-exis](./quick/261224-dhq-record-planned-target-selection-and-exis/) |
 | 8 | Add session-structure rules to copilot-instructions.md | 2026-12-30 | 990f465 | — |
+| 270101-10i | Fix four dashboard truthfulness defects (1211 tests OK offline, not pushed) | 2027-01-01 | 72bdcee | [270101-10i-dashboard-truthfulness-fixes](./quick/270101-10i-dashboard-truthfulness-fixes/) |
 
 ### Roadmap Evolution
 
