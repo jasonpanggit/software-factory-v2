@@ -7,6 +7,12 @@ record kept apart from both. Only `job state-setup` creates them, and only its
 creates, repairs or syncs anything, and absent, partial or unreadable state
 refuses. The record is written last, so an interrupted setup reads as partial.
 
+ACTIVATION of connected intake (D-15) is read here and written nowhere yet. An
+activated account has a witness directly in HOME, an existence record of version 2
+with the same `activated_at`, and a header of the same genesis in the state
+directory's `nominations/`. Any of the three missing, unreadable or disagreeing
+refuses; none is ever read as "not activated".
+
 This does not protect against the same OS user, another HOME, another user or
 another host.
 """
@@ -35,6 +41,14 @@ EVENT_BYTES = 65536
 EVENT_NAME = re.compile(r"e-[0-9]+-[a-f0-9]{32}\.json")
 RECORD_KEYS = frozenset({"version", "genesis_id", "repository_id", "repository", "created_at",
                          "comment_cutoff", "digest"})
+WITNESS_NAME = ".software-factory-activation.json"  # directly in HOME, outside the state directory
+WITNESS_KEYS = frozenset({"version", "genesis_id", "repository_id", "repository", "activated_at", "allowlist",
+                          "digest"})
+# A version 2 record holds these and `activated_at`; the named ones must equal the witness's.
+ACTIVATED_KEYS = RECORD_KEYS | {"activated_at"}
+WITNESS_AGREES = ("genesis_id", "repository_id", "repository", "activated_at")
+NOMINATIONS = "nominations"  # the nomination store in the state directory, and its genesis header
+NOMINATIONS_HEADER = "header.json"
 APPROVAL_KEYS = frozenset({"approved", "action", "repository_id", "repository", "replaces", "reason",
                            "no_factory_process_running"})
 # Common to the operator approvals of D-02, D-07 and D-13; each action names its extra keys.
@@ -124,24 +138,75 @@ def locked(exclusive, *, home=None):
         os.close(fd)
 
 
+def _signed(value, keys):
+    return (isinstance(value, dict) and set(value) == keys
+            and value["digest"] == _digest({key: value[key] for key in keys - {"digest"}}))
+
+
+def read_witness(*, home=None):
+    """The valid activation witness. A missing one is unreadable here: callers ask only when it must exist."""
+    try:
+        with open_directory(_home(home)) as handle:
+            witness = json.loads(read_regular(handle, WITNESS_NAME, MAX_BYTES, private=True))
+    except (OSError, ValueError, ValidationError):
+        raise StateError("unreadable") from None
+    if not (_signed(witness, WITNESS_KEYS) and witness["version"] == 1
+            and isinstance(witness["genesis_id"], str) and isinstance(witness["repository"], str)
+            and isinstance(witness["allowlist"], str) and os.path.isabs(witness["allowlist"])
+            and all(type(witness[key]) is int and witness[key] > 0
+                    for key in ("repository_id", "activated_at"))):
+        raise StateError("unreadable")
+    return witness
+
+
 def read_record(*, home=None):
-    """The valid existence record. Never creates anything."""
+    """The valid existence record: version 1 without an activation witness, or version 2 with one that
+    agrees. Never creates anything."""
     home = _home(home)
     try:
         with open_directory(home) as handle:
             record = json.loads(read_regular(handle, RECORD_NAME, MAX_BYTES, private=True))
     except FileNotFoundError:
-        others = (home / STATE_DIRECTORY, home / LEDGER / LEDGER_MARKER, home / RESET_MARKER)
+        others = (home / STATE_DIRECTORY, home / LEDGER / LEDGER_MARKER, home / RESET_MARKER,
+                  home / WITNESS_NAME)
         raise StateError("partial" if any(map(os.path.lexists, others)) else "not set up") from None
     except (OSError, ValueError, ValidationError):
         raise StateError("unreadable") from None
-    if not (isinstance(record, dict) and set(record) == RECORD_KEYS and record["version"] == 1
+    activated = isinstance(record, dict) and record.get("version") == 2
+    if not (_signed(record, ACTIVATED_KEYS if activated else RECORD_KEYS)
+            and record["version"] == (2 if activated else 1)
             and isinstance(record["genesis_id"], str) and isinstance(record["repository"], str)
             and all(type(record[key]) is int and record[key] > 0
-                    for key in ("repository_id", "created_at", "comment_cutoff"))
-            and record["digest"] == _digest({key: record[key] for key in RECORD_KEYS - {"digest"}})):
+                    for key in ("repository_id", "created_at", "comment_cutoff",
+                                *(("activated_at",) if activated else ())))):
+        raise StateError("unreadable")
+    if not activated:
+        if os.path.lexists(home / WITNESS_NAME):
+            raise StateError("partial")  # activated, then reset or interrupted: never read as inactive
+        return record
+    witness = read_witness(home=home)
+    if any(witness[key] != record[key] for key in WITNESS_AGREES):
         raise StateError("unreadable")
     return record
+
+
+def activation_state(home=None):
+    """"inactive", "active" or "partial". Reads only; `require_state` also checks the store header."""
+    try:
+        record = read_record(home=home)
+    except StateError as error:
+        return "inactive" if error.category == "not set up" else "partial"
+    return "active" if record["version"] == 2 else "inactive"
+
+
+def _require_store_header(state, genesis_id):
+    try:
+        with open_directory(state / NOMINATIONS) as handle:
+            header = json.loads(read_regular(handle, NOMINATIONS_HEADER, MAX_BYTES, private=True))
+    except (OSError, ValueError, ValidationError):
+        raise StateError("partial") from None
+    if header != {"version": 1, "genesis_id": genesis_id}:
+        raise StateError("partial")
 
 
 def require_state(root, repository_id, *, verify_genesis, home=None):
@@ -150,7 +215,7 @@ def require_state(root, repository_id, *, verify_genesis, home=None):
     `verify_genesis(state root, target)` is the genesis check, handed in by the caller."""
     home = _home(home)
     state, ledger = home / STATE_DIRECTORY, home / LEDGER
-    _require_outside(root, state, ledger, home / RECORD_NAME)
+    _require_outside(root, state, ledger, home / RECORD_NAME, home / WITNESS_NAME)
     record = read_record(home=home)
     if record["repository_id"] != repository_id:
         raise StateError("target mismatch")
@@ -162,6 +227,8 @@ def require_state(root, repository_id, *, verify_genesis, home=None):
         raise StateError("partial" if getattr(error, "category", None) == "absent" else "unreadable") from None
     if genesis.get("genesis_id") != record["genesis_id"]:
         raise StateError("partial")
+    if record["version"] == 2:  # before the ledger: some callers pass over "ledger unavailable" alone
+        _require_store_header(state, record["genesis_id"])
     _owner_directory(ledger, "ledger unavailable", "ledger unavailable")
     try:
         with open_directory(ledger) as handle:
@@ -185,7 +252,7 @@ def require_fresh(root):
     state, ledger = home / STATE_DIRECTORY, home / LEDGER
     _require_outside(root, state, ledger, home / RECORD_NAME)
     present = [os.path.lexists(path) for path in
-               (home / RECORD_NAME, state, ledger / LEDGER_MARKER, home / RESET_MARKER)]
+               (home / RECORD_NAME, state, ledger / LEDGER_MARKER, home / RESET_MARKER, home / WITNESS_NAME)]
     if any(present):
         raise StateError("already set up" if all(present[:3]) else "partial")
     if os.path.lexists(ledger):

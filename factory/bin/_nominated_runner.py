@@ -12,6 +12,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
+from types import SimpleNamespace
 
 from _dashboard_proof import capture_ui_snapshot, dashboard_asset, observe_checkpoint
 from _effect_checkpoint import effect_checkpoint
@@ -492,6 +493,81 @@ def _session_values_kept_back(environment):
     finally:
         _CONTROLLER = previous
         os.environ.update(removed)
+
+
+# ---- connected nomination intake, on activated accounts only (D-15) ----
+
+# The declared store limits; concurrency comes from the config. window_seconds: a comment older than 7 days at
+# first receipt is refused (D-06). skew_margin_seconds: tolerated clock difference. retention_seconds: at least
+# window plus skew, so a pruned record cannot lose a cutoff. Every admission reads all records, hence the
+# ceiling; a tenth is kept for resumes (P-01). audit.json is unreadable above 65536 bytes.
+INTAKE_LIMITS = dict(window_seconds=604800, skew_margin_seconds=300, retention_seconds=2592000,
+                     tombstone_ceiling=1000, resume_headroom=100, audit_retention=200)
+PASS_LIMITS = dict(pass_size=20, scan_deadline_seconds=60, long_wait_seconds=86400)  # PassConfig(**PASS_LIMITS)
+RECOVERY_ATTEMPTS = 3
+_INTAKE = None
+
+
+def active_context():
+    """What the open `intake_context` yields, or None: on an account that is not activated there is none."""
+    return _INTAKE
+
+
+@contextmanager
+def intake_context(root, lease, claim=True):
+    """Connect the Phase 8 store to one checked command of an activated account.
+
+    Only `lease.record` and `lease.state_root` are read. With `claim`, the command that owns the command lock
+    also holds the controller claim until it ends; a factory child never does."""
+    global _INTAKE
+    from _config import load_config
+    from _controller_claim import ClaimError, command_claim, owns_command_lock, require_held
+    from _nominated_comment import Source, allowlisted
+    from _nomination_authority import NominationAuthority
+    from _nomination_store import Limits, NominationStore, NominationStoreError, configure_gate, reset_gate
+    from _safety_state import StateError, read_witness
+    from _state_genesis import verify
+
+    root, state_root, record = Path(root), Path(lease.state_root), lease.record
+    target = {"repository_id": record["repository_id"], "repository": record["repository"]}
+    previous = _INTAKE
+    try:
+        with ExitStack() as held:
+            try:
+                concurrency = load_config(root / "factory")["concurrency"]
+                allowlist = read_witness(home=state_root.parent)["allowlist"]
+                store = NominationStore(
+                    state_root / "nominations", Limits(**INTAKE_LIMITS, concurrency=concurrency),
+                    lambda: int(time.time()), root / "factory" / ".creation.lock", root / "factory" / "jobs",
+                    claim_check=require_held, configured_concurrency=concurrency,
+                    genesis_check=lambda: verify(state_root, target)["genesis_id"], claim_target=target)
+                if claim and owns_command_lock(state_root):
+                    held.enter_context(command_claim(state_root, target))
+            except (ClaimError, StateError) as error:
+                raise _refusal(error) from None
+            except NominationStoreError:
+                raise ControllerRefused("nomination state is unavailable") from None
+            source = Source(record["repository"])
+
+            def allowlist_check(user_id):
+                return allowlisted(allowlist, root, user_id)
+
+            configure_gate(store)
+            held.callback(reset_gate)
+            _INTAKE = SimpleNamespace(
+                store=store, source=source, allowlist_check=allowlist_check, state_root=state_root,
+                authority=NominationAuthority(store, source, source, allowlist_check), record=record)
+            yield _INTAKE
+    finally:
+        _INTAKE = previous
+
+
+def write_intake_note(state_root, name, value):
+    """One owner-only note in `<state>/intake/`, replaced whole and durably."""
+    directory = Path(state_root) / "intake"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    with open_directory(directory) as handle:
+        write_private(handle, name, (json.dumps(value, sort_keys=True) + "\n").encode())
 
 
 class UncertainAction(ValidationError):

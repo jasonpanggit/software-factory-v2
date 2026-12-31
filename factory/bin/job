@@ -9,6 +9,7 @@ orchestrator never improvises them.
 
 Usage:
   job queue                      what /factory run should do with each labeled issue
+  job intake <issue>             queue the issue's new `/factory run` comments (activated accounts only)
   job create <issue>             new job for an open `factory` issue; prints the job id
   job create --nominated <issue>  new single-issue job without queue intake
   job candidate <job>            validate and commit a builder's local changes
@@ -1638,6 +1639,81 @@ def cancel_intake(expected, reason):
     settle_nomination(job)  # only an acknowledged cancellation is final
 
 
+def cmd_intake(number):
+    """D-01, D-16: queue the fresh `/factory run` comments of one issue, oldest first. It admits nothing and
+    writes nothing to GitHub. The listing is only a pointer: `receive` fetches every candidate again."""
+    from _nominated_runner import active_context, write_intake_note  # Phase 8 imports stay inside functions
+
+    context = active_context()
+    require(context is not None, "intake is inactive; activate first")
+    from _nomination_authority import AuthorityError
+    from _nomination_provenance import COMMAND
+    from _nomination_queue import ACTIVE_JOB, NO_JOB, PAUSED_JOB, REJECTED, receive
+    from _nomination_store import NominationBindingError, NominationPaused, NominationRefused, NominationStoreError
+    from _safety_state import StateError, require_newer
+
+    store, record = context.store, context.record
+
+    def open_jobs(issue):
+        return [job for job in all_jobs() if job.get("issue") == issue and job.get("stage") not in TERMINAL]
+
+    def job_state(issue):
+        found = open_jobs(issue)
+        for job in found:
+            if "nomination" in job and context.authority.load(job)["paused"]:
+                return PAUSED_JOB, job
+        return (ACTIVE_JOB, found[0]) if found else (NO_JOB, None)
+
+    def active_jobs(issue):  # also the jobs another checkout of this account admitted
+        return ([job["id"] for job in open_jobs(issue)]
+                + [job["id"] for job in store.active_bound_jobs() if job["issue"] == issue])
+
+    def admit(nomination):
+        try:
+            require_newer(record, nomination.created_at)
+            newer = nomination.created_at > record["activated_at"] + store.limits.skew_margin_seconds
+        except StateError:
+            newer = False
+        if not newer:
+            store.audit("stale")
+            return "rejected stale"
+        write_intake_note(context.state_root, f"c-{nomination.comment_id}.json", {
+            "version": 1, "key": nomination.key, "issue": nomination.issue,
+            "comment_url": f"https://github.com/{record['repository']}/issues/{nomination.issue}"
+                           f"#issuecomment-{nomination.comment_id}",
+            "author_id": nomination.author_id, "login": context.source.login, "received_at": epoch_seconds(),
+            "form_reference": None, "merge_authorized": None})
+        try:  # receipt always queues (INTAKE-05); admission is a separate step
+            return store.admit(nomination, creation_lock=_creation_lock, capacity=lambda: True,
+                               active_jobs=active_jobs)
+        except NominationPaused:
+            return "deferred (shared pause)"
+        except NominationRefused as exc:
+            return f"rejected {exc.category}"
+
+    acquire_creation_lock()  # before any job lock
+    candidates = sorted((item for item in context.source.list_comments(number) if item["body"] == COMMAND),
+                        key=lambda item: (item["created_at"], item["comment_id"]))
+    if not candidates:
+        print(f"issue #{number}: no {COMMAND} comment")
+    target = {"repository_id": record["repository_id"], "issue_number": number}
+    try:
+        for item in candidates:
+            if store.read_record(f"{record['repository_id']}:{number}:{item['comment_id']}") is not None:
+                print(f"comment {item['comment_id']}: IGNORED_DUPLICATE")
+                continue
+            event = {"event": "issue_comment", "action": "created", "comment_id": item["comment_id"],
+                     "repository_id": record["repository_id"], "issue_number": number,
+                     "actor_id": item["author_id"], "is_pull_request": None}
+            arrival = receive(event, provider=context.source, reader=context.source,
+                              allowlist_check=context.allowlist_check, target=target, store=store,
+                              job_state=job_state, resume=lambda job, event: "resume candidate", admit=admit)
+            outcome = f"rejected {arrival.category}" if arrival.kind == REJECTED else arrival.result
+            print(f"comment {item['comment_id']}: {outcome}")
+    except (NominationStoreError, NominationBindingError, AuthorityError) as exc:
+        raise Refused(f"nomination state refused: {exc}; inspect before recovery") from None
+
+
 def cmd_queue():
     """Rows in the order to start them. `resume` and `new` rows fit in the
     concurrency slots; the rest show as `hold` until a running job finishes."""
@@ -3106,8 +3182,14 @@ def main(argv):
             held = ExitStack()  # D-05: held for the whole command
             lease = held.enter_context(controller_command(REPO, command=cmd, environment=os.environ,
                                                           verify_origin=True))
+            if lease.record["version"] == 2:  # activated (D-15); any other account behaves as before
+                from _nominated_runner import intake_context
+
+                held.enter_context(intake_context(REPO, lease))
         if cmd == "queue" and not args:
             cmd_queue()
+        elif cmd == "intake" and len(args) == 1 and args[0].isdigit():
+            cmd_intake(int(args[0]))
         elif cmd == "create" and len(args) == 1 and args[0].isdigit():
             cmd_create(args[0])
         elif cmd == "create" and len(args) >= 2 and args[0] == "--nominated" and args[1].isdigit():
