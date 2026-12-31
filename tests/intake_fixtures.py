@@ -196,7 +196,8 @@ if prompt == "Reply OK.":
     if tools == "hang":
         time.sleep(20)
     elif tools is not None:
-        listed = [{"type": "custom", "custom": {"name": name}} if name == "apply_patch" else
+        listed = [name if isinstance(name, dict) else
+                  {"type": "custom", "custom": {"name": name}} if name == "apply_patch" else
                   {"type": "function", "function": {"name": name}} for name in tools]
         request = urllib.request.Request(provider + "/chat/completions", json.dumps({"tools": listed}).encode(),
                                          {"Content-Type": "application/json"})

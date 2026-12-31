@@ -8,11 +8,13 @@ as origin. Every command is the checkout's real `job` or `dispatch`.
 import json
 import os
 import shutil
+import subprocess
 import sys
+import time
 import unittest
 import uuid
 
-from intake_fixtures import (FAKE_COPILOT, ISSUE, LOGIN, REPOSITORY, IntakeCase, LaunchCase, write_owner)
+from intake_fixtures import (DROP, FAKE_COPILOT, ISSUE, LOGIN, REPOSITORY, IntakeCase, LaunchCase, write_owner)
 
 HANDOFF = "STATUS: BLOCKED\nHANDOFF: checks-only/v1\n\nNo shell here; the factory runs the checks.\n"
 FORM = "form-admit-1"
@@ -52,8 +54,9 @@ class FinishCase(LaunchCase):
         self.launched("spec-writer")
         self.ok("advance", self.job_id, "build")
 
-    def set_builder(self, report=HANDOFF, files=None, **actions):
-        self.on_copilot(report=report, files={"number.txt": "42\n"} if files is None else files, **actions)
+    def set_builder(self, report=HANDOFF, files=None, tools=("view", "create", "edit"), **actions):
+        self.on_copilot(report=report, files={"number.txt": "42\n"} if files is None else files,
+                        tools=list(tools) if isinstance(tools, tuple) else tools, **actions)
 
     def build(self, **changes):
         self.set_builder(**changes)
@@ -185,6 +188,177 @@ class TracerTests(FinishCase):
         self.assertIs(self.record_now()["runner_check"]["blocked_checks_only"], True)
 
 
+class InventoryCase(FinishCase):
+    def setUp(self):
+        super().setUp()
+        self.to_build()
+        self.before = len(self.copilot_calls())
+
+    def assert_only_the_inventory_ran(self):
+        """No model probe and no role: the inventory run is the only copilot process, and nothing is recorded."""
+        launches = dict(self.authority()["ledger"])
+        self.not_launched("builder shell control not shown", "builder")
+        [only] = self.copilot_calls()[self.before:]
+        self.assertIn("Reply OK.", only)
+        self.assertEqual((self.authority()["ledger"], self.paused()), (launches, (False, None)))
+        self.assertEqual(list((self.jobs / self.job_id / "usage").glob("*-builder-*")), [])
+
+
+class InventoryRefusalTests(InventoryCase):
+    def test_a_shell_in_the_inventory_refuses(self):
+        self.set_builder(tools=["view", "edit", "bash"])
+        self.assert_only_the_inventory_ran()
+
+    def test_a_task_tool_in_the_inventory_refuses(self):
+        self.set_builder(tools=["view", "task"])
+        self.assert_only_the_inventory_ran()
+
+    def test_an_unlisted_name_in_the_inventory_refuses(self):
+        self.set_builder(tools=["view", "web_fetch"])
+        self.assert_only_the_inventory_ran()
+
+    def test_a_tool_without_a_name_refuses(self):
+        self.set_builder(tools=["view", {"type": "web_search_preview"}])
+        self.assert_only_the_inventory_ran()
+
+    def test_an_inventory_without_tools_refuses(self):
+        self.set_builder(tools=[])
+        self.assert_only_the_inventory_ran()
+
+    def test_an_inventory_that_sends_no_request_refuses(self):
+        self.set_builder(tools=None)
+        self.assert_only_the_inventory_ran()
+
+    def test_every_listed_name_passes(self):
+        self.build(tools=["view", "grep", "glob", "create", "edit", "str_replace_editor", "apply_patch"])
+
+
+class InventoryTimeoutTests(InventoryCase):
+    def command(self, name, *args):
+        """The real command; a dispatch waits two seconds, not sixty, for its inventory run."""
+        if name != "dispatch":
+            return super().command(name, *args)
+        script = self.root / "factory" / "bin" / name
+        code = ("import runpy, sys\nsys.path.insert(0, sys.argv[1])\nimport _nominated_runner\n"
+                "_nominated_runner.PROBE_SECONDS = 2\nsys.argv = sys.argv[2:]\n"
+                "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        return subprocess.run([sys.executable, "-B", "-c", code, str(script.parent), str(script), *map(str, args)],
+                              cwd=self.root, capture_output=True, text=True, check=False, timeout=120,
+                              stdin=subprocess.DEVNULL)
+
+    def test_an_inventory_that_times_out_refuses(self):
+        self.set_builder(tools="hang")
+        started = time.monotonic()
+        self.assert_only_the_inventory_ran()
+        self.assertLess(time.monotonic() - started, 18)  # the hanging run was ended, not waited for
+
+
+class FormTests(FinishCase):
+    def setUp(self):
+        super().setUp()
+        self.to_build()
+
+    def note_file(self):
+        return self.state / "intake" / f"c-{self.COMMENT}.json"
+
+    def assert_no_launch(self, result, text):
+        before = len(self.copilot_calls())
+        self.assert_refused(result(), text)
+        self.assertEqual(len(self.copilot_calls()), before)
+
+    def test_a_model_call_approval_without_or_with_another_reference_is_refused(self):
+        self.set_builder()
+        for reference in (DROP, None, "form-other"):
+            with self.subTest(reference=repr(reference)):
+                self.assert_no_launch(lambda: self.dispatch("builder", form_reference=reference),
+                                      "does not carry the reference of the job's per-job form")
+        self.launched("builder")
+
+    def test_a_runner_check_approval_without_or_with_another_reference_is_refused(self):
+        self.build()
+        for reference in (None, "form-other"):
+            with self.subTest(reference=repr(reference)):
+                self.assert_refused(self.runner_check(form_reference=reference),
+                                    "does not carry the reference of the job's per-job form")
+        self.assertNotIn("runner_check", self.record_now())
+
+    def test_a_publish_approval_without_or_with_another_reference_is_refused(self):
+        self.build()
+        self.checked()
+        self.ok("candidate", self.job_id)
+        for reference in (None, "form-other"):
+            with self.subTest(reference=repr(reference)):
+                self.refused("does not carry the reference of the job's per-job form", "publish", self.job_id,
+                             self.publish_approval(form_reference=reference))
+        self.assertEqual((self.pushes(), self.created_prs()), ([], []))
+
+    def assert_each_command_refuses_without_the_form(self, damage):
+        self.build()
+        intact = self.note_file().read_text()
+        damage()
+        with self.subTest("model call"):
+            self.assert_no_launch(lambda: self.dispatch("builder"), "no per-job form is recorded")
+        with self.subTest("runner check"):
+            self.assert_refused(self.runner_check(), "no per-job form is recorded")
+        write_owner(self.note_file(), intact)
+        self.checked()
+        self.ok("candidate", self.job_id)
+        damage()
+        with self.subTest("publish"):
+            self.refused("no per-job form is recorded", "publish", self.job_id, self.publish_approval())
+        self.assertEqual((self.pushes(), self.created_prs()), ([], []))
+
+    def test_a_removed_comment_note_refuses_each_command(self):
+        self.assert_each_command_refuses_without_the_form(lambda: self.note_file().unlink())
+
+    def test_a_null_form_reference_refuses_each_command(self):
+        def damage():
+            note = json.loads(self.note_file().read_text())
+            write_owner(self.note_file(), {**note, "form_reference": None})
+
+        self.assert_each_command_refuses_without_the_form(damage)
+
+
+class HandoffTests(FinishCase):
+    def setUp(self):
+        super().setUp()
+        self.to_build()
+
+    def test_a_ready_report_is_refused_by_candidate_and_nothing_is_committed(self):
+        self.build(report="STATUS: READY\n")
+        base = self.head()
+        self.refused("must start with STATUS: BLOCKED and HANDOFF: checks-only/v1", "candidate", self.job_id)
+        self.assertEqual((self.head(), self.record_now().get("candidate")), (base, None))
+
+    def test_blocked_without_the_handoff_line_is_refused_by_runner_check_and_candidate(self):
+        self.build(report="STATUS: BLOCKED\n\nThe tests could not run.\nHANDOFF: checks-only/v1\n")
+        base = self.head()
+        for args in (("runner-check", self.job_id, self.runner_approval()), ("candidate", self.job_id)):
+            with self.subTest(args[0]):
+                self.refused("must start with STATUS: BLOCKED and HANDOFF: checks-only/v1", *args)
+        record = self.record_now()
+        self.assertEqual((self.head(), record.get("candidate"), record.get("runner_check")), (base, None, None))
+
+
+class EffectTests(FinishCase):
+    def test_a_comment_deleted_between_push_and_pr_creation_creates_no_pr_and_pauses_the_job(self):
+        self.to_build()
+        self.build()
+        self.checked()
+        self.ok("candidate", self.job_id)
+        approval = self.publish_approval()
+        self.hook('cat >> "@TOOLS@/pushes.log"\n'
+                  f'"{sys.executable}" -c \'import json, pathlib\n'
+                  'path = pathlib.Path("@TOOLS@/gh.json")\n'
+                  'state = json.loads(path.read_text())\n'
+                  f'state["gone"] = [{self.COMMENT}]\n'
+                  'path.write_text(json.dumps(state))\'\n')
+        self.refused("effect checkpoint refused: nomination deleted", "publish", self.job_id, approval)
+        self.assertEqual((len(self.pushes()), self.created_prs()), (1, []))
+        self.assertEqual(self.paused(), (True, "nomination deleted"))
+        self.assertEqual(self.effects(), [("push", "confirmed")])
+
+
 class UnmarkedBuilderTests(IntakeCase):
     """An account that is not activated: a nominated job without a comment launches its builder as before."""
 
@@ -222,8 +396,6 @@ class UnmarkedBuilderTests(IntakeCase):
         self.assertFalse((self.tools / "inventory.log").exists())
 
     def run_tool(self, name, *args):
-        import subprocess
-
         return subprocess.run([sys.executable, "-B", str(self.root / "factory" / "bin" / name), *map(str, args)],
                               cwd=self.root, capture_output=True, text=True, check=False, timeout=120,
                               stdin=subprocess.DEVNULL)
