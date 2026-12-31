@@ -2,14 +2,14 @@
 gsd_state_version: "1.0"
 milestone: v0.4
 milestone_name: Single-Host Intake and Controller Safety
-current_phase: 11
-current_phase_name: Single-Host Controller Safety and Operator Exits
-status: verifying
-stopped_at: Phase 11 executed offline, not verified; three limits accepted
-last_updated: "2026-12-31T07:00:00.000Z"
+current_phase: 12
+current_phase_name: Connected Nomination Intake and Enforcement
+status: planning
+stopped_at: Phase 12 context gathered; Q-1 to Q-4 open
+last_updated: "2026-12-31T12:52:59.000Z"
 last_activity: 2026-12-31
-last_activity_desc: Phase 11 plans executed; verification gaps_found, limits accepted
-state_head: 1eeffa6
+last_activity_desc: Phase 12 context gathered; four points open
+state_head: 3992f18830f305acef74a5d4f658a03fe7984398
 progress:
   total_phases: 4
   completed_phases: 1
@@ -41,6 +41,16 @@ Addition 2026-12-30, later: the maintainer chose to fix the four remaining findi
 
 Addition 2026-12-30: a Rubber Duck frontier review of the plans returned REVISE (7 blocking findings). The plans were revised (`78f9f3f`) and re-checked once: **REVISE**. Takeover race, barrier conversion and the token statement are resolved. Still open and blocking: (1) a clear can remove the shared pause while a failure report is still pausing jobs; (2) the target check looks at the checkout, not at the job worktree that writes are made from. Also open, not blocking: init, claim and takeover can create the account lock file in a HOME without state; an interrupted state reset can lose its reason.
 
+
+## Phase 12 context (authorized 2026-12-31 by the maintainer)
+
+Maintainer decision: "start_phase_12" ("Recommended: start Phase 12 context in a new session"). It was answered in the Phase 11 execution session and relayed to the context session, not repeated there. This is a receipt, not proof of identity.
+
+**Permitted:** planning records and local commits for Phase 12 context.
+
+**Not permitted:** product code; push; merge; live use. No Gate A or Gate B is open for Phase 12. `state-setup` against the real HOME still needs its own approval.
+
+Addition 2026-12-31: context gathered on `jasonpanggit-phase-12-context` (`93c0c98` plus a merge of `origin/master` at `4e0f73b`). The maintainer's form answers are D-01 to D-14 in `phases/12-connected-nomination-intake-and-enforcement/12-CONTEXT.md`. They add O-10 to Phase 12 (D-09). **Not decided:** Q-1 (the sandbox grant runner; the maintainer was unavailable to the form) and Q-2 to Q-4 (not asked). No test was run; no existing test change is approved. This supersedes "Next action" under Current Position: the next action is to settle Q-1 to Q-4, then plan Phase 12.
 
 ## Phase 10 push and draft PR (authorized 2026-12-30 by the maintainer)
 
@@ -494,10 +504,10 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 ## Session Continuity
 
 Last offline verification: 2026-12-31 (Phase 11 at `1eeffa6`, 1183 tests OK; phase verification `gaps_found`)
-Last session: 2026-12-31
-Stopped at: Phase 11 executed offline, not verified; three limits accepted
+Last session: 2026-12-31T12:52:58.734Z
+Stopped at: Phase 12 context gathered; Q-1 to Q-4 open. Phase 11 is executed, not verified
 Evidence: [Phase 11 verification](phases/11-single-host-controller-safety-and-operator-exits/11-VERIFICATION.md)
-Resume file: .planning/phases/11-single-host-controller-safety-and-operator-exits/11-VERIFICATION.md
+Resume file: .planning/phases/12-connected-nomination-intake-and-enforcement/12-CONTEXT.md
 
 The frontier plan review flagged GSD's default commit behavior and a
 confirmation-before-presentation ordering risk. The maintainer's
