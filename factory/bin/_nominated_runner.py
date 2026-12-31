@@ -592,6 +592,8 @@ def check_marked_launch(root, job, role, stage, *, session_id):
     context = active_context()
     if context is None:
         raise CheckpointRefused("unconfigured")
+    if not session_id:
+        raise CheckpointRefused("unbound effect")
     if stage.endswith("-role"):
         digest = bind_digest("launch", job["id"], {
             "role": role, "round": job["round"], "session": session_id,

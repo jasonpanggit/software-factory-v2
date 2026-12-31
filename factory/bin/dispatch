@@ -311,8 +311,9 @@ def main():
             if args.role == "builder":
                 argv.insert(argv.index("-p"), worktree_write_rule(job))
         guard_role_git(job)
-        role_launch_boundary(job, args.role, approval, "before-acp",
-                             session_id=argv[argv.index("--session-id") + 1])
+        # `command` always pins one; a marked launch without it is refused as unbound.
+        session = argv[argv.index("--session-id") + 1] if "--session-id" in argv else None
+        role_launch_boundary(job, args.role, approval, "before-acp", session_id=session)
         reserve_role_launch(args.role, "acp")
         try:
             environment = os.environ.copy()
@@ -320,8 +321,7 @@ def main():
                 environment = provider_environment(environment)
             available = acp_has_model(REPO, environment, model=model)
         finally:
-            role_launch_boundary(job, args.role, approval, "after-acp",
-                                 session_id=argv[argv.index("--session-id") + 1])
+            role_launch_boundary(job, args.role, approval, "after-acp", session_id=session)
         if not available:
             raise ValueError(f"{model} is unavailable in this Copilot context")
         guard_role_git(job)
@@ -364,7 +364,7 @@ def main():
             (json.dumps(metadata, indent=2) + "\n").encode()).hexdigest()
         guard_role_git(job)
         role_launch_boundary(job, args.role, approval, "before-role", local_writes=local_writes,
-                             session_id=argv[argv.index("--session-id") + 1])
+                             session_id=session)
         reserve_role_launch(args.role, "role")
         try:
             options = {"env": provider_environment(os.environ)} if git_guard_active() else {}
@@ -373,8 +373,7 @@ def main():
                 options = {"env": {key: value for key, value in os.environ.items() if key not in keys}}
             result = subprocess.run(argv, cwd=REPO, **options)
         finally:
-            role_launch_boundary(job, args.role, approval, "after-role",
-                                 session_id=argv[argv.index("--session-id") + 1])
+            role_launch_boundary(job, args.role, approval, "after-role", session_id=session)
         guard_role_git(job)
         verified = result.returncode == 0 and model_observed(metadata["id"], metadata["model"])
         failure = "requested model invocation could not be verified"
