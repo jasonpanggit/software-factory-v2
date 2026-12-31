@@ -455,7 +455,7 @@ Last offline verification: 2026-12-31 (Phase 11 at `1eeffa6`, 1183 tests OK; pha
 Last session: 2026-12-31
 Stopped at: Phase 11 executed offline, not verified; three limits accepted
 Evidence: [Phase 11 verification](phases/11-single-host-controller-safety-and-operator-exits/11-VERIFICATION.md)
-Resume file: .planning/phases/11-single-host-controller-safety-and-operator-exits/11-01-PLAN.md
+Resume file: .planning/phases/11-single-host-controller-safety-and-operator-exits/11-VERIFICATION.md
 
 The frontier plan review flagged GSD's default commit behavior and a
 confirmation-before-presentation ordering risk. The maintainer's
