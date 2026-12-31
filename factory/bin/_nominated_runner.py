@@ -505,6 +505,7 @@ INTAKE_LIMITS = dict(window_seconds=604800, skew_margin_seconds=300, retention_s
                      tombstone_ceiling=1000, resume_headroom=100, audit_retention=200)
 PASS_LIMITS = dict(pass_size=20, scan_deadline_seconds=60, long_wait_seconds=86400)  # PassConfig(**PASS_LIMITS)
 RECOVERY_ATTEMPTS = 3
+NOTE_BYTES = 65536  # one note in <state>/intake/
 _INTAKE = None
 
 
@@ -560,6 +561,27 @@ def intake_context(root, lease, claim=True):
             yield _INTAKE
     finally:
         _INTAKE = previous
+
+
+def read_intake_note(state_root, name):
+    """The object in one owner-only note of `<state>/intake/`, or None when there is no readable one."""
+    try:
+        with open_directory(Path(state_root) / "intake") as handle:
+            value = json.loads(read_regular(handle, name, NOTE_BYTES, private=True))
+    except (OSError, ValueError, ValidationError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def reserved_job_ids(context):
+    """Job ids that an admission of any checkout of this account has used: the j-note names and the job ids of
+    the store's records. A new job never takes one of their numbers."""
+    try:
+        names = os.listdir(Path(context.state_root) / "intake")
+    except FileNotFoundError:
+        names = []
+    noted = {name[2:-5] for name in names if name.startswith("j-") and name.endswith(".json")}
+    return noted | {entry["job_id"] for entry in context.store.entries().values() if entry["job_id"]}
 
 
 def write_intake_note(state_root, name, value):
