@@ -58,6 +58,16 @@ def fail(text="gh: Not Found (HTTP 404)"):
 if args[:2] == ["issue", "list"]:
     print("[]")
     sys.exit(0)
+if args[:2] == ["issue", "view"] and args[2] in state["issues"]:
+    number, issue = args[2], state["issues"][args[2]]
+    print(json.dumps({"number": int(number), "title": issue["title"], "body": issue["body"],
+                      "author": {"login": "reporter"}, "labels": [], "comments": [],
+                      "state": issue.get("state", "OPEN"),
+                      "url": "https://github.com/" + state["repository"] + "/issues/" + number}))
+    sys.exit(0)
+if args == ["api", "user", "--jq", ".login"]:
+    print("factory-operator")
+    sys.exit(0)
 if args[:5] != ["api", "--hostname", "github.com", "--method", "GET"] or len(args) != 6:
     with (HERE / "writes.log").open("a") as log:
         log.write(json.dumps(args) + "\n")
@@ -108,6 +118,9 @@ for mutation in list(state["mutations"]):
         state["mutations"].remove(mutation)
         path.write_text(json.dumps(state))
 """
+
+
+DROP = object()  # an approval key to leave out
 
 
 def timestamp(epoch):
@@ -249,24 +262,62 @@ class IntakeCase(unittest.TestCase):
 
     # ---- running the checkout's real job ------------------------------------
 
-    def job(self, *args):
-        return subprocess.run([sys.executable, "-B", str(self.root / "factory" / "bin" / "job"), *map(str, args)],
-                              cwd=self.root, capture_output=True, text=True, check=False, timeout=120,
+    def job(self, *args, root=None):
+        root = self.root if root is None else root
+        return subprocess.run([sys.executable, "-B", str(root / "factory" / "bin" / "job"), *map(str, args)],
+                              cwd=root, capture_output=True, text=True, check=False, timeout=120,
                               stdin=subprocess.DEVNULL)
 
-    def ok(self, *args):
-        result = self.job(*args)
+    def ok(self, *args, root=None):
+        result = self.job(*args, root=root)
         self.assertEqual(result.returncode, 0, f"{args}: {result.stdout}{result.stderr}")
         return result.stdout
 
-    def refused(self, text, *args):
-        result = self.job(*args)
+    def refused(self, text, *args, root=None):
+        result = self.job(*args, root=root)
         self.assertNotEqual(result.returncode, 0, f"{args}: {result.stdout}")
         self.assertIn(text, result.stderr, args)
         self.assertNotIn("Traceback", result.stderr, args)
         return result.stderr
 
+    # ---- the per-job approval ------------------------------------------------
+
+    def approval(self, offer, **changes):
+        """An owner-only `admit` approval outside the checkout, answering `intake-next`'s `offer`. A change of
+        DROP leaves that key out."""
+        value = {
+            "approved": True, "action": "admit", "repository_id": REPOSITORY_ID, "repository": REPOSITORY,
+            "reason": "Admit the offline nomination.", "issue": offer["issue"], "comment_id": offer["comment_id"],
+            "target_job": offer["target_job"], "issue_digest": offer["issue_digest"],
+            "model_policy": offer["model_policy"],
+            "intake_acceptance": {"decision": "ACCEPT", "reference": "form-admit-1", "risk": "low",
+                                  "surfaces": []},
+            "reopen_job": None, "merge_authorized": False, **changes}
+        directory = self.tools / "approvals"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = directory / f"admit-{len(list(directory.iterdir()))}.json"
+        write_owner(path, {key: item for key, item in value.items() if item is not DROP})
+        return path
+
+    def offer(self, *, root=None):
+        return json.loads(self.ok("intake-next", root=root))
+
     # ---- what the account holds ---------------------------------------------
+
+    def record(self, comment_id):
+        [found] = [item for item in self.store().entries().values() if item["comment_id"] == comment_id]
+        return found
+
+    def note(self, name):
+        return json.loads((self.state / "intake" / name).read_text())
+
+    def job_json(self, job_id, *, root=None):
+        return json.loads(((root or self.root) / "factory" / "jobs" / job_id / "job.json").read_text())
+
+    def job_folders(self):
+        """The job folders of the checkout; staging folders are not jobs."""
+        return sorted(path.name for path in self.jobs.iterdir() if not path.name.startswith(".")) \
+            if self.jobs.is_dir() else []
 
     def store(self):
         return store_for(self.home, self.root)
