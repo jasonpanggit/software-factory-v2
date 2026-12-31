@@ -345,14 +345,14 @@ skill's new instructions.
 - If `job merge` is interrupted while it escalates a job, running `reconcile`
   and then `job merge` again reruns the gate. A different gate output can post
   a second needs-human comment, and a gate that now passes can merge.
-- `job merge` records exit 0 from `gh pr merge` as a sent and confirmed merge
-  command. It keeps the branch and stops unless GitHub then shows the pull
-  request merged. With a merge queue the pull request may only be queued. When
-  the queue merges it, `job merge` moves the job to `merged` and leaves the
-  remote branch. If the queue drops it, a rerun does not send the merge again
-  while the branch head is unchanged: merge it on GitHub or abandon the job.
-  This was not tried against GitHub; do not rely on `job merge` where a merge
-  queue is required.
+- `job merge` confirms its merge only by reading the pull request back. If it is
+  not shown merged (for example it was only queued), the job stays in `merging`,
+  the branch is kept and the write is unconfirmed: it blocks `clear-pause` and
+  further writes until `reconcile` reads it as merged. After the queue merges it,
+  `reconcile` and `job merge` move the job to `merged` and leave the remote
+  branch. If the queue drops it, abandon is the only factory exit. This was not
+  tried against GitHub; do not rely on `job merge` where a merge queue is
+  required.
 - If a push is unconfirmed and the read-back finds a different head, even a
   later legitimate one (such as a branch update made on GitHub), every job is
   paused. That job has to be abandoned before the pause can be cleared.

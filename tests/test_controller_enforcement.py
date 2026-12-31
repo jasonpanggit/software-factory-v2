@@ -888,14 +888,19 @@ class OrdinaryWriteTests(FactoryTestCase):
         self.assertEqual(self.stored(job_id)["stage"], "merged")
         self.assertEqual(len([args for args in self.gh_writes() if args[:2] == ["pr", "merge"]]), 1)
 
-    def test_a_queued_merge_keeps_the_branch(self):
+    def test_a_queued_merge_stays_unconfirmed_and_keeps_the_branch(self):
         job_id, head = self.to_approve()
         self.put_gh(queue=True)
-        self.refused("is not merged yet; the branch is kept", "merge", job_id)
+        self.refused("pr-merge outcome is unconfirmed", "merge", job_id)
         self.assertIn(f"factory/{job_id}", self.refs())
-        self.assertEqual(self.stored(job_id)["stage"], "merging")
+        self.assertEqual((self.stored(job_id)["stage"], self.writes(job_id)[-1]), ("merging", ("pr-merge", "intended")))
+        self.pause(job_id)
+        self.refused("not confirmed or abandoned", "clear-pause", self.approval("clear-pause", generation="0" * 32))
+        self.refused("still UNKNOWN", "reconcile", job_id)
         self.git("--git-dir", str(self.bare), "update-ref", "refs/heads/main", head)
         self.put_gh(pr={**self.gh_state()["pr"], "state": "MERGED"})  # the queue merged it
+        self.ok("reconcile", job_id)
+        self.ok("clear-pause", self.approval("clear-pause", generation="0" * 32))
         self.ok("merge", job_id)
         self.assertEqual(self.stored(job_id)["stage"], "merged")
         self.assertEqual(len([args for args in self.gh_writes() if args[:2] == ["pr", "merge"]]), 1)

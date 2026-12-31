@@ -712,6 +712,7 @@ def write_once(job, before, transition, kind, target, value, argv=None, cwd=None
             raise Refused(f"{kind} was not sent again: {exc}") from None
         entry.update(state="intended", prior=prior)
     save_intent(before)
+    failed = False
     try:
         if kind in ("issue-comment", "pr-comment"):
             comment(kind.split("-")[0], target, f"<!-- factory-write: {entry['id']} -->\n{value}")
@@ -727,6 +728,8 @@ def write_once(job, before, transition, kind, target, value, argv=None, cwd=None
         why = str(exc) if isinstance(exc, ValidationError) else "the command could not be started"
         raise Refused(f"{kind} was not sent: {why}") from None
     except Exception:  # a failed exit or a timeout proves nothing: read back once
+        failed = True
+    if failed or kind == "pr-merge":  # exit 0 of a merge may only mean it was queued
         outcome = observe(entry, cwd)
         if outcome == "contradiction":
             report_contradiction(before["id"], entry)
@@ -1770,9 +1773,6 @@ def cmd_merge(job):
         write_once(job, before, "merge", "pr-ready", job["pr"], "", ["pr", "ready", str(job["pr"])])
     write_once(job, before, "merge", "pr-merge", job["pr"], head,
                ["pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}", "--match-head-commit", head])
-    # Exit 0 may only have queued the pull request; its branch goes only once GitHub shows it merged.
-    require(pr_state(job) == "MERGED",
-            f"PR #{job['pr']} is not merged yet; the branch is kept; run job merge again once it is")
     # GitHub may already have deleted the branch on merge; the read-back then confirms the delete.
     write_once(job, before, "merge", "branch-delete", job["branch"], "",
                ["git", "push", "origin", "--delete", job["branch"]])
