@@ -118,6 +118,10 @@ CALL_SITES = {
         "scope; MAINTAINER REVIEW: it is a remote write with no per-effect nomination checkpoint")},
     "dispatch:command": {"status": "excluded", "reason": (
         "builds the argument vector of a role launch only; the launch itself is dispatch:main")},
+    "_nominated_runner:require_no_shell": {"status": "excluded", "reason": (
+        "offline tool inventory of a marked builder launch (D-04): COPILOT_OFFLINE is set and the only provider is "
+        "a loopback server in this process that answers 400, so no model is called and nothing is written; "
+        "dispatch:main calls it only right after a fresh check of the active comment")},
     "doctor:main": {"status": "excluded", "reason": (
         "environment self-check: copilot --version and gh auth status; no model call and no write")},
 }

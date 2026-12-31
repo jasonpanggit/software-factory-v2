@@ -210,6 +210,9 @@ def authorize_model_call(job, model, path, role=None):
     for field in ("intake_write", "spec_write", "build_write", "review_write", "approve_write"):
         if field in approval and type(approval[field]) is not bool:
             raise ValueError(f"{field} authorization must be a boolean")
+    if "nomination" in job:  # D-03: one per-job form covers every model call and role write
+        from _nominated_runner import require_form
+        require_form(job, approval)
     return approval
 
 
@@ -310,10 +313,20 @@ def main():
             argv.insert(argv.index("-p"), role_write_rule(job, args.role))
             if args.role == "builder":
                 argv.insert(argv.index("-p"), worktree_write_rule(job))
+        marked_builder = "nomination" in job and args.role == "builder"
+        if marked_builder:  # D-04: file view and edit tools only, and no shell
+            from _nominated_runner import BUILDER_TOOLS, require_no_shell
+            for flag in (f"--available-tools={','.join(BUILDER_TOOLS)}", "--deny-tool=shell"):
+                argv.insert(argv.index("-p"), flag)
         guard_role_git(job)
         # `command` always pins one; a marked launch without it is refused as unbound.
         session = argv[argv.index("--session-id") + 1] if "--session-id" in argv else None
         role_launch_boundary(job, args.role, approval, "before-acp", session_id=session)
+        if marked_builder:
+            # No copilot process starts without a fresh authority check before it, the inventory run included;
+            # that run can take a minute, so the check is made again before the model probe.
+            require_no_shell(argv, REPO)
+            role_launch_boundary(job, args.role, approval, "before-acp", session_id=session)
         reserve_role_launch(args.role, "acp")
         try:
             environment = os.environ.copy()

@@ -5,14 +5,18 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from http.client import HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,7 +28,7 @@ from _intake_admission import (REVISION, accepted_intake, active_action, check_a
                                staged_run)
 from _nominated_comment import Source
 from _nominated_evidence import ConfirmedMismatch
-from _nominated_git_guard import action_binding, scope as git_guard_scope
+from _nominated_git_guard import action_binding, provider_environment, scope as git_guard_scope
 from _nominated_grant import (NOMINATION_REFERENCE, PROTECTED, STEPS, capabilities, check_candidate, check_context,
                               check_role_budget, check_preflight, check_slot, checks_only, covers,
                               fresh_create_scope, nomination_provenance, pinned_inputs, provider_context, read_scope,
@@ -36,6 +40,7 @@ from _nominated_validation import (ORDINARY_APPROVALS, ORDINARY_LOCAL, ORDINARY_
                                    ROLES, child_approval, context, current_job, execute_command, next_operation, ordinary_steps,
                                    ordinary_decisions, validate_authorization)
 from _proof import evidence_digest
+from _proof_cli import TOKEN_NAMES
 from _validation_report import (checkpoint_action, checkpoint_verdict, checkpoints_for, expected_cards,
                                 persist_screenshot, refresh_report, verdicts)
 from _validation_state import (ACCEPTED_HOOKS, DECISION_REF, HOOK_MODES, MAX_RUN_BYTES, ORDINARY, RUN_ID,
@@ -807,6 +812,107 @@ def _check_comment(context, job):
                                     else "eligibility lost") from None
     except (AuthorityError, NominationBindingError, NominationStoreError) as error:
         raise CheckpointRefused(getattr(error, "category", "authority unreadable")) from None
+
+
+# ---- the builder without a shell, and the per-job form (D-03, D-04) ----
+
+# The file view and edit tools Copilot names for its models. Every other name, a shell above all, refuses.
+BUILDER_TOOLS = ("view", "grep", "glob", "create", "edit", "str_replace_editor", "apply_patch")
+PROBE_SECONDS = 60
+PROBE_BYTES = 16 * 1024 * 1024  # one request of the inventory run
+
+
+def _tool_name(tool):
+    """The name of one advertised tool, in any of the provider formats, or None."""
+    if isinstance(tool, dict):
+        for holder in (tool.get("function"), tool.get("custom"), tool):
+            if isinstance(holder, dict) and isinstance(holder.get("name"), str):
+                return holder["name"]
+    return None
+
+
+def require_no_shell(argv, root):
+    """D-04: show, before a marked builder is launched, which tools Copilot advertises for this profile, model and
+    flags. The launch's own arguments run with a fixed prompt, a new session and a temporary usage file against a
+    provider in this process that notes each request's tool names and answers 400, so no model and no GitHub is
+    asked and nothing is executed. Only at least one tool, with every name in BUILDER_TOOLS, passes. That a
+    session routed through GitHub advertises the same tools is assumed, not shown."""
+    seen = []  # the names of all requests; None for what could not be read
+
+    class Provider(BaseHTTPRequestHandler):
+        timeout = 30
+
+        def do_POST(self):
+            try:
+                length = int(self.headers["Content-Length"])
+                require(0 <= length <= PROBE_BYTES, "inventory request is too large")
+                tools = json.loads(self.rfile.read(length)).get("tools", [])
+                require(isinstance(tools, list), "inventory request is invalid")
+                seen.extend(_tool_name(tool) for tool in tools)
+            except Exception:  # what cannot be read may name anything
+                seen.append(None)
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    environment = {key: value for key, value in provider_environment(os.environ).items()
+                   if key not in TOKEN_NAMES and not key.startswith("COPILOT_PROVIDER")}
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        server.block_on_close = False  # a connection left open never holds the launch
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="factory-inventory-") as scratch:
+                probe = ["copilot", *argv[1:]]
+                for flag, value in (("--session-id", str(uuid.uuid4())),
+                                    ("--usage-output-file", str(Path(scratch) / "usage.json")), ("-p", "Reply OK.")):
+                    probe[probe.index(flag) + 1] = value
+                environment.update(COPILOT_OFFLINE="true",
+                                   COPILOT_PROVIDER_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1")
+                process = subprocess.Popen(probe, cwd=root, env=environment, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           start_new_session=True)
+                try:
+                    process.wait(timeout=PROBE_SECONDS)  # it fails: the provider refuses every request
+                finally:
+                    if process.poll() is None:  # with whatever it started
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait()
+        finally:
+            server.shutdown()
+            server.server_close()
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise ValidationError("builder shell control not shown") from None
+    require(seen and all(name in BUILDER_TOOLS for name in seen), "builder shell control not shown")
+
+
+def active_form(job):
+    """D-03: the per-job form under which a marked job acts now, as admission noted it for the authority's active
+    comment: its reference and whether it authorizes the merge. Anything missing or unreadable refuses."""
+    from _nomination_authority import AuthorityError
+    from _nomination_store import NominationBindingError, NominationStoreError
+
+    context = active_context()
+    require(context is not None, "nomination state is not connected")
+    try:
+        active = context.authority.load(job)["active"]
+    except (AuthorityError, NominationBindingError, NominationStoreError):
+        raise ValidationError("the per-job form of the job cannot be read") from None
+    note = read_intake_note(context.state_root, f"c-{active['comment_id']}.json")
+    require(note is not None and note.get("key") == active["key"]
+            and isinstance(note.get("form_reference"), str) and DECISION_REF.fullmatch(note["form_reference"])
+            and type(note.get("merge_authorized")) is bool,
+            "no per-job form is recorded for the job's active comment")
+    return {key: note[key] for key in ("form_reference", "merge_authorized")}
+
+
+def require_form(job, approval):
+    """Refuse an approval of a marked job that does not carry the reference of its per-job form."""
+    require(approval.get("form_reference") == active_form(job)["form_reference"],
+            "approval does not carry the reference of the job's per-job form")
 
 
 @contextmanager

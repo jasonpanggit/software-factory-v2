@@ -2397,10 +2397,22 @@ def runner_inputs(job):
             "checks_digest": evidence_digest(checks), "config_digest": evidence_digest(config)}
 
 
+def require_handoff(job):
+    """D-04: a marked builder has no shell, so it cannot have run the checks: it hands them to the factory. A
+    report that says READY, or that does not hand over, is refused."""
+    report = job_dir(job["id"]) / "build.md"
+    require(report.exists()
+            and report.read_text().splitlines()[:2] == ["STATUS: BLOCKED", "HANDOFF: checks-only/v1"],
+            "build.md of this job must start with STATUS: BLOCKED and HANDOFF: checks-only/v1; "
+            "the factory runs the checks")
+
+
 def cmd_runner_check(job, approval_path):
     prior = job.get("runner_check") or {}
     require(prior.get("status") != "started",
             "a runner check was interrupted; inspect before recovery")
+    if "nomination" in job:  # D-04
+        require_handoff(job)
     inputs = runner_inputs(job)
     try:
         approval = json.loads(Path(approval_path).read_text())
@@ -2419,6 +2431,9 @@ def cmd_runner_check(job, approval_path):
             and job["issue_url"].lower()
             == f"https://github.com/{repository}/issues/{job['issue']}".lower(),
             "runner check approval does not match the attempt and its exact inputs")
+    if "nomination" in job:  # D-03
+        from _nominated_runner import require_form
+        require_form(job, approval)
     attempts = job.setdefault("runner_check_attempts", [])
     require(not any(item.get("authorization_id") == approval["authorization_id"] for item in attempts),
             "runner check approval has already been used")
@@ -2526,6 +2541,8 @@ def cmd_candidate(job):
                     and not marker.parent.is_symlink() and not marker.is_symlink() and marker.is_file()
                     and marker.read_text() == FAILURE_MARKER_CONTENT,
                     "sandbox failure marker is unauthorized, altered or unconfirmed")
+    if "nomination" in job:  # D-04: READY is refused before anything is committed
+        require_handoff(job)
     snapshot = builder_or_runner_snapshot(job)
     base = previous["head"] if previous else git(job, "rev-parse", f"origin/{BASE}").stdout.strip()
     try:
@@ -2613,8 +2630,8 @@ def cmd_publish(job, approval_path):
     candidate = job.get("candidate") or {}
     require(candidate.get("publication") == "not-started",
             "publication already started or candidate is missing; inspect before recovery")
-    if first_line(job_dir(job["id"]) / "build.md") == "STATUS: BLOCKED":
-        check_committed_runner_evidence(job)
+    if "nomination" in job or first_line(job_dir(job["id"]) / "build.md") == "STATUS: BLOCKED":
+        check_committed_runner_evidence(job)  # a marked job is never published without the factory's checks
     try:
         approval = json.loads(Path(approval_path).read_text())
     except (OSError, ValueError) as exc:
@@ -2626,6 +2643,9 @@ def cmd_publish(job, approval_path):
             and isinstance(approval.get("repository"), str)
             and isinstance(approval.get("operator"), str),
             "publication approval does not match this candidate")
+    if "nomination" in job:  # D-03
+        from _nominated_runner import require_form
+        require_form(job, approval)
     repository = origin_repository(job)
     require(approval["repository"].lower() == repository.lower(),
             "publication approval does not match origin")
