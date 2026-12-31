@@ -16,12 +16,36 @@ from intake_fixtures import AUTHOR_ID, ISSUE, LIMITS, LOGIN, REPOSITORY_ID, Inta
 from test_intake_admission import INTERRUPT
 
 import _nomination_store
+from _nominated_runner import INTAKE_LIMITS
 from _nomination_authority import NominationAuthority
 from _nomination_provenance import Nomination, bound_digest
 from _nomination_store import Limits, NominationStore
 
 JOB_ID, NEXT_ID = "001-add-a-number", "002-add-a-number"
 DAY = 86400
+
+# Runs the checkout's real `job` with other store limits, or ends the process after the first call of one
+# function, which no fake boundary can reach.
+PATCHED = r"""
+import importlib, json, os, runpy, sys
+script, limits, crash_at = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
+sys.path.insert(0, os.path.dirname(script))
+import _nominated_runner
+import _nomination_store
+_nominated_runner.INTAKE_LIMITS.update(limits)
+if crash_at:
+    first, name = crash_at.split(".")
+    owner = getattr(_nomination_store, first, None) or importlib.import_module(first)
+    real = getattr(owner, name)
+
+    def crash(*args, **kwargs):
+        if name != "mark_job_terminal":  # that one ends before the records change
+            real(*args, **kwargs)
+        os._exit(86)
+
+    setattr(owner, name, crash)
+runpy.run_path(script)["main"](sys.argv[4:])
+"""
 
 
 class ReceiptCase(IntakeCase):
@@ -61,6 +85,17 @@ class ReceiptCase(IntakeCase):
     def allow_new(self, job_id=JOB_ID, *, root=None):
         approval = self.operator_approval("allow-new", job=job_id, issue=ISSUE)
         self.ok("allow-new", job_id, approval, root=root)
+
+    def patched(self, *args, limits=None, crash_at="", root=None, code=0):
+        """`job` in a process with other store limits, or one that ends after the first call of `crash_at`, as a
+        crash does."""
+        root = self.root if root is None else root
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", PATCHED, str(root / "factory" / "bin" / "job"),
+             json.dumps(limits or {}), crash_at, *map(str, args)],
+            cwd=root, capture_output=True, text=True, check=False, timeout=120, stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, code, f"{args}: {result.stdout}{result.stderr}")
+        return result
 
     def events(self, action):
         """The logged operator events of one action, in order."""
@@ -103,7 +138,9 @@ class CutoffTests(ReceiptCase):
 
     def test_a_record_settled_late_does_not_move_the_end_of_its_job(self):
         self.admitted()
-        self.finish(JOB_ID, ago=3600)  # saved without settling the store record
+        # The job ended an hour ago and its settlement was missed: the record still has no end.
+        job = {**self.job_json(JOB_ID), "stage": "merged", "ended": timestamp(self.now - 3600)}
+        (self.jobs / JOB_ID / "job.json").write_text(json.dumps(job))
         self.assertIsNone(self.record(5001)["terminal_at"])
         self.assertEqual(self.said(5002, 4000), "IGNORED_DUPLICATE")
         self.assertGreaterEqual(self.record(5001)["terminal_at"], self.now)  # settled now, an hour late
@@ -149,13 +186,135 @@ class CutoffTests(ReceiptCase):
         self.assertNotIn(5004, self.records())
 
 
-class GoneCheckoutTests(ReceiptCase):
-    """INTAKE-04 and OPER-02: a job whose admitting checkout is gone has an approved, logged way out."""
+class LimitTests(ReceiptCase):
+    """T-12-12: spam reaches the declared limits and never makes the state unreadable."""
+
+    def test_at_the_tombstone_ceiling_less_headroom_a_new_request_is_refused(self):
+        limits = {"tombstone_ceiling": 4, "resume_headroom": 2}
+        self.post(5001, 600)
+        self.post(5002, 500)
+        self.post(5003, 60)
+
+        output = self.patched("intake", ISSUE, limits=limits).stdout
+
+        self.assertEqual(output, "comment 5001: QUEUED\ncomment 5002: IGNORED_DUPLICATE\n"
+                                 "comment 5003: rejected tombstone ceiling\n")
+        self.assertEqual(self.records(), {5001: "QUEUED", 5002: "IGNORED_DUPLICATE"})
+        self.assertEqual(self.audit(), ["tombstone ceiling"])
+
+    def test_a_command_keeps_only_the_declared_number_of_audit_records(self):
+        write_owner(self.allowlist, {"version": 1, "users": []})
+        for comment_id in range(5001, 5008):
+            self.post(comment_id, 60)
+
+        self.patched("intake", ISSUE, limits={"audit_retention": 3})
+
+        self.assertEqual(self.audit(), ["ineligible"] * 3)
+        self.assertEqual(self.records(), {})
+
+    def test_the_audit_at_its_declared_size_stays_readable(self):
+        store = NominationStore(
+            self.state / "nominations", Limits(**INTAKE_LIMITS, concurrency=1), lambda: self.now,
+            self.root / "factory" / ".creation.lock", self.jobs)
+        key = f"{REPOSITORY_ID}:{ISSUE}:{10 ** 12}"
+        for number in range(250):  # the largest kind of audit record
+            store.audit_transition(key, AUTHOR_ID, f"{REPOSITORY_ID}:{ISSUE}:{10 ** 12 + number}", AUTHOR_ID)
+
+        self.assertEqual((INTAKE_LIMITS["audit_retention"], len(store.audit_records())), (200, 200))
+        self.assertLess((self.state / "nominations" / "audit.json").stat().st_size, 65536)
+
+
+class RepeatTests(ReceiptCase):
+    """Repeats and interrupted steps give the records of one uninterrupted run."""
+
+    def store_files(self):
+        return {path.name: path.read_bytes() for path in (self.state / "nominations").glob("n-*.json")}
+
+    def test_the_same_comments_processed_twice_give_the_same_records(self):
+        self.post(5001, 600)
+        self.post(5002, 60)
+        self.ok("intake", ISSUE)
+        before = self.store_files()
+
+        self.assertEqual(self.ok("intake", ISSUE),
+                         "comment 5001: IGNORED_DUPLICATE\ncomment 5002: IGNORED_DUPLICATE\n")
+
+        self.assertEqual(self.store_files(), before)
+
+    def test_a_crash_between_records_gives_the_same_records(self):
+        self.post(5001, 600)
+        self.post(5002, 60)
+        crashed = self.patched("intake", ISSUE, crash_at="NominationStore.admit", code=86)
+        self.assertEqual((crashed.stdout, self.records()), ("", {5001: "QUEUED"}))
+
+        self.ok("intake", ISSUE)
+
+        self.assertEqual(self.records(), {5001: "QUEUED", 5002: "IGNORED_DUPLICATE"})
+        self.assertEqual(self.offer()["comment_id"], 5001)
+
+    def test_a_shared_pause_writes_nothing(self):
+        self.post(5001, 600)
+        write_owner(self.state / "controller" / "shared-pause.json", "{}")
+
+        self.refused("shared pause", "intake", ISSUE)
+
+        self.assertEqual((self.records(), self.audit()), ({}, []))
+        self.assertFalse((self.state / "intake").exists())
+
+    def test_a_shared_pause_recorded_during_intake_consumes_no_obsolete_comment(self):
+        self.admitted()
+        self.finish(JOB_ID, ago=3600)
+        self.post(5002, 4000)
+        self.set_gh(mutations=[{"after": "/permission",
+                                "write": str(self.state / "controller" / "shared-pause.json")}])
+
+        output = self.ok("intake", ISSUE)
+
+        self.assertIn("comment 5002: deferred (shared pause)\n", output)
+        self.assertEqual(self.records(), {5001: "ADMITTED"})
+
+
+class TwoCheckoutCase(ReceiptCase):
+    """Two checkouts with the same origin and HOME, so one account and one store."""
 
     def setUp(self):
         super().setUp()
         self.other = self.tools / "checkout-b"
-        shutil.copytree(self.root, self.other)  # the same code and origin, before any job
+        shutil.copytree(self.root, self.other)  # before any job
+
+    def move_claim(self, source, target):
+        self.ok("controller-release", root=source)
+        output = self.ok("controller-claim", root=target)
+        os.environ["FACTORY_CONTROLLER"] = re.search(r"FACTORY_CONTROLLER=(\S+)", output)[1]
+
+
+class SharedStoreTests(TwoCheckoutCase):
+    """INTAKE-03: one queued or active job per issue, and job ids are never reused."""
+
+    def test_two_checkouts_share_one_job_per_issue_and_one_number_sequence(self):
+        issue = {"title": "Add a number", "body": "An offline fixture."}
+        self.set_gh(issues={str(ISSUE): issue, "8": issue})
+        self.assertEqual(self.said(5001, 7200), "QUEUED")
+        self.move_claim(self.root, self.other)
+        self.assertEqual(self.said(5002, 7100, root=self.other), "IGNORED_DUPLICATE")  # queued in A
+        self.assertEqual(self.admit(root=self.other), JOB_ID)
+        self.assertEqual(self.said(5003, 7000, root=self.other), "IGNORED_DUPLICATE")  # active in B
+        self.finish(JOB_ID, ago=3600, root=self.other)
+        self.move_claim(self.other, self.root)
+
+        # The end in B settled the record, so A sees it and its cutoff.
+        self.assertEqual(self.said(5004, 4000), "IGNORED_DUPLICATE")
+        self.assertEqual(self.said(5005, 60), "QUEUED")
+
+        self.assert_new_job(5005)
+        self.assertEqual(self.job_folders(), [NEXT_ID])
+
+
+class GoneCheckoutTests(TwoCheckoutCase):
+    """INTAKE-04 and OPER-02: a job whose admitting checkout is gone has an approved, logged way out."""
+
+    def setUp(self):
+        super().setUp()
         self.away = self.tools / "checkout-a-away"
 
     def take_over_while_gone(self):
@@ -205,6 +364,19 @@ class GoneCheckoutTests(ReceiptCase):
         self.admitted()
         self.take_over_while_gone()
         self.assert_abandoned_unknown()
+
+    def test_an_interrupted_abandon_is_completed_by_running_it_again(self):
+        self.admitted()
+        self.take_over_while_gone()
+        for crash_at in ("NominationStore.mark_job_terminal", "_safety_state.finish_action"):
+            with self.subTest(crash_at):
+                approval = self.operator_approval("abandon", job=JOB_ID, issue=ISSUE, processes_stopped=True)
+                self.patched("abandon", JOB_ID, approval, crash_at=crash_at, root=self.other, code=86)
+
+        self.abandon(root=self.other)
+
+        self.assertEqual(self.records(), {5001: "abandoned-unknown"})
+        self.assertEqual(self.events("abandon")[-1]["stage"], "done")
 
     def test_abandon_refuses_while_the_owning_checkout_is_readable(self):
         self.admitted()

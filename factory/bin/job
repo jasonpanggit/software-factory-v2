@@ -245,7 +245,9 @@ def load(job_id):
 
 
 def save(job):
-    if "admission" in job:
+    # A finished nomination-bound job is saved durably, which settles its store record at once: another checkout
+    # of this account would otherwise still see the job as active.
+    if "admission" in job or "nomination" in job and job.get("stage") in TERMINAL:
         return save_durable(job, "admitted job state")
     if job.get("pipeline") == "nominated":
         job["updated"] = now()
