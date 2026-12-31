@@ -648,6 +648,7 @@ async function refreshDrawer() {
   } catch (err) {
     // Earlier content must not stay on screen as if it were current.
     $('d-doc').innerHTML = '<p class="note">Could not refresh this job</p>'
+    $('d-files').innerHTML = ''
     openText = undefined
     throw err
   }

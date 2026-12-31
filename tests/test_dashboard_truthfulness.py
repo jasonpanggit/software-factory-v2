@@ -173,6 +173,7 @@ failures[`jobs/${ID}/`] = 500
 await poll()
 assert(!doc().includes('Earlier issue text'), doc())
 assert(doc().includes('Could not refresh this job'), doc())
+assert.strictEqual(elements['d-files'].innerHTML, '')
 delete failures[`jobs/${ID}/`]
 await poll()
 assert(doc().includes('Earlier issue text'), doc())
