@@ -14,6 +14,7 @@ branch modifies or deletes a file matching config.json `protected_paths`
 
 import fnmatch
 import json
+import os
 import subprocess
 import sys
 import time
@@ -86,6 +87,20 @@ def gate(job_id, merge):
         require_worker(REPO, FACTORY / "jobs", job, {"committed-gate", "runner-before"})
     except (OSError, ValueError, ValidationError):
         die("admitted job checks require a confirmed active controller action")
+    from contextlib import ExitStack
+    from _nominated_runner import ControllerRefused, controller_command
+
+    with ExitStack() as held:  # D-05: held for the whole gate
+        try:
+            lease = held.enter_context(controller_command(REPO, command="gate", environment=os.environ))
+            lease.require_job(job, command="gate")
+        except ControllerRefused as exc:
+            die(str(exc))
+        check_job(job_id, job, merge)
+
+
+def check_job(job_id, job, merge):
+    """Run the checks of a job the caller holds the controller command for."""
     worktree = job["worktree"]
     if job["round"] < 1:
         die(f"{job_id} hasn't started a build round")

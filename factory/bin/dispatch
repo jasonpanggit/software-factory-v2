@@ -252,6 +252,7 @@ def main():
     parser.add_argument("--print", dest="print_only", action="store_true")
     parser.add_argument("--authorization", type=Path)
     args = parser.parse_args()
+    held = None
     try:
         if Path(args.job_id).name != args.job_id or args.job_id in {".", ".."}:
             raise ValueError("use a job id, not a path")
@@ -269,6 +270,12 @@ def main():
         if args.print_only:
             print(json.dumps(argv))
             return
+        from contextlib import ExitStack
+        from _nominated_runner import controller_command
+
+        held = ExitStack()  # D-05: held for the whole launch, also outside the Git guard
+        held.enter_context(controller_command(REPO, command="dispatch", environment=os.environ)).require_job(
+            job, command="dispatch", role=args.role)
         if not shutil.which("copilot"):
             raise ValueError("Copilot CLI is not installed")
         model = argv[argv.index("--model") + 1]
@@ -372,6 +379,9 @@ def main():
         sys.exit(result.returncode)
     except (Blocked, OSError, ValueError, KeyError, TypeError, ValidationError) as exc:
         sys.exit(f"dispatch: {exc}")
+    finally:
+        if held is not None:
+            held.close()
 
 
 if __name__ == "__main__":

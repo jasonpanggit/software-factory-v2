@@ -253,11 +253,11 @@ class FactoryTestCase(unittest.TestCase):
     def environment(self, token=None, **more):
         return {**os.environ, **({} if token is None else {"FACTORY_CONTROLLER": token}), **more}
 
-    def run_tool(self, tool, *args, token="", text=None, **more):
+    def run_tool(self, tool, *args, token="", stdin="", **more):
         """The checkout's real command; `token` "" is session A's, None is none."""
         return subprocess.run([sys.executable, "-B", str(self.root / "factory" / "bin" / tool), *map(str, args)],
                               cwd=self.root, env=self.environment(self.token if token == "" else token, **more),
-                              input=text or "", capture_output=True, text=True, check=False, timeout=120)
+                              input=stdin, capture_output=True, text=True, check=False, timeout=120)
 
     def job(self, *args, **kwargs):
         return self.run_tool("job", *args, **kwargs)
@@ -437,7 +437,7 @@ class BoundaryTests(FactoryTestCase):
         before = self.snapshot()
         for tool, args in self.acting(job_id):
             with self.subTest(tool=tool, command=args[0]):
-                error = self.refused(text, *args, tool=tool, token=token, text="feedback\n")
+                error = self.refused(text, *args, tool=tool, token=token, stdin="feedback\n")
                 self.assertIn("controller check refused", error)
                 self.assertEqual(self.snapshot(), before)
 
@@ -526,9 +526,13 @@ class BoundaryTests(FactoryTestCase):
 
     def test_dispatch_refuses_a_builder_while_the_resume_check_is_open(self):
         job_id = self.create()
-        self.edit_job(job_id, stage="build", round=1, agents=None,
-                      resume_check={"at": "2026-01-01T00:00:00Z", "round": 1, "passed": False})
+        self.accept(job_id)
+        self.ok("advance", job_id, "spec")
+        self.build(job_id)
+        self.edit_job(job_id, resume_check={"at": "2026-01-01T00:00:00Z", "round": 1, "passed": False})
         self.refused(REFUSED + "builder is refused", job_id, "builder", tool="dispatch")
+        self.assertEqual(self.log("copilot.log"), [])
+        self.refused(REFUSED + "builder is refused", "controller-check", job_id, "builder")
 
 
 class ResetTests(FactoryTestCase):

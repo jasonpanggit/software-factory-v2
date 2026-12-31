@@ -30,8 +30,20 @@ Usage:
   job state-setup ID OWNER/NAME [--reset APPROVAL]
                                  create the account safety state for one repository, or replace it
                                  with a maintainer's approval file (never automatic)
+  job controller-init            create the ownership record of this account's target, once
+  job controller-status          holder, pause and interrupted operator actions (no token needed)
+  job controller-claim [OVERRIDE]  hold the target for a new session and print its token once
+  job controller-check [<job> <role>]  before spawning an agent or writing to GitHub
+  job controller-release         give the target up at a clean finish
+  job controller-takeover [APPROVAL [OVERRIDE]]  move a held claim on the maintainer's approval
+  job reconcile <job>            read back the job's unconfirmed GitHub writes; sends nothing
+  job clear-pause APPROVAL       remove the shared pause on the maintainer's approval
+  job abandon <job> APPROVAL     retire a job on the maintainer's approval
+  job allow-new <job> APPROVAL   allow a new job for an abandoned job's issue
 
 <job> is a job id (004-dark-mode) or an issue number (12).
+
+Every other command that acts needs the session token in FACTORY_CONTROLLER.
 """
 
 import fcntl
@@ -1310,11 +1322,21 @@ def nomination_published(nomination):
 
 def cmd_state_setup(repository_id, repository, *, approval=None):
     """The one command that creates the account safety state; `approval` names a maintainer's reset approval."""
+    import contextlib
     import time
 
+    from _controller_claim import ClaimError, carry_retired, require_intact
     from _safety_state import (StateError, finish, locked, prepare_state_directory, read_reset_approval,
                                require_fresh, retire, state_directory, use_reset_approval)
     from _state_genesis import GenesisError, create_genesis, verify
+    from _validation_state import write_private
+
+    def intact(state_root, target):
+        """A reset treats lost or damaged session and retired state as unhealthy too."""
+        found = verify(state_root, target)
+        require_intact(state_root, target)
+        return found
+
 
     require(type(repository_id) is int and repository_id > 0, "repository id must be a positive integer")
     require(isinstance(repository, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository),
@@ -1330,17 +1352,29 @@ def cmd_state_setup(repository_id, repository, *, approval=None):
                 require_fresh(REPO)
             else:
                 approved = read_reset_approval(approval, REPO, repository_id, repository)
-                use_reset_approval(approval, REPO, approved, verify_genesis=verify)
+                use_reset_approval(approval, REPO, approved, verify_genesis=intact)
+                events = state_directory() / "events"
+                if events.is_dir():  # kept with the retired state if the reset stops before it ends
+                    started = {"version": 1, "kind": "reset-started", "at": now, "reason": approved["reason"],
+                               "replaces": approved["replaces"]}
+                    with contextlib.suppress(OSError, ValidationError), open_directory(events) as directory:
+                        write_private(directory, f"e-{now}-{uuid.uuid4().hex}.json",
+                                      (json.dumps(started, sort_keys=True) + "\n").encode(), replace=False)
                 event.update(kind="reset", reason=approved["reason"], replaces=approved["replaces"],
                              retired=retire(now))
             prepare_state_directory()
             genesis = create_genesis(state_directory(), target, clock=lambda: now)
+            unread = carry_retired(state_directory()) if approval is not None else []
+            if unread:
+                event["unread_retired"] = unread
             finish({**target, "genesis_id": genesis["genesis_id"], "created_at": now, "comment_cutoff": now},
                    {**event, "genesis_id": genesis["genesis_id"]})
-    except (StateError, GenesisError) as exc:
+    except (StateError, GenesisError, ClaimError) as exc:
         raise Refused(str(exc)) from None
     print(f"safety state {event['kind']} done for {repository}; "
           "/factory run comments created up to now are refused")
+    if unread:
+        print(f"warning: these retired records cannot be read and are not carried over: {', '.join(unread)}")
 
 
 def require_safety_state(block):
@@ -2321,7 +2355,6 @@ def cmd_summary(args):
 
 
 # ---- the controller session (Phase 11, D-01 to D-04, D-06) -------------------
-# main() does not dispatch these commands yet.
 
 CONTROLLER_ROLES = ("intake", "spec-writer", "builder", "reviewer-code", "reviewer-security", "reviewer-ux",
                     "reviewer-ui", "approver", "github-write")
@@ -2714,7 +2747,6 @@ def cmd_controller_takeover(approval=None, override=None):
 
 
 # ---- operator exits (Phase 11, D-13 to D-15) -----------------------------------
-# main() does not dispatch these commands yet.
 
 ATTESTED_STOPPED = ("attested, not verified: nothing from this job, including background agents and checks, "
                     "is still running")
@@ -3026,15 +3058,33 @@ def main(argv):
         print(__doc__.strip())
         return
     cmd, args = argv[0], argv[1:]
+    held = lease = None
 
     def effect():
-        return resolve_for_effect(args[0], cmd, args[1] if cmd == "advance" else None)
+        job = resolve_for_effect(args[0], cmd, args[1] if cmd == "advance" else None)
+        if lease is not None:
+            lease.require_job(job, command=cmd)
+        return job
 
     try:
-        if cmd not in {"queue", "create", "summary", "state-setup"} and args:
+        # The first argument of these three is an approval file, not a job.
+        if cmd not in {"queue", "create", "summary", "state-setup", "controller-claim", "controller-takeover",
+                       "clear-pause"} and args:
             subject = args[0]
             require_unprotected_effect(REPO, issue=int(subject) if subject.isdigit() else None,
                                        job_id=None if subject.isdigit() else subject)
+        if cmd in {"state-setup", "summary", "runner-inputs"}:
+            # They run no controller check, so nothing else keeps the session from the git and gh they start.
+            for name in ("FACTORY_CONTROLLER", "FACTORY_CONTROLLER_COMMAND"):
+                os.environ.pop(name, None)
+        elif cmd not in {"controller-init", "controller-status", "controller-claim", "controller-check",
+                         "controller-takeover", "controller-release", "clear-pause"}:  # each checks for itself
+            from contextlib import ExitStack
+            from _nominated_runner import controller_command
+
+            held = ExitStack()  # D-05: held for the whole command
+            lease = held.enter_context(controller_command(REPO, command=cmd, environment=os.environ,
+                                                          verify_origin=True))
         if cmd == "queue" and not args:
             cmd_queue()
         elif cmd == "create" and len(args) == 1 and args[0].isdigit():
@@ -3104,12 +3154,38 @@ def main(argv):
             cmd_summary(args)
         elif cmd == "state-setup" and len(args) in (2, 4) and args[0].isdigit() and args[2:3] in ([], ["--reset"]):
             cmd_state_setup(int(args[0]), args[1], approval=args[3] if len(args) == 4 else None)
+        elif cmd == "controller-init" and not args:
+            cmd_controller_init()
+        elif cmd == "controller-status" and not args:
+            cmd_controller_status()
+        elif cmd == "controller-claim" and len(args) <= 1:
+            cmd_controller_claim(*args)
+        elif cmd == "controller-check" and len(args) in (0, 2):
+            cmd_controller_check(*args)
+        elif cmd == "controller-release" and not args:
+            cmd_controller_release()
+        elif cmd == "controller-takeover" and len(args) <= 2:
+            cmd_controller_takeover(*args)
+        elif cmd == "reconcile" and len(args) == 1:
+            job = resolve(args[0])
+            require_unprotected_effect(REPO, job_id=job["id"], issue=job["issue"])
+            lease.require_job(job, command=cmd)
+            cmd_reconcile(job)
+        elif cmd == "clear-pause" and len(args) == 1:
+            cmd_clear_pause(args[0])
+        elif cmd == "abandon" and len(args) == 2:
+            cmd_abandon(*args)
+        elif cmd == "allow-new" and len(args) == 2:
+            cmd_allow_new(*args)
         else:
             die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
     except (Refused, ValueError, ValidationError) as e:
         die(str(e))
     except OSError:
         die("local job state is unavailable; inspect before retrying")
+    finally:
+        if held is not None:
+            held.close()
 
 
 if __name__ == "__main__":

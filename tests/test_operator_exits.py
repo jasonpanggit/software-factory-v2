@@ -3,7 +3,7 @@ plan 11-03).
 
 Offline. Every test sets HOME to a temporary directory, creates real safety state and a real session, and calls the
 functions of a checkout copy's real job script inside a real controller command. `gh` is a fake that answers only
-reads. main() dispatches none of these commands yet.
+reads. The commands through main() are in test_controller_enforcement.
 """
 
 import contextlib
@@ -349,6 +349,11 @@ class AbandonTests(OperatorTestCase):
             self.script()["advance"](dict(job), "abandoned")
         errors = io.StringIO()
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(errors):
+            self.ns()["main"](["advance", "001-job", "abandoned"])
+        self.assertIn("controller check refused: no controller session", errors.getvalue())
+        errors = io.StringIO()
+        with patch.dict(os.environ, {"FACTORY_CONTROLLER": self.token}), \
+                self.assertRaises(SystemExit), contextlib.redirect_stderr(errors):
             self.ns()["main"](["advance", "001-job", "abandoned"])
         self.script()["close_intake_locks"]()
         self.assertIn("not a legal transition", errors.getvalue())

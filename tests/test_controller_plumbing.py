@@ -1,11 +1,12 @@
 """What a factory child of a running command receives (HOST-03, D-01; plan 11-05).
 
 Offline. Every test sets HOME to a temporary directory; the lock cases use real safety state, real locks and real
-child processes. The token is synthetic, and only the presence of the two variables is ever printed. No running
-command is refused by anything here.
+child processes. The token is synthetic, and only the presence of the two variables is ever printed. The launch
+cases run the real controller check of `dispatch` (plan 11-08).
 """
 
 import ast
+import contextlib
 import json
 import os
 import runpy
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +26,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import _controller_claim
 import _nominated_executor
 import _nominated_validation
+import controller_fixtures
 import test_controller_session as session  # a module import: its TestCases must not be collected here
 from _config import check_environment, nominated_policy, worker_policy
 from _nominated_git_guard import provider_environment
@@ -139,7 +142,7 @@ class FactoryChildTests(session.SessionTestCase):
                     self.assertIsNone(spy.call_args.kwargs["env"])
 
     def test_the_real_route_child_passes_both_job_calls(self):
-        self.checked_script("job")  # stands in for `job`, which does not run the check until 11-08
+        self.checked_script("job")  # stands in for `job`, so that only the check of each call is logged
         config = json.loads((CODE.parent / "config.json").read_text())
         folder = self.root / "factory" / "jobs" / "001-job"
         folder.mkdir(parents=True)
@@ -205,7 +208,9 @@ class FactoryChildTests(session.SessionTestCase):
 
 
 class LaunchEnvironmentTests(unittest.TestCase):
-    """The real `dispatch.main` and model probe in a temporary checkout, with a fake copilot on PATH."""
+    """The real `dispatch.main` and model probe in a temporary checkout, with a fake copilot on PATH. `dispatch`
+    runs the real controller check, so the test holds a real session; a factory child's nonce comes from a real
+    process that holds the command, as the runner does around `dispatch`."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -237,11 +242,36 @@ class LaunchEnvironmentTests(unittest.TestCase):
             "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}", **GIVEN})
         environment.start()
         self.addCleanup(environment.stop)
+        self.token = controller_fixtures.hold_controller(self, checkout=self.root, repository="example/project")
+        self.tools = tools
         self.dispatch = runpy.run_path(str(CODE / "dispatch"))["main"].__globals__
         self.dispatch.update(REPO=self.root, FACTORY=self.factory)
 
-    def launch(self, *, nominated, guard=False):
-        """Run dispatch for the intake role; returns the call that started the role."""
+    @contextlib.contextmanager
+    def running_command(self):
+        """Another process holds this session's command for the length of the block; yields its nonce."""
+        ready, go = self.tools / "ready", self.tools / "go"
+        environment = {key: value for key, value in os.environ.items() if key != "FACTORY_CONTROLLER_COMMAND"}
+        environment["FACTORY_CONTROLLER"] = self.token
+        process = subprocess.Popen([sys.executable, "-B", "-c", session.CHILD, str(CODE), str(self.root), "hold",
+                                    str(ready), str(go)], env=environment, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        try:
+            end = time.monotonic() + 60
+            while not ready.exists():
+                self.assertIsNone(process.poll(), "the holder ended early")
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.01)
+            yield json.loads(ready.read_text())["nonce"]
+        finally:
+            go.touch()
+            process.communicate(timeout=60)
+            ready.unlink(missing_ok=True)
+            go.unlink()
+
+    def launch(self, *, nominated, guard=False, code=0):
+        """Run dispatch for the intake role; returns the call that started the role and the environment the role
+        got: the given one, else what it inherited from os.environ at the call."""
         model_policy = nominated_policy(self.config) if nominated else worker_policy(self.config, False)
         (self.folder / "job.json").write_text(json.dumps({
             "id": "001-job", "issue": 1, "stage": "intake", "round": 0, "pr": None, "branch": "factory/001-job",
@@ -258,39 +288,71 @@ class LaunchEnvironmentTests(unittest.TestCase):
             overrides["git_guard_active"] = lambda: True
         (self.folder / "intake.md").unlink(missing_ok=True)
         self.log.unlink(missing_ok=True)
+        real, received = subprocess.run, []
+
+        def record(*args, **kwargs):
+            environment = kwargs.get("env")
+            received.append(dict(os.environ if environment is None else environment))
+            return real(*args, **kwargs)
+
         with patch.dict(self.dispatch, overrides), patch.object(sys, "argv", argv), \
-                patch.object(subprocess, "run", wraps=subprocess.run) as run, \
+                patch.object(subprocess, "run", side_effect=record) as run, \
                 self.assertRaises(SystemExit) as ended:
             self.dispatch["main"]()
+        if code != 0:
+            self.assertIn(code, str(ended.exception.code))
+            return run.call_args, None
         self.assertEqual(ended.exception.code, 0)
-        return run.call_args
+        return run.call_args, received[-1]
 
     def started(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
+    PATHS = (("ordinary", {"nominated": False}, [["role", []]], {"cwd", "env"}),
+             ("nominated, guard active", {"nominated": True, "guard": True}, [["probe", []], ["role", []]],
+              {"cwd", "env"}),
+             ("nominated, guard inactive", {"nominated": True}, [["probe", []], ["role", []]], {"cwd"}))
+
     def test_no_role_or_probe_gets_the_session_on_any_launch_path(self):
-        for label, options, expected in (
-                ("ordinary", {"nominated": False}, [["role", []]]),
-                ("nominated, guard active", {"nominated": True, "guard": True}, [["probe", []], ["role", []]]),
-                ("nominated, guard inactive", {"nominated": True}, [["probe", []], ["role", []]])):
+        for label, options, expected, keywords in self.PATHS:
             for given in (SESSION, SESSION[:1], SESSION[1:]):
                 with self.subTest(label, given=given), patch.dict(os.environ):
                     for name in set(SESSION) - set(given):
                         del os.environ[name]
-                    call = self.launch(**options)
+                    nested = "FACTORY_CONTROLLER_COMMAND" in given
+                    with (self.running_command() if nested else contextlib.nullcontext()) as nonce:
+                        if nested:
+                            os.environ["FACTORY_CONTROLLER_COMMAND"] = nonce
+                        call, received = self.launch(**options)
                     self.assertEqual(self.started(), expected)
-                    self.assertEqual(set(call.kwargs), {"cwd", "env"})
-                    self.assertEqual(set(SESSION) & set(call.kwargs["env"]), set())
-                    self.assertEqual(call.kwargs["env"]["PATH"], os.environ["PATH"])
+                    self.assertEqual(set(call.kwargs), keywords)
+                    self.assertEqual(set(SESSION) & set(received), set())
+                    self.assertEqual(received["PATH"], os.environ["PATH"])
+                    self.assertEqual(received["GH_REPO"], "github.com/example/project")
                     self.assertEqual({name for name in SESSION if name in os.environ}, set(given))
 
     def test_without_the_session_the_launches_are_built_as_before(self):
         for name in SESSION:
-            del os.environ[name]  # restored by the patch.dict of setUp
-        self.assertEqual(self.launch(nominated=False).kwargs, {"cwd": self.root, "env": None})
-        self.assertEqual(self.launch(nominated=True).kwargs, {"cwd": self.root})
-        self.assertEqual(self.launch(nominated=True, guard=True).kwargs,
-                         {"cwd": self.root, "env": provider_environment(os.environ)})
+            del os.environ[name]  # restored by the patch.dict of setUp; the adopted session is still this one's
+        bound = {**os.environ, "GH_REPO": "github.com/example/project"}
+        for options, expected in (({"nominated": False}, {"cwd": self.root, "env": None}),
+                                  ({"nominated": True}, {"cwd": self.root}),
+                                  ({"nominated": True, "guard": True},
+                                   {"cwd": self.root, "env": provider_environment(bound)})):
+            call, received = self.launch(**options)
+            self.assertEqual(call.kwargs, expected)
+            self.assertEqual(set(SESSION) & set(received), set())
+
+    def test_without_a_session_of_its_own_nothing_is_launched(self):
+        del os.environ["FACTORY_CONTROLLER"]
+        _controller_claim.forget_session()
+        for name in SESSION[1:], ():
+            for label, options, _, _ in self.PATHS:
+                with self.subTest(label, given=name), patch.dict(os.environ):
+                    if not name:
+                        del os.environ["FACTORY_CONTROLLER_COMMAND"]
+                    self.launch(**options, code="controller check refused: no controller session")
+                    self.assertFalse(self.log.exists())
 
     def test_the_probe_provider_and_checks_environments_drop_the_session(self):
         for label, environment in (("a given environment", dict(os.environ)), ("an inherited one", None)):

@@ -163,7 +163,7 @@ def require_nomination(root, run, grant):
         raise PreDispatchRefused(f"nomination check refused: {exc}; transition not dispatched") from None
 
 
-# ---- the controller check (D-01, D-05, D-06). Nothing calls it from a running factory command yet. ----
+# ---- the controller check (D-01, D-05, D-06) ----
 
 CONTROLLER_TOKEN = "FACTORY_CONTROLLER"
 CONTROLLER_NONCE = "FACTORY_CONTROLLER_COMMAND"
