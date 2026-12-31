@@ -24,13 +24,15 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
 sys.path.insert(0, str(BIN))
 sys.path.insert(0, str(ROOT / "tests"))
+import _controller_claim
 import _safety_state
 import controller_fixtures
 import test_controller_session as session  # a module import: its TestCases must not be collected here
 import test_nomination_run as nomination_run  # a module import: its TestCase must not be collected here
 from _nominated_executor import perform
-from _nominated_runner import controller_command, drive, execute
-from _validation_state import ValidationError, read_run
+from _nominated_grant import STEPS
+from _nominated_runner import cancel_admission, controller_command, drive, execute, recover_admission
+from _validation_state import ORDINARY, ValidationError, locked_run, new_run, propose, read_run, save_run
 from nomination_fixtures import tree_digest
 
 REPOSITORY_ID = 990001
@@ -727,6 +729,346 @@ class ResetTests(FactoryTestCase):
         self.assertReset()
         [retired] = self.home.glob(".factory-safety-state.retired-*")
         self.assertNotIn("reset-started", [event["kind"] for event in self.events(retired)])
+
+
+class OrdinaryWriteTests(FactoryTestCase):
+    """D-08 on the live path: `advance` and `job merge` record each GitHub write before sending it."""
+
+    def comments(self, number="7"):
+        return [comment["body"] for comment in self.gh_state()["issues"][number]["comments"]]
+
+    def labels(self, number="7"):
+        return {label["name"] for label in self.gh_state()["issues"][number]["labels"]}
+
+    def writes(self, job_id):
+        return [(entry["kind"], entry["state"]) for entry in self.stored(job_id).get("writes", [])]
+
+    def intake(self, job_id, decision):
+        (self.jobs / job_id / "intake.md").write_text(
+            f"DECISION: {decision}\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Questions\nWhich?\n")
+
+    def push_main(self):
+        """Somebody else moves the base branch."""
+        other = self.tools / "elsewhere"
+        if not other.exists():
+            self.git("clone", "-q", str(self.bare), str(other), cwd=self.tools)
+            self.git("config", "user.name", "Elsewhere", cwd=other)
+            self.git("config", "user.email", "elsewhere@example.invalid", cwd=other)
+        self.git("pull", "-q", cwd=other)
+        self.count += 1
+        self.git("commit", "-q", "--allow-empty", "-m", f"base moved {self.count}", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+
+    def test_successful_writes_are_sent_once_and_leave_nothing_behind(self):
+        job_id = self.create()
+        self.intake(job_id, "NEEDS-INFO")
+        self.ok("advance", job_id, "needs-info")
+        [comment] = self.comments()
+        self.assertIn("<!-- factory-write: ", comment)
+        self.assertIn("factory:needs-info", self.labels())
+        self.assertEqual(self.writes(job_id), [])
+        self.ok("advance", job_id, "intake")
+        self.assertNotIn("factory:needs-info", self.labels())
+        self.accept(job_id)
+        self.ok("advance", job_id, "spec")
+        self.build(job_id)
+        self.approve(job_id)
+        self.put_gh(auto_delete=True)  # GitHub deletes the branch itself, so the delete command then fails
+        self.ok("merge", job_id)
+        job = self.stored(job_id)
+        self.assertEqual((job["stage"], job.get("writes", [])), ("merged", []))
+        self.assertEqual([args[:2] for args in self.gh_writes()][-2:], [["pr", "ready"], ["pr", "merge"]])
+        self.assertNotIn(f"factory/{job_id}", self.refs())
+
+    def test_reject_records_its_writes(self):
+        job_id = self.create()
+        self.intake(job_id, "NEEDS-INFO")
+        self.ok("advance", job_id, "needs-info")
+        self.ok("reject", job_id, stdin="Not wanted.\n")
+        self.assertEqual((self.stored(job_id)["stage"], self.writes(job_id)), ("rejected", []))
+        self.assertEqual(len(self.comments()), 2)
+        self.assertEqual(self.labels(), set())
+
+    def test_an_interrupted_comment_is_read_back_and_never_sent_again(self):
+        job_id = self.create()
+        self.accept(job_id)
+        self.put_gh(fault={"on": ["issue", "comment"], "how": "kill"})
+        result = self.job("advance", job_id, "spec")
+        self.assertEqual(result.returncode, -signal.SIGKILL)
+        self.assertEqual((self.stored(job_id)["stage"], self.writes(job_id)),
+                         ("intake", [("issue-comment", "intended")]))
+        self.refused("outcome is unconfirmed", "advance", job_id, "spec")
+        self.assertEqual(len(self.comments()), 1)
+        self.ok("reconcile", job_id)
+        self.ok("advance", job_id, "spec")
+        self.assertEqual(len(self.comments()), 1)
+        self.assertEqual((self.stored(job_id)["stage"], self.writes(job_id)), ("spec", []))
+
+    def test_an_interrupted_label_removal_of_needs_info_can_be_run_again(self):
+        job_id = self.create()
+        self.intake(job_id, "NEEDS-INFO")
+        self.ok("advance", job_id, "needs-info")
+        self.put_gh(fault={"on": ["issue", "edit"], "how": "kill"})
+        self.assertEqual(self.job("advance", job_id, "intake").returncode, -signal.SIGKILL)
+        self.assertEqual(self.writes(job_id), [("label-remove", "intended")])
+        self.ok("reconcile", job_id)
+        self.ok("advance", job_id, "intake")
+        self.assertEqual((self.stored(job_id)["stage"], self.writes(job_id)), ("intake", []))
+        self.assertTrue((self.jobs / job_id / "intake-1.md").exists())
+        self.assertEqual(len([args for args in self.gh_writes() if "--remove-label" in args]), 1)
+
+    def test_an_unknown_merge_holds_the_job_whatever_the_base_does(self):
+        job_id, head = self.to_approve()
+        self.put_gh(fault={"on": ["pr", "merge"], "how": "refuse"})
+        self.refused("pr-merge outcome is unconfirmed", "merge", job_id)
+        self.assertEqual(self.stored(job_id)["stage"], "merging")  # not needs-human
+        self.assertEqual(self.writes(job_id)[-1], ("pr-merge", "intended"))
+        self.push_main()
+        worktree = self.root / ".worktrees" / job_id
+        seen = (self.git("rev-parse", "origin/main", "HEAD", cwd=worktree), self.gh_writes(), self.refs(),
+                self.labels(), self.stored(job_id))
+        self.refused("pr-merge outcome is unconfirmed", "merge", job_id)
+        self.assertEqual((self.git("rev-parse", "origin/main", "HEAD", cwd=worktree), self.gh_writes(), self.refs(),
+                          self.labels(), self.stored(job_id)), seen)
+        self.refused("still UNKNOWN", "reconcile", job_id)
+        self.put_gh(pr={**self.gh_state()["pr"], "state": "MERGED"})  # it happened late
+        self.ok("reconcile", job_id)
+        self.ok("merge", job_id)
+        self.assertEqual(self.stored(job_id)["stage"], "merged")
+        self.assertEqual(len([args for args in self.gh_writes() if args[:2] == ["pr", "merge"]]), 1)
+
+    def test_a_refused_branch_delete_holds_the_merged_job(self):
+        job_id, _ = self.to_approve()
+        self.git("--git-dir", str(self.bare), "config", "receive.denyDeletes", "true")
+        self.refused("branch-delete outcome is unconfirmed", "merge", job_id)
+        self.assertEqual((self.stored(job_id)["stage"], self.gh_state()["pr"]["state"]), ("merging", "MERGED"))
+        self.assertIn("a write outcome is unconfirmed", self.ok("queue"))
+        self.refused("still UNKNOWN", "reconcile", job_id)
+
+    def test_a_gate_refused_by_the_controller_check_is_not_a_failed_gate(self):
+        job_id, _ = self.to_approve()
+        self.push_main()  # so that the sync merges, and its hook pauses every job just before the gate
+        hook = self.root / ".git" / "hooks" / "post-merge"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(
+            f"#!{sys.executable}\nimport json, os\n"
+            f"path = {str(self.claim_directory / 'shared-pause.json')!r}\n"
+            "fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)\n"
+            "os.write(fd, json.dumps({'version': 1, 'kinds': ['claim lost'], 'at': 1, 'jobs': [],\n"
+            "                         'generation': '0' * 32}).encode())\n")
+        hook.chmod(0o700)
+        seen = (self.gh_writes(), self.refs(), self.labels(), self.comments())
+        self.refused("controller check refused: shared pause", "merge", job_id)
+        self.assertEqual((self.gh_writes(), self.refs(), self.labels(), self.comments()), seen)
+        job = self.stored(job_id)
+        self.assertEqual((job["stage"], job.get("writes", [])), ("merging", []))
+        self.assertFalse((self.jobs / job_id / "round-1" / "merge-checks.md").exists())
+
+
+class RunnerEnforcementTests(unittest.TestCase):
+    """`drive`, `execute`, `recover_admission` and `cancel_admission` on the fabricated admission fixture."""
+
+    # Borrowed functions, not inheritance: the nomination tests must not be collected again.
+    _borrowed = nomination_run.NominationRunTests
+    setUp = _borrowed.setUp
+    git = _borrowed.git
+    install_fakes = _borrowed.install_fakes
+    write_private = _borrowed.write_private
+    write_allowlist = _borrowed.write_allowlist
+    github = _borrowed.github
+    serve_github = _borrowed.serve_github
+    command = _borrowed.command
+    nominate = _borrowed.nominate
+    write_receipt = _borrowed.write_receipt
+    bind_fixture_grant = _borrowed.bind_fixture_grant
+    configure_admission = _borrowed.configure_admission
+    cancellation = nomination_run.base.NominatedIntegrationTests.cancellation
+    admission = _borrowed.admission
+    admitted = _borrowed.admitted
+    approved = _borrowed.approved
+    last_step = _borrowed.last_step
+    del _borrowed
+
+    def state_root(self):
+        path = Path(os.environ["HOME"]).resolve() / ".factory-safety-state"
+        self.assertTrue(path.is_relative_to(self.tools))  # never the operator's HOME
+        return path
+
+    @contextlib.contextmanager
+    def second_session(self):
+        with patch.dict(os.environ, {"FACTORY_CONTROLLER": OTHER_TOKEN}):
+            yield
+
+    def refused_unchanged(self, text, state, function, *args, **kwargs):
+        before = state.read_bytes()
+        with self.assertRaisesRegex(ValidationError, text):
+            function(state, self.root, *args, **kwargs)
+        self.assertEqual(state.read_bytes(), before)
+
+    def assertLocked(self):
+        with self.assertRaisesRegex(_safety_state.StateError, "busy"):
+            with _safety_state.locked(exclusive=True):
+                pass
+
+    def test_a_second_session_is_refused_before_anything_is_dispatched_or_saved(self):
+        for name, build in (("nomination", lambda: self.admission(name="second")),
+                            ("ordinary", self.configure_admission)):
+            with self.subTest(name):
+                state, _, provider, _ = build()
+                executor, sample = Mock(), Mock()
+                with self.second_session():
+                    self.refused_unchanged(REFUSED + "not the controller", state, drive, executor,
+                                           read_provider=provider, sample=sample)
+                drive(state, self.root, perform, read_provider=provider)
+                approval = self.approved(state, "create")
+                with self.second_session():
+                    self.refused_unchanged(REFUSED + "not the controller", state, drive, executor,
+                                           read_provider=provider, sample=sample)
+                    self.refused_unchanged(REFUSED + "not the controller", state, execute, approval, executor,
+                                           read_provider=provider)
+                    self.refused_unchanged(REFUSED + "not the controller", state, execute,
+                                           {**approval, "approved": False}, executor, read_provider=provider)
+                executor.assert_not_called()
+                sample.assert_not_called()
+                self.assertEqual(read_run(state)["status"], "PAUSED")
+                shutil.rmtree(self.root / "factory" / "jobs", ignore_errors=True)
+
+    def test_a_run_with_no_pending_action_is_refused_too(self):
+        state, provider = self.admitted()
+        self.assertIsNone(read_run(state)["pending"])
+        with self.second_session():
+            self.refused_unchanged(REFUSED + "not the controller", state, drive, Mock(), read_provider=provider)
+
+    def test_a_corrupt_claim_record_refuses_before_the_run_changes(self):
+        state, _, provider, _ = self.admission(name="corrupt")
+        drive(state, self.root, perform, read_provider=provider)
+        approval = self.approved(state, "create")
+        (self.state_root() / "controller" / "claim.json").write_text("{")
+        executor = Mock()
+        self.refused_unchanged(REFUSED + "record unreadable", state, drive, executor, read_provider=provider)
+        self.refused_unchanged(REFUSED + "record unreadable", state, execute, approval, executor,
+                               read_provider=provider)
+        executor.assert_not_called()
+
+    def test_the_state_lock_is_held_around_the_executor(self):
+        state, _, provider, _ = self.admission(name="locked")
+        drive(state, self.root, perform, read_provider=provider)
+        approval = self.approved(state, "create")
+        seen = []
+
+        def executor(root, run, operation, authority):
+            self.assertLocked()
+            (self.state_root() / "controller" / "claim.lock").unlink()
+            self.assertLocked()
+            seen.append(operation)
+            raise ValidationError("stop here")
+
+        with self.assertRaises(ValidationError):
+            execute(state, self.root, approval, executor, read_provider=provider)
+        self.assertEqual(seen, ["create"])
+
+    def test_a_lost_ledger_stops_a_run_without_a_nomination_at_preflight(self):
+        state, _, provider, _ = self.configure_admission()
+        (Path(os.environ["HOME"]) / ".factory-nomination-ledger" / "state.json").unlink()
+        executor = Mock()
+        with self.assertRaisesRegex(ValidationError, "safety state refused: ledger unavailable"):
+            drive(state, self.root, executor, read_provider=provider)
+        executor.assert_not_called()
+        run = read_run(state)
+        self.assertEqual((run["status"], self.last_step(run)), ("BLOCKED", ("preflight", "refused")))
+
+    def verify_run(self, name):
+        """A saved run whose next step only records work already done."""
+        run = new_run(nomination_run.REPOSITORY, "operator", 7, "gpt-6-luna", "main",
+                      {"name": "required", "app_id": 42})
+        run["cursor"] = STEPS["failing-check"].index("verify-failure")
+        context = {"scenario": "failing-check", "operation": "verify-failure"}
+        pending = propose(run, "verify-failure", "failing-check", context)
+        path = self.directory / f"{name}.json"
+        save_run(path, run)
+        approval = {"approved": True, "action_id": pending["id"], "digest": pending["digest"]}
+
+        def verify(executor):
+            return execute(path, self.root, approval, executor, context_reader=lambda *_: context)
+
+        return path, verify
+
+    def passing(self, seen):
+        def executor(root, run, operation, authority):
+            self.assertLocked()
+            seen.append(operation)
+            run["scenarios"]["failing-check"].update(result="PASS")
+        return executor
+
+    def test_verify_steps_need_the_holder_and_ignore_a_pause(self):
+        state_root = self.state_root()
+        path, verify = self.verify_run("held")
+        executor = Mock()
+        with self.second_session(), self.assertRaisesRegex(ValidationError, "not the controller"):
+            verify(executor)
+        executor.assert_not_called()
+        pause = state_root / "controller" / "shared-pause.json"
+        pause.write_text(json.dumps({"version": 1, "kinds": ["claim lost"], "at": 1, "jobs": [],
+                                     "generation": "0" * 32}))
+        pause.chmod(0o600)
+        seen = []
+        verify(self.passing(seen))
+        self.assertEqual(seen, ["verify-failure"])
+
+    def test_verify_steps_complete_without_safety_state_or_a_claim(self):
+        claim = self.state_root() / "controller"
+        shutil.rmtree(claim)
+        shutil.rmtree(self.state_root() / "witness", ignore_errors=True)
+        seen = []
+        self.verify_run("no-claim")[1](self.passing(seen))
+        empty = self.tools / "empty-home"
+        empty.mkdir()
+        _controller_claim.forget_session()
+        with patch.dict(os.environ, {"HOME": str(empty)}):
+            del os.environ["FACTORY_CONTROLLER"]
+            self.verify_run("no-state")[1](lambda root, run, operation, authority: (
+                seen.append(operation), run["scenarios"]["failing-check"].update(result="PASS")))
+            self.assertEqual(os.listdir(empty), [])
+        self.assertEqual(seen, ["verify-failure", "verify-failure"])
+
+    def test_admission_recovery_and_cancellation_refuse_a_non_holder(self):
+        state, provider = self.admitted()
+        target = read_run(state)["scenarios"][ORDINARY]["job"]
+        approval = self.cancellation(state, target)
+        record = self.root / "factory" / "jobs" / target / "job.json"
+        before = record.read_bytes()
+        calls = (("cancel", cancel_admission, (approval,)), ("recover", recover_admission, ()))
+        for name, function, args in calls:
+            with self.subTest(name), self.second_session():
+                self.refused_unchanged(REFUSED + "not the controller", state, function, *args)
+                with locked_run(state), self.assertRaisesRegex(ValidationError, "validation run is active"):
+                    function(state, self.root, *args)
+        self.assertEqual(record.read_bytes(), before)
+        self.assertEqual(cancel_admission(state, self.root, approval)["status"], "CANCELLED")
+
+    def test_admission_recovery_refuses_a_run_of_another_repository(self):
+        state, _ = self.admitted()
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": str(Path(home).resolve())}):
+            controller_fixtures.hold_controller(self, checkout=self.root, repository="example/elsewhere",
+                                                home=Path(home))
+            _controller_claim.forget_session()
+            self.refused_unchanged("(target mismatch|not the controller)", state, recover_admission)
+
+    def test_an_admitted_create_respects_a_retired_issue(self):
+        state_root = self.state_root()
+        _controller_claim.record_retired(state_root, "001-old", repository_id=nomination_run.REPOSITORY_ID,
+                                         issue=nomination_run.ISSUE, branch="factory/001-old")
+        jobs = self.root / "factory" / "jobs"
+        state, _, provider, _ = self.admission(name="held", target="002-add-a-number")
+        drive(state, self.root, perform, read_provider=provider)
+        with self.assertRaisesRegex(ValidationError, "has abandoned job 001-old"):
+            execute(state, self.root, self.approved(state, "create"), perform, read_provider=provider)
+        self.assertEqual(list(jobs.glob("0*")), [])
+        _controller_claim.allow_retired(state_root, "001-old")
+        state, _, provider, _ = self.admission(name="allowed", target="002-add-a-number")
+        drive(state, self.root, perform, read_provider=provider)
+        execute(state, self.root, self.approved(state, "create"), perform, read_provider=provider)
+        self.assertEqual([path.name for path in jobs.glob("0*")], ["002-add-a-number"])
 
 
 class CreationRefusalTests(unittest.TestCase):
