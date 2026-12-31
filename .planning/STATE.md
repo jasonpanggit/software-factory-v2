@@ -86,6 +86,8 @@ Maintainer decisions: "review_then_merge" ("Recommended: review the two fixes, t
 
 Suite at `14d6e92`, macOS arm64, Python 3.14.7, temporary HOME: 1185 tests OK, 0 real-home fallbacks, 1234 s; edit gate 14 of 14. Python 3.10 NOT RUN. The merge does not accept any requirement.
 
+Result: PR #7 merged into `master` as `c509ade` at 2026-12-31T10:38:49Z, after CI run 52948143972 on head `92081f8` passed (1185 tests). CI on `master` (run 52949583860, push of `c509ade`) **failed**, and failed again on the one permitted re-run: `test_ordinary_checkpoint_renders_only_its_exact_outcome` and `test_real_browser_contradictory_dom`, both `browser-timeout`; the other 1183 tests passed. The first of these also timed out on 2026-12-29 (run 52554990082), before Phase 11. The failed `master` run used runner image 20261220.41.1; the earlier 2026-12-30/31 runs checked used 20261214.36.1, including the failed run on `b9c4696`. The cause is not established.
+
 ## Phase 11 push and draft PR (authorized 2026-12-31 by the maintainer)
 
 Maintainer decision: "push_draft_pr" ("Approve: raise the CI limit, push, open a draft PR and check CI"). This is a receipt of the operator's decision, not proof of identity.
