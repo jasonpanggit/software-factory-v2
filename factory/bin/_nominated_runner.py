@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
@@ -459,7 +459,26 @@ def controller_run_lease(root, repository, environment, *, verifying=False):
                 readable = error.category == "ledger unavailable"
             if readable and claim_recorded(state_directory(home=home)):
                 command = held.enter_context(check(ledger_later=True, verifying=verifying))
+        if command is None:  # no check ran, so nothing has taken the session values out of the environment
+            held.enter_context(_session_values_kept_back(environment))
         yield _RunLease(command, check)
+
+
+@contextmanager
+def _session_values_kept_back(environment):
+    """Keep the token and nonce from this process's subprocesses. The session stays in memory, so a later
+    check in this process still knows who is asking."""
+    global _CONTROLLER
+    previous = _CONTROLLER
+    if environment.get(CONTROLLER_TOKEN):
+        with suppress(ControllerRefused):  # a malformed token is nobody's session
+            _CONTROLLER = _controller_session(environment)
+    removed = {name: os.environ.pop(name) for name in (CONTROLLER_TOKEN, CONTROLLER_NONCE) if name in os.environ}
+    try:
+        yield
+    finally:
+        _CONTROLLER = previous
+        os.environ.update(removed)
 
 
 class UncertainAction(ValidationError):

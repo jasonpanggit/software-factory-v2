@@ -1770,6 +1770,9 @@ def cmd_merge(job):
         write_once(job, before, "merge", "pr-ready", job["pr"], "", ["pr", "ready", str(job["pr"])])
     write_once(job, before, "merge", "pr-merge", job["pr"], head,
                ["pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}", "--match-head-commit", head])
+    # Exit 0 may only have queued the pull request; its branch goes only once GitHub shows it merged.
+    require(pr_state(job) == "MERGED",
+            f"PR #{job['pr']} is not merged yet; the branch is kept; run job merge again once it is")
     # GitHub may already have deleted the branch on merge; the read-back then confirms the delete.
     write_once(job, before, "merge", "branch-delete", job["branch"], "",
                ["git", "push", "origin", "--delete", job["branch"]])

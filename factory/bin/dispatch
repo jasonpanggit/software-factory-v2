@@ -274,8 +274,11 @@ def main():
         from _nominated_runner import controller_command
 
         held = ExitStack()  # D-05: held for the whole launch, also outside the Git guard
-        held.enter_context(controller_command(REPO, command="dispatch", environment=os.environ)).require_job(
-            job, command="dispatch", role=args.role)
+        lease = held.enter_context(controller_command(REPO, command="dispatch", environment=os.environ))
+        # The job was read before the lock: a command that finished in between may have changed it.
+        if json.loads((FACTORY / "jobs" / args.job_id / "job.json").read_text()) != job:
+            raise ValueError("job changed while dispatch was starting; run dispatch again")
+        lease.require_job(job, command="dispatch", role=args.role)
         if not shutil.which("copilot"):
             raise ValueError("Copilot CLI is not installed")
         model = argv[argv.index("--model") + 1]

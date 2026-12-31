@@ -31,7 +31,7 @@ import test_controller_session as session  # a module import: its TestCases must
 import test_nomination_run as nomination_run  # a module import: its TestCase must not be collected here
 from _nominated_executor import perform
 from _nominated_grant import STEPS
-from _nominated_runner import cancel_admission, controller_command, drive, execute, recover_admission
+from _nominated_runner import cancel_admission, controller_command, controller_run_lease, drive, execute, recover_admission
 from _validation_state import ORDINARY, ValidationError, locked_run, new_run, propose, read_run, save_run
 from nomination_fixtures import tree_digest
 
@@ -110,6 +110,8 @@ elif (kind, verb) == ("pr", "ready"):
     pr["isDraft"] = False
 elif (kind, verb) == ("pr", "close"):
     pr["state"] = "CLOSED"
+elif (kind, verb) == ("pr", "merge") and state.get("queue"):
+    pass  # a merge queue takes the pull request: exit 0 and it stays open
 elif (kind, verb) == ("pr", "merge"):
     head = option("--match-head-commit")
     git("update-ref", "refs/heads/main", head)
@@ -168,6 +170,27 @@ def patched(*args, **kwargs):
 setattr(module, function, patched)
 sys.argv = [code + "/job", *argv]
 runpy.run_path(code + "/job", run_name="__main__")
+"""
+
+# Runs a checkout's real `gate` or `dispatch`; the job is abandoned just before the tool takes the controller lock.
+RACED = r"""
+import json, runpy, sys
+from pathlib import Path
+code, record, tool, *argv = sys.argv[1:]
+sys.path.insert(0, code)
+import _nominated_runner
+real = _nominated_runner.controller_command
+
+
+def raced(*args, **kwargs):
+    path = Path(record)
+    path.write_text(json.dumps({**json.loads(path.read_text()), "stage": "abandoned"}))
+    return real(*args, **kwargs)
+
+
+_nominated_runner.controller_command = raced
+sys.argv = [code + "/" + tool, *argv]
+runpy.run_path(code + "/" + tool, run_name="__main__")
 """
 
 
@@ -442,6 +465,18 @@ class BoundaryTests(FactoryTestCase):
                 error = self.refused(text, *args, tool=tool, token=token, stdin="feedback\n")
                 self.assertIn("controller check refused", error)
                 self.assertEqual(self.snapshot(), before)
+
+    def test_a_job_changed_before_the_lock_is_neither_launched_nor_gated(self):
+        for number, tool, args in ((7, "dispatch", ("intake",)), (8, "gate", ())):
+            with self.subTest(tool):
+                job_id = self.create(number)
+                argv = [sys.executable, "-B", "-c", RACED, str(self.root / "factory" / "bin"),
+                        str(self.jobs / job_id / "job.json"), tool, job_id, *args]
+                result = subprocess.run(argv, cwd=self.root, env=self.environment(self.token), capture_output=True,
+                                        text=True, check=False, timeout=120)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(f"job changed while {tool} was starting", result.stderr)
+        self.assertEqual(self.log("copilot.log"), [])
 
     def test_a_second_session_and_no_session_are_refused_everywhere(self):
         job_id = self.create()
@@ -837,6 +872,18 @@ class OrdinaryWriteTests(FactoryTestCase):
         self.assertEqual(self.stored(job_id)["stage"], "merged")
         self.assertEqual(len([args for args in self.gh_writes() if args[:2] == ["pr", "merge"]]), 1)
 
+    def test_a_queued_merge_keeps_the_branch(self):
+        job_id, head = self.to_approve()
+        self.put_gh(queue=True)
+        self.refused("is not merged yet; the branch is kept", "merge", job_id)
+        self.assertIn(f"factory/{job_id}", self.refs())
+        self.assertEqual(self.stored(job_id)["stage"], "merging")
+        self.git("--git-dir", str(self.bare), "update-ref", "refs/heads/main", head)
+        self.put_gh(pr={**self.gh_state()["pr"], "state": "MERGED"})  # the queue merged it
+        self.ok("merge", job_id)
+        self.assertEqual(self.stored(job_id)["stage"], "merged")
+        self.assertEqual(len([args for args in self.gh_writes() if args[:2] == ["pr", "merge"]]), 1)
+
     def test_a_refused_branch_delete_holds_the_merged_job(self):
         job_id, _ = self.to_approve()
         self.git("--git-dir", str(self.bare), "config", "receive.denyDeletes", "true")
@@ -1030,6 +1077,24 @@ class RunnerEnforcementTests(unittest.TestCase):
                 seen.append(operation), run["scenarios"]["failing-check"].update(result="PASS")))
             self.assertEqual(os.listdir(empty), [])
         self.assertEqual(seen, ["verify-failure", "verify-failure"])
+
+    def test_a_run_without_state_keeps_the_token_from_its_subprocesses(self):
+        empty = self.tools / "empty-home"
+        empty.mkdir()
+        _controller_claim.forget_session()
+        with patch.dict(os.environ, {"HOME": str(empty), "FACTORY_CONTROLLER_COMMAND": "e" * 32}):
+            token = os.environ["FACTORY_CONTROLLER"]
+            with controller_run_lease(self.root, None, os.environ, verifying=True) as lease:
+                # A nested lease, as the runner takes one for each step, still knows who is asking.
+                with controller_run_lease(self.root, None, os.environ) as inner:
+                    for held in (lease, inner):
+                        self.assertFalse("FACTORY_CONTROLLER" in os.environ)  # never print the environment
+                        self.assertFalse("FACTORY_CONTROLLER_COMMAND" in os.environ)
+                        with self.assertRaisesRegex(ValidationError, "safety state refused: not set up"):
+                            held.confirm()
+            self.assertEqual((os.environ["FACTORY_CONTROLLER"], os.environ["FACTORY_CONTROLLER_COMMAND"]),
+                             (token, "e" * 32))
+            self.assertEqual(os.listdir(empty), [])
 
     def test_admission_recovery_and_cancellation_refuse_a_non_holder(self):
         state, provider = self.admitted()

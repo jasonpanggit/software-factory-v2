@@ -93,6 +93,13 @@ def gate(job_id, merge):
     with ExitStack() as held:  # D-05: held for the whole gate
         try:
             lease = held.enter_context(controller_command(REPO, command="gate", environment=os.environ))
+            # The job was read before the lock: a command that finished in between may have changed it.
+            try:
+                current = json.loads((FACTORY / "jobs" / job_id / "job.json").read_text())
+            except (OSError, ValueError):
+                current = None
+            if current != job:
+                die("job changed while gate was starting; run gate again")
             lease.require_job(job, command="gate")
         except ControllerRefused as exc:
             die(str(exc))
