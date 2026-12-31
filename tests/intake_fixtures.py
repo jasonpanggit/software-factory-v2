@@ -127,7 +127,7 @@ for mutation in list(state["mutations"]):
 
 # A `copilot` for launch cases: it answers the ACP model probe and runs a role, writing the role's output and the
 # session events `dispatch` verifies. `copilot.json` may hold one action for the next "probe" or "role": replace
-# keys of the fake GitHub state, or kill the dispatch that started it.
+# keys of the fake GitHub state, append to a file, or kill the dispatch that started it.
 FAKE_COPILOT = r"""#!@PYTHON@
 import json, os, re, signal, sys
 from pathlib import Path
@@ -145,6 +145,9 @@ def act(when):
     (HERE / "copilot.json").write_text(json.dumps(plan))
     if action.get("kill"):
         os.kill(os.getppid(), signal.SIGKILL)
+    elif "write" in action:  # a file of the checkout that changes during the launch
+        with open(action["write"], "a") as handle:
+            handle.write("\n# changed during the launch\n")
     else:
         path = HERE / "gh.json"
         path.write_text(json.dumps({**json.loads(path.read_text()), **action["gh"]}))

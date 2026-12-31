@@ -5,18 +5,20 @@ or `dispatch`.
 """
 
 import fcntl
+import hashlib
 import json
 import os
 import unittest
-from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from intake_fixtures import (AUTHOR_ID, ISSUE, REPOSITORY, REPOSITORY_ID, LaunchCase, store_for, timestamp,
                              write_owner)
 
 import _nomination_store
+import _nominated_runner
 from _nominated_runner import pause_label
 from _nomination_authority import NominationAuthority
+from _validation_state import ValidationError
 
 JOB_ID = "001-add-a-number"
 OTHER_ID = "002-ordinary"
@@ -256,6 +258,157 @@ class UnreadableAuthorityTests(SweepCase):
         write_owner(self.authority_file(), "not json")
         self.note_path().unlink(missing_ok=True)
         self.assert_only_abandon_is_open()
+
+
+class VersionRecordTests(SweepCase):
+    PROFILE = ".github/agents/factory-nominated-builder.agent.md"
+    SKILL = ".github/skills/factory/SKILL.md"
+
+    def matches(self):
+        return _nominated_runner.versions_match(self.root, self.state, self.job_id)
+
+    def rewrite_config(self, **changes):
+        path = self.root / "factory" / "config.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
+
+    def test_admission_records_the_digest_of_every_enforcing_file(self):
+        [entry] = self.note(f"v-{self.job_id}.json")["entries"]
+        self.assertEqual((entry["reason"], entry["head"]), ("admission", self.git("rev-parse", "HEAD")))
+        files = entry["files"]
+        for name in ("factory/bin/job", "factory/bin/_nominated_runner.py", "factory/checks.sh", self.PROFILE,
+                     self.SKILL):
+            self.assertEqual(files[name], hashlib.sha256((self.root / name).read_bytes()).hexdigest(), name)
+        self.assertEqual(set(files) - {"factory/config.json"}, {
+            *(f"factory/bin/{path.name}" for path in (self.root / "factory" / "bin").iterdir() if path.is_file()),
+            *(f".github/agents/{path.name}"
+              for path in (self.root / ".github" / "agents").glob("factory-nominated-*.agent.md")),
+            "factory/checks.sh", self.SKILL})
+        self.assertIn("factory/config.json", files)
+        self.assertTrue(self.matches())
+
+    def test_each_changed_enforcing_file_is_a_mismatch(self):
+        changes = {name: lambda path: path.write_bytes(path.read_bytes() + b"\n# changed\n")
+                   for name in ("factory/bin/job", "factory/bin/_config.py", "factory/checks.sh", self.PROFILE,
+                                self.SKILL)}
+        changes["factory/bin/added.py"] = lambda path: path.write_text("")
+        changes["factory/config.json"] = lambda path: self.rewrite_config(auto_merge=True)
+        for name, change in changes.items():
+            with self.subTest(name):
+                path = self.root / name
+                before = path.read_bytes() if path.exists() else None
+                change(path)
+                self.assertFalse(self.matches())
+                path.unlink() if before is None else path.write_bytes(before)
+                self.assertTrue(self.matches())
+
+    def test_a_missing_record_is_a_mismatch(self):
+        (self.state / "intake" / f"v-{self.job_id}.json").unlink()
+        self.assertFalse(self.matches())
+
+    def test_a_symlink_among_the_enforcing_files_refuses(self):
+        (self.root / "factory" / "bin" / "linked.py").symlink_to(self.root / "factory" / "checks.sh")
+        with self.assertRaises(ValidationError):
+            _nominated_runner.record_versions(self.root, self.state, self.job_id, "resume")
+        self.assertEqual(len(self.note(f"v-{self.job_id}.json")["entries"]), 1)
+
+    def test_a_changed_model_id_is_not_a_change(self):
+        config = json.loads((self.root / "factory" / "config.json").read_text())
+        self.rewrite_config(models={**config["models"], "intake": "another-model"}, single_issue_model="another-model")
+        self.assertTrue(self.matches())
+        self.ok("sync", self.job_id)
+        self.assertEqual(self.paused(), (False, None))
+
+    def test_a_changed_file_pauses_the_job_at_the_next_command(self):
+        self.ok("sync", self.job_id)
+        unpaused = self.authority_file().read_text()
+        for name in ("factory/checks.sh", "factory/config.json", self.PROFILE, self.SKILL):
+            with self.subTest(name):
+                path = self.root / name
+                before = path.read_text()
+                write_owner(self.authority_file(), unpaused)
+                if name == "factory/config.json":
+                    self.rewrite_config(max_rounds=4)
+                else:
+                    path.write_text(before + "\n# changed\n")
+
+                self.refused("effect checkpoint refused: factory code changed", "sync", self.job_id)
+
+                self.assertEqual(self.paused(), (True, "factory code changed"))
+                self.assertEqual(pause_label(*self.paused()[1:], self.pause_note()["cause"]), "factory code changed")
+                path.write_text(before)
+
+    def test_changed_factory_code_is_recorded_when_the_session_releases(self):
+        path = self.root / "factory" / "bin" / "_config.py"
+        path.write_text(path.read_text() + "\n# changed\n")
+        self.refused("code changed", "sync", self.job_id)  # the Phase 11 claim refuses it first
+
+        self.refused("jobs hold a slot", "controller-release")
+
+        self.assertEqual(self.paused(), (True, "factory code changed"))
+        self.assertIn("paused_at", self.pause_note())
+
+    def test_a_change_during_the_model_probe_pauses_before_the_role_is_launched(self):
+        self.to_spec()
+        self.on_copilot(probe={"write": str(self.root / self.SKILL)})
+
+        self.not_launched("effect checkpoint refused: factory code changed", "spec-writer")
+
+        self.assertEqual(self.role_calls(), [])
+        self.assertEqual((self.authority()["ledger"], self.paused()), ({}, (True, "factory code changed")))
+
+    def test_a_change_during_the_role_run_pauses_and_leaves_the_launch_unknown(self):
+        self.to_spec()
+        self.on_copilot(role={"write": str(self.root / self.SKILL)})
+
+        self.not_launched("effect checkpoint refused: factory code changed", "spec-writer")
+
+        self.assertEqual(list(self.authority()["ledger"].values()), ["unknown"])
+        self.assertEqual(self.paused(), (True, "factory code changed"))
+
+
+class ChokePointTests(SweepCase):
+    def setUp(self):
+        super().setUp()
+        self.to_build()
+        self.head = self.worktree_head()
+        self.unpaused = self.authority_file().read_text()
+
+    def assert_each_refuses(self, text, reason, *, before_each=lambda: None):
+        for label, run in self.refused_commands():
+            with self.subTest(label):
+                before_each()
+                self.assert_refused(run(), text)
+                self.assertEqual(self.paused(), (True, reason))
+                self.assertFalse(self.checks_ran())
+                self.assertEqual(self.worktree_head(), self.head)
+
+    def restore(self):
+        write_owner(self.authority_file(), self.unpaused)
+        self.note_path().unlink(missing_ok=True)
+
+    def test_a_paused_marked_job_is_refused(self):
+        self.pause_in_process()
+        self.assert_each_refuses("effect checkpoint refused: paused", "nomination edited")
+
+    def test_an_edited_comment_pauses_the_job_at_each_of_them(self):
+        self.set_gh(**self.edited())
+        self.assert_each_refuses("effect checkpoint refused: nomination edited", "nomination edited",
+                                 before_each=self.restore)
+        self.assertEqual(self.pause_note()["paused_at"] >= self.now, True)
+
+    def test_a_lost_permission_pauses_the_job_at_each_of_them(self):
+        self.set_gh(people={"maintainer": {"id": AUTHOR_ID, "role": "read"}})
+        self.assert_each_refuses("effect checkpoint refused: eligibility lost", "eligibility lost",
+                                 before_each=self.restore)
+        self.assertEqual(self.pause_note()["cause"], "eligibility lost")
+
+    def test_reconcile_runner_inputs_and_abandon_stay_open_on_a_paused_job(self):
+        self.pause_in_process()
+        self.refused("reconcile is for ordinary jobs", "reconcile", self.job_id)
+        self.refused("cannot validate runner check inputs", "runner-inputs", self.job_id)
+        self.ok("abandon", self.job_id,
+                self.operator_approval("abandon", job=self.job_id, issue=ISSUE, processes_stopped=True))
+        self.assertEqual(self.job_json(self.job_id)["stage"], "abandoned")
 
 
 if __name__ == "__main__":
