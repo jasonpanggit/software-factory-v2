@@ -13,6 +13,14 @@ Bash and one static HTML page. No third-party packages.
 - Factory operation: `README.md`, `.github/skills/factory/SKILL.md`
 - Source: `factory/bin/` (CLIs and modules), tests: `tests/`
 
+## Sessions
+
+- One top-level session per milestone. It runs `/gsd-new-milestone` and is the parent of that milestone's phase sessions.
+- One session per phase, created directly under the milestone session: not under an earlier phase session and not detached.
+- A phase session carries its phase from discussion to merge. Do not open new sessions for each plan, task or review round unless the maintainer asks.
+- Before switching sessions, commit the records the next one needs and name the branch or commit that holds them.
+- Start the next milestone's session after the previous milestone's closing records are merged into `master`.
+
 ## Commands
 
 - Full offline suite: `PYTHONPATH=tests python3 -B -m unittest discover -s tests -q`
