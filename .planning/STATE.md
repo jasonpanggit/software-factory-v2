@@ -88,6 +88,8 @@ Observation: every `browser-timeout` failure checked (runs 52554990082, 52928872
 
 Result: draft PR #8, CI run 52952674683 on head `73da64f` (runner image 20261214.36.1) passed: 1185 tests OK. Printed times: first Chrome start 15.55 s, second 0.42 s. This supports the inference (the check's whole limit is 15 s); one run does not prove the intermittent failure cannot recur.
 
+Maintainer decision 2026-12-31, later: "merge_fix" ("Recommended: push the record and merge once CI passes"). Permitted: pushing this record, marking PR #8 ready, merging it into `master` once CI passes on its latest head, and reading CI on `master`. Not permitted: any use of the real HOME; live factory runs.
+
 ## Phase 11 merge (authorized 2026-12-31 by the maintainer)
 
 Maintainer decisions: "review_then_merge" ("Recommended: review the two fixes, then merge if nothing blocks and CI passes"), then, told that the re-check returned REVISE and that the last one-line fix (`14d6e92`) had no independent check, "push_and_merge" ("Recommended: push, then merge once CI passes"). These are receipts of the operator's decisions, not proof of identity.
