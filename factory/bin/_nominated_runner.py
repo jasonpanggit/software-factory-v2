@@ -1,9 +1,11 @@
 """Persistence boundary for a supervised nominated-validation action."""
 
+import functools
 import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -541,7 +543,8 @@ def intake_context(root, lease, claim=True):
                     state_root / "nominations", Limits(**INTAKE_LIMITS, concurrency=concurrency),
                     lambda: int(time.time()), root / "factory" / ".creation.lock", root / "factory" / "jobs",
                     claim_check=require_held, configured_concurrency=concurrency,
-                    genesis_check=lambda: verify(state_root, target)["genesis_id"], claim_target=target)
+                    genesis_check=lambda: verify(state_root, target)["genesis_id"], claim_target=target,
+                    owner_jobs=functools.partial(owner_jobs, state_root))
                 if claim and owns_command_lock(state_root):
                     held.enter_context(command_claim(state_root, target))
             except (ClaimError, StateError) as error:
@@ -582,6 +585,24 @@ def reserved_job_ids(context):
         names = []
     noted = {name[2:-5] for name in names if name.startswith("j-") and name.endswith(".json")}
     return noted | {entry["job_id"] for entry in context.store.entries().values() if entry["job_id"]}
+
+
+def owner_jobs(state_root, record):
+    """The jobs directory of the checkout that admitted `record`'s job, or None when that is unknown: no
+    readable owner note of this record, or no checkout there with a `job` command and a jobs directory. Only
+    that directory can say the job was never published (INTAKE-03)."""
+    note = read_intake_note(state_root, f"j-{record['job_id']}.json")
+    if not (note is not None and note.get("version") == 1 and note.get("job") == record["job_id"]
+            and note.get("key") == record["key"] and note.get("issue") == record["issue"]
+            and isinstance(note.get("checkout"), str) and os.path.isabs(note["checkout"])):
+        return None
+    factory = Path(note["checkout"]) / "factory"
+    try:
+        if stat.S_ISREG(os.stat(factory / "bin" / "job").st_mode) and stat.S_ISDIR(os.lstat(factory / "jobs").st_mode):
+            return factory / "jobs"
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def write_intake_note(state_root, name, value):

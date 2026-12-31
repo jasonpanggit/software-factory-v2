@@ -252,7 +252,7 @@ class NominationStore:
     """The durable nomination, tombstone and audit store for one factory checkout."""
 
     def __init__(self, directory, limits, clock, lock_path, jobs_dir, *, claim_check=None,
-                 configured_concurrency=None, genesis_check=None, claim_target=None):
+                 configured_concurrency=None, genesis_check=None, claim_target=None, owner_jobs=None):
         if not isinstance(limits, Limits):
             raise NominationStoreError("finite limits are required")
         if not callable(clock):
@@ -281,6 +281,10 @@ class NominationStore:
         # header carries the same id. Absent means legacy behaviour, unchanged. The store never
         # imports the genesis module and never creates a genesis or a header on its own.
         self._genesis_check = genesis_check
+        # Optional (plan 12-02): a callable(record) returning the jobs directory of the checkout that bound the
+        # record's job id, or None when that is unknown. Only `reconcile` reads it. Absent means this
+        # checkout's jobs directory, as before.
+        self._owner_jobs = owner_jobs
         self._lock_path = Path(lock_path)
         self.jobs_dir = Path(jobs_dir)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -880,11 +884,12 @@ class NominationStore:
         with open_directory(self.directory) as directory:
             return self._maintain(directory, self._entries(directory), self._now())
 
-    def _job_marker_matches(self, record):
+    def _job_marker_matches(self, record, jobs_dir):
         """True when the job directory exists with a matching marker; False when it
         is absent. A present but unreadable or non-matching job fails closed.
 
-        The directory and job.json are read with NO symlink following, as a regular file, within a size bound
+        `jobs_dir` is the jobs directory of the checkout that bound the record. The directory and job.json are
+        read with NO symlink following, as a regular file, within a size bound
         (remediation B, W-B): a symlinked job directory or job.json, a non-regular file and an oversized file
         are all untrustworthy and refuse (a marker elsewhere cannot publish this record)."""
         job_id = record["job_id"]
@@ -892,7 +897,7 @@ class NominationStore:
             return False
         looked = False
         try:
-            with open_directory(self.jobs_dir) as jobs:
+            with open_directory(jobs_dir) as jobs:
                 try:
                     folder = os.open(job_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=jobs)
                 except FileNotFoundError:
@@ -920,7 +925,11 @@ class NominationStore:
         (consumed). It never publishes and never creates a job.
 
         With `action` (intake recovery) it settles ONLY the record bound to that intake action and writes
-        nothing else: no matching record leaves the store untouched."""
+        nothing else: no matching record leaves the store untouched.
+
+        With `owner_jobs` (given at construction) a record that has a job id is judged in the jobs directory of
+        the checkout that bound it, and is left unchanged when that directory is unknown: absence here says
+        nothing about another checkout. A record with no job id is settled here: binding precedes any job."""
         self._require_genesis()
         self._require_lock(creation_lock)
         with open_directory(self.directory) as directory:
@@ -937,7 +946,12 @@ class NominationStore:
                 if record["disposition"] != ADMITTED_UNPUBLISHED or issue is not None and record["issue"] != issue \
                         or action is not None and record.get(ACTION_KEY) != action:
                     continue
-                if self._job_marker_matches(record):
+                jobs_dir = self.jobs_dir
+                if self._owner_jobs is not None and record["job_id"] is not None:
+                    jobs_dir = self._owner_jobs(record)
+                    if jobs_dir is None:
+                        continue  # unknown is never closed
+                if self._job_marker_matches(record, jobs_dir):
                     updated = {**record, "disposition": ADMITTED}
                 else:
                     updated = {**record, "disposition": CLOSED_UNPUBLISHED, "terminal_at": now}

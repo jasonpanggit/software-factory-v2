@@ -1830,15 +1830,25 @@ def require_intake():
 
 
 def reconcile_intake(context):
-    """Before an intake command reads the queue: settle admissions that were interrupted. The creation lock is
-    taken before any job is loaded."""
-    from _nomination_store import NominationStoreError
+    """Before an intake command reads the queue: settle admissions that were interrupted, and name each one
+    that only its own checkout can settle. The creation lock is taken before any job is loaded."""
+    from _nominated_runner import owner_jobs, read_intake_note
+    from _nomination_store import ADMITTED_UNPUBLISHED, NominationStoreError
 
     acquire_creation_lock()
     try:
-        context.store.reconcile(creation_lock=_creation_lock)
+        entries = context.store.reconcile(creation_lock=_creation_lock)
     except NominationStoreError as exc:
         raise Refused(f"nomination state refused: {exc}; inspect before recovery") from None
+    for record in entries.values():
+        job_id = record["job_id"]
+        if (record["disposition"] == ADMITTED_UNPUBLISHED and job_id is not None
+                and owner_jobs(context.state_root, record) is None):
+            note = read_intake_note(context.state_root, f"j-{job_id}.json")
+            recorded = (note or {}).get("checkout") or "no readable owner note"
+            print(f"job: warning: {job_id} is unknown: the checkout that admitted it cannot be read "
+                  f"(recorded: {recorded}). Its nomination stays held; restore that checkout, or approve "
+                  f"`job abandon {job_id}`", file=sys.stderr)
 
 
 def queue_pass(context, admitter):
