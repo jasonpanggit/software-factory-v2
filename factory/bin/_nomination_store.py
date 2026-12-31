@@ -41,7 +41,10 @@ TEMPORARY_PREFIX = ".validation-"
 
 ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE = "ADMITTED", "QUEUED", "RESUME", "IGNORED_DUPLICATE"
 ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID = "admitted-unpublished", "closed-unpublished", "INVALID"
-DISPOSITIONS = (ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE, ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID)
+# A job abandoned without a readable record of it: what it did stays unknown (OPER-02).
+ABANDONED_UNKNOWN = "abandoned-unknown"
+DISPOSITIONS = (ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE, ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID,
+                ABANDONED_UNKNOWN)
 NON_FINAL = (QUEUED, ADMITTED_UNPUBLISHED)
 # The job stages that are final for a job (the same set as job.TERMINAL; a test asserts they stay equal).
 TERMINAL_STAGES = ("merged", "rejected", "cancelled", "abandoned")
@@ -672,21 +675,28 @@ class NominationStore:
                 raise NominationStoreError("nomination record cannot be marked terminal")
             self._write(directory, {**record, "terminal_at": self._now()})
 
-    def mark_job_terminal(self, job_id, *, creation_lock):
+    def mark_job_terminal(self, job_id, *, creation_lock, issue=None, unknown=False):
         """Start retention for every record of one terminal job (its admitted record and any resume
         records). Non-final and already-marked records are left alone; returns the number marked. The caller
-        has confirmed that the job is terminal."""
+        has confirmed that the job is terminal. With `issue`, only that issue's records: two checkouts can
+        reuse a job id.
+
+        With `unknown` the job was abandoned without a readable record of it: its admitted-unpublished and
+        admitted records become abandoned-unknown, never closed or published."""
         self._require_genesis()
         self._require_lock(creation_lock)
         if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id)):
             raise NominationStoreError("job id is invalid")
         now = self._now()
         marked = 0
+        wanted = (ADMITTED, RESUME, ADMITTED_UNPUBLISHED) if unknown else (ADMITTED, RESUME)
         with open_directory(self.directory) as directory:
             for record in self._entries(directory).values():
                 if (record["job_id"] == job_id and not record["tombstone"] and record["terminal_at"] is None
-                        and record["disposition"] in (ADMITTED, RESUME)):
-                    self._write(directory, {**record, "terminal_at": now})
+                        and (issue is None or record["issue"] == issue) and record["disposition"] in wanted):
+                    disposition = ABANDONED_UNKNOWN if unknown and record["disposition"] != RESUME \
+                        else record["disposition"]
+                    self._write(directory, {**record, "disposition": disposition, "terminal_at": now})
                     marked += 1
         return marked
 

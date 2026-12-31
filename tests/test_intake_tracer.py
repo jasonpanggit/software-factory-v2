@@ -353,6 +353,8 @@ class ReceiptRefusalTests(IntakeCase):
         job = {"id": JOB_ID, "issue": ISSUE, "nomination": marker}
         authority = NominationAuthority(store, None, None, None)
         authority.pause(job, "nomination edited", revision=authority.load(job)["revision"])
+        # Since plan 12-03 a paused job with no pause note counts as paused now, so the note says when it was.
+        write_owner(self.state / "intake" / f"p-{JOB_ID}.json", {"version": 1, "paused_at": self.now - 1000})
 
         self.comments(self.comment(5001, age=120), self.comment(5002))
         self.assertEqual(self.ok("intake", ISSUE),

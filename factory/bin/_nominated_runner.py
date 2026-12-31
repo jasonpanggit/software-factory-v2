@@ -613,6 +613,59 @@ def write_intake_note(state_root, name, value):
         write_private(handle, name, (json.dumps(value, sort_keys=True) + "\n").encode())
 
 
+def _cutoff_note(state_root, issue):
+    """The times of `intake/i-<issue>.json`; {} when there is none. One that cannot be read refuses: an unknown
+    cutoff lets no comment through."""
+    name = f"i-{issue}.json"
+    note = read_intake_note(state_root, name)
+    if note is None:
+        require(not os.path.lexists(Path(state_root) / "intake" / name), "an intake cutoff note cannot be read")
+        return {}
+    return {key: note[key] for key in ("ended_at", "rejected_at") if type(note.get(key)) is int}
+
+
+def note_cutoff(state_root, issue, **times):
+    """Keep the latest `ended_at` and `rejected_at` of one issue."""
+    found = _cutoff_note(state_root, issue)
+    for key, value in times.items():
+        found[key] = max(value, found.get(key, value))
+    write_intake_note(state_root, f"i-{issue}.json", {"version": 1, **found})
+
+
+def _end_time(job):
+    try:
+        return int(datetime.strptime(job["ended"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def issue_cutoff(state_root, store, jobs, issue, job_id=None):
+    """The time a comment must be newer than, by more than the skew margin, to start or resume work on `issue`
+    (D-16): the latest confirmed end, abandonment or rejected form and, for the paused job `job_id`, its pause.
+    0 when there is none. `jobs` are the readable jobs of this checkout.
+
+    The end of a finished job read here stands for its store records: their `terminal_at` can be set much later,
+    by the sweep of another admission."""
+    from _nomination_store import ABANDONED_UNKNOWN, ADMITTED, INVALID, RESUME, TERMINAL_STAGES
+
+    ended = {job["id"]: _end_time(job) for job in jobs
+             if job.get("issue") == issue and job.get("stage") in TERMINAL_STAGES}
+    ended = {name: at for name, at in ended.items() if at is not None}
+    times = [0, *ended.values(), *_cutoff_note(state_root, issue).values()]
+    for record in store.entries().values():
+        if record["issue"] != issue or record["terminal_at"] is None:
+            continue
+        if record["disposition"] in (INVALID, ABANDONED_UNKNOWN) or (
+                record["disposition"] in (ADMITTED, RESUME) and record["job_id"] is not None
+                and record["job_id"] not in ended):
+            times.append(record["terminal_at"])
+    if job_id is not None:
+        paused = read_intake_note(state_root, f"p-{job_id}.json")
+        at = None if paused is None else paused.get("paused_at")
+        times.append(at if type(at) is int else int(time.time()))  # no note: paused now, never resumed
+    return max(times)
+
+
 class UncertainAction(ValidationError):
     """The uncertain outcome was saved and published."""
 

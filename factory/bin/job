@@ -317,7 +317,7 @@ def settle_nomination(job):
         from _nomination_store import gate_store
         store = gate_store()
         if _creation_lock is not None:
-            store.mark_job_terminal(job["id"], creation_lock=_creation_lock)
+            store.mark_job_terminal(job["id"], creation_lock=_creation_lock, issue=job["issue"])
             return
         # Not acquire_creation_lock(): it refuses while a job lock is held. A non-blocking attempt
         # cannot deadlock.
@@ -326,7 +326,7 @@ def settle_nomination(job):
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 raise OSError("creation lock is not a regular file")
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            store.mark_job_terminal(job["id"], creation_lock=handle)
+            store.mark_job_terminal(job["id"], creation_lock=handle, issue=job["issue"])
     except Exception:
         print("job: nomination retention start is deferred to the next admission", file=sys.stderr)
 
@@ -1972,11 +1972,11 @@ def cmd_admit(path):
 def cmd_intake(number):
     """D-01, D-16: queue the fresh `/factory run` comments of one issue, oldest first. It admits nothing and
     writes nothing to GitHub. The listing is only a pointer: `receive` fetches every candidate again."""
-    from _nominated_runner import write_intake_note  # Phase 8 imports stay inside functions
+    from _nominated_runner import issue_cutoff, write_intake_note  # Phase 8 imports stay inside functions
 
     context = require_intake()
     from _nomination_authority import AuthorityError
-    from _nomination_provenance import COMMAND
+    from _nomination_provenance import COMMAND, Rejected, validate_event
     from _nomination_queue import ACTIVE_JOB, NO_JOB, PAUSED_JOB, REJECTED, receive
     from _nomination_store import NominationBindingError, NominationPaused, NominationRefused, NominationStoreError
     from _safety_state import StateError, require_newer
@@ -1997,28 +1997,58 @@ def cmd_intake(number):
         return ([job["id"] for job in open_jobs(issue)]
                 + [job["id"] for job in store.active_bound_jobs() if job["issue"] == issue])
 
-    def admit(nomination):
+    def after_activation(nomination):
         try:
             require_newer(record, nomination.created_at)
-            newer = nomination.created_at > record["activated_at"] + store.limits.skew_margin_seconds
         except StateError:
-            newer = False
-        if not newer:
+            return False
+        return nomination.created_at > record["activated_at"] + store.limits.skew_margin_seconds
+
+    def obsolete(nomination, paused=None):
+        """Not newer than the issue's end, rejected form or pause (D-16): it never starts or resumes work."""
+        cutoff = issue_cutoff(context.state_root, store, all_jobs(), nomination.issue,
+                              None if paused is None else paused["id"])
+        return nomination.created_at <= cutoff + store.limits.skew_margin_seconds
+
+    def stored(nomination, active):
+        try:  # receipt always queues (INTAKE-05); admission is a separate step
+            return store.admit(nomination, creation_lock=_creation_lock, capacity=lambda: True,
+                               active_jobs=active)
+        except NominationPaused:
+            return "deferred (shared pause)"
+        except NominationRefused as exc:
+            return f"rejected {exc.category}"
+
+    def consumed(nomination):
+        """IGNORED_DUPLICATE: the comment is used up and can never be admitted."""
+        return stored(nomination, lambda issue: True)
+
+    def admit(nomination):
+        if not after_activation(nomination):
             store.audit("stale")
             return "rejected stale"
+        if obsolete(nomination):
+            return consumed(nomination)
         write_intake_note(context.state_root, f"c-{nomination.comment_id}.json", {
             "version": 1, "key": nomination.key, "issue": nomination.issue,
             "comment_url": f"https://github.com/{record['repository']}/issues/{nomination.issue}"
                            f"#issuecomment-{nomination.comment_id}",
             "author_id": nomination.author_id, "login": context.source.login, "received_at": epoch_seconds(),
             "form_reference": None, "merge_authorized": None})
-        try:  # receipt always queues (INTAKE-05); admission is a separate step
-            return store.admit(nomination, creation_lock=_creation_lock, capacity=lambda: True,
-                               active_jobs=active_jobs)
-        except NominationPaused:
-            return "deferred (shared pause)"
-        except NominationRefused as exc:
-            return f"rejected {exc.category}"
+        return stored(nomination, active_jobs)
+
+    def resume(job, event):
+        """A comment on a paused job: a candidate only when it is newer than every cutoff. It takes no slot and
+        is not queued."""
+        try:
+            nomination = validate_event(event, context.source, context.source, context.allowlist_check, target)
+        except Rejected as rejected:
+            store.audit(rejected.category)
+            return f"rejected {rejected.category}"
+        if not after_activation(nomination) or epoch_seconds() - nomination.created_at > store.limits.window_seconds:
+            store.audit("stale")
+            return "rejected stale"
+        return consumed(nomination) if obsolete(nomination, job) else "resume candidate"
 
     reconcile_intake(context)  # takes the creation lock before any job lock
     candidates = sorted((item for item in context.source.list_comments(number) if item["body"] == COMMAND),
@@ -2036,7 +2066,7 @@ def cmd_intake(number):
                      "actor_id": item["author_id"], "is_pull_request": None}
             arrival = receive(event, provider=context.source, reader=context.source,
                               allowlist_check=context.allowlist_check, target=target, store=store,
-                              job_state=job_state, resume=lambda job, event: "resume candidate", admit=admit)
+                              job_state=job_state, resume=resume, admit=admit)
             outcome = f"rejected {arrival.category}" if arrival.kind == REJECTED else arrival.result
             print(f"comment {item['comment_id']}: {outcome}")
     except (NominationStoreError, NominationBindingError, AuthorityError) as exc:
@@ -3265,6 +3295,10 @@ def cmd_abandon(job_id, approval_path):
     require(isinstance(job_id, str) and JOB_ID.fullmatch(job_id), "invalid job identity; inspect before recovery")
     require(not JOBS.is_symlink() and not job_dir(job_id).is_symlink(),
             "invalid job state path; inspect before recovery")
+    from _nominated_runner import active_context
+
+    if active_context() is not None:
+        acquire_creation_lock()  # before the job is resolved: `load` takes the job's own lock
     with controller_refusals():
         approval = read_operator_approval(approval_path, safety_record, "abandon", "job", "issue",
                                           "processes_stopped")
@@ -3318,6 +3352,8 @@ def retire_job(state_root, safety_record, job_id, approval_path, approval, exist
                             "unknown_writes": unknown_outcomes(job)}
         job = advance(job, "abandoned")
     save_durable(job, "abandon")
+    if not foreign:
+        note_abandoned(job["issue"])
     finish_action(home, started, at=epoch_seconds())
     detail = job.get("abandoned") or {}
     print(f"{job_id}: abandoned (was {detail.get('from', 'unknown')})")
@@ -3331,11 +3367,44 @@ def retire_job(state_root, safety_record, job_id, approval_path, approval, exist
     print(ATTESTED_STOPPED)
 
 
+def note_abandoned(issue):
+    """The end of an abandoned job, kept for the cutoff of later comments (activated accounts only)."""
+    from _nominated_runner import active_context, note_cutoff
+
+    context = active_context()
+    if context is not None:
+        note_cutoff(context.state_root, issue, ended_at=epoch_seconds())
+
+
+def bound_record_owner(context, safety_record, job_id, issue):
+    """For a job with no readable record here: (bound, recorded checkout, other checkout). `bound` when a store
+    record with no end binds `job_id` to this issue and repository; `other` is the checkout that admitted it
+    when that is another one which can be read, and then only it can say what the job did."""
+    from _nominated_runner import owner_jobs, read_intake_note
+    from _nomination_store import ADMITTED, ADMITTED_UNPUBLISHED, RESUME, NominationStoreError
+
+    try:
+        found = [record for record in context.store.entries().values()
+                 if record["job_id"] == job_id and record["issue"] == issue
+                 and record["repository_id"] == safety_record["repository_id"] and not record["tombstone"]
+                 and record["terminal_at"] is None
+                 and record["disposition"] in (ADMITTED_UNPUBLISHED, ADMITTED, RESUME)]
+    except NominationStoreError as exc:
+        raise Refused(f"nomination state refused: {exc}; inspect before recovery") from None
+    owners = [owner_jobs(context.state_root, record) for record in found]
+    other = next((jobs.parent.parent for jobs in owners
+                  if jobs is not None and os.path.realpath(jobs) != os.path.realpath(JOBS)), None)
+    note = read_intake_note(context.state_root, f"j-{job_id}.json") or {}
+    return bool(found), str(note.get("checkout") or "unknown"), other
+
+
 def retire_unrecorded_job(state_root, safety_record, job_id, approval_path, approval, existing):
     """`cmd_abandon` for a record that is missing here or cannot be read. Only for a folder here, an id the pause
-    or a live intake attempt names, or one already being retired. Its effects stay UNKNOWN."""
+    or a live intake attempt names, one already being retired or, on an activated account, one the nomination
+    store binds to a checkout that is gone. Its effects stay UNKNOWN."""
     from _controller_claim import barrier_report, record_retired, retired_known
     from _intake_admission import close_intents, live_intent
+    from _nominated_runner import active_context
     from _safety_state import finish_action, start_action, use_approval
 
     folder = job_dir(job_id)
@@ -3344,8 +3413,14 @@ def retire_unrecorded_job(state_root, safety_record, job_id, approval_path, appr
     issue = approval["issue"]
     pause = barrier_report(state_root)["record"]
     intent = live_intent(JOBS, job_id)
+    context = active_context()
+    bound, owner, other = (False, "unknown", None) if context is None else bound_record_owner(
+        context, safety_record, job_id, issue)
+    if other is not None and not present:
+        raise Refused(f"abandon refused: {job_id} belongs to the checkout {other}, which can be read; "
+                      "settle it there")
     require(present or isinstance(pause, dict) and job_id in pause["jobs"] or intent is not None
-            or retired_known(state_root, job_id),
+            or retired_known(state_root, job_id) or bound,
             f"no job {job_id}: not a folder here, not named by the pause and not in a live intake attempt")
     require(intent is None or intent["identity"]["issue"] == issue,
             "abandon approval names another issue than the intake attempt")
@@ -3360,7 +3435,8 @@ def retire_unrecorded_job(state_root, safety_record, job_id, approval_path, appr
     kind = "unreadable" if os.path.lexists(record_path) or os.path.lexists(kept) else "missing"
     home = state_root.parent
     started = start_action(home, "abandon", subject=job_id, at=epoch_seconds(),
-                           fields={**approval, "record": kind, "effects": "UNKNOWN"})
+                           fields={**approval, "record": kind, "effects": "UNKNOWN",
+                                   **({"owner_checkout": owner} if bound and not present else {})})
     use_approval(approval_path)
     labels = left_labels(issue)
     if existing is None:
@@ -3376,6 +3452,14 @@ def retire_unrecorded_job(state_root, safety_record, job_id, approval_path, appr
                 os.fsync(directory)
         except OSError as exc:
             raise Refused("cannot set the job folder aside; inspect before recovery") from exc
+    if context is not None and other is None:
+        from _nomination_store import NominationStoreError
+
+        try:  # not `reconcile`, which would call an admission that published nothing closed
+            context.store.mark_job_terminal(job_id, creation_lock=_creation_lock, issue=issue, unknown=True)
+        except NominationStoreError as exc:
+            raise Refused(f"nomination state refused: {exc}; inspect before recovery") from None
+    note_abandoned(issue)
     finish_action(home, started, at=epoch_seconds())
     print(f"{job_id}: abandoned; its job record is {kind} here")
     print("pull request, worktree and effects: UNKNOWN")

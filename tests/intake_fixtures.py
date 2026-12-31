@@ -136,6 +136,7 @@ real = time.time
 time.time = lambda: real() + offset
 values = runpy.run_path(script)["main"].__globals__
 values["now"] = lambda: datetime.fromtimestamp(time.time(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+values["epoch_seconds"] = lambda: int(time.time())
 values["main"](sys.argv[3:])
 """
 
