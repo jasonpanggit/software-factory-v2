@@ -76,6 +76,16 @@ Maintainer decision: "plan" ("Approve: plan Phase 11"). This is a receipt of the
 
 Maintainer decision 2026-12-30, after research: "both" ("Approve both changes"): the plan may change the two existing assertions recorded as D-16 and D-17 in `11-CONTEXT.md`. No code or test changes before Gate A.
 
+## Phase 11 merge (authorized 2026-12-31 by the maintainer)
+
+Maintainer decisions: "review_then_merge" ("Recommended: review the two fixes, then merge if nothing blocks and CI passes"), then, told that the re-check returned REVISE and that the last one-line fix (`14d6e92`) had no independent check, "push_and_merge" ("Recommended: push, then merge once CI passes"). These are receipts of the operator's decisions, not proof of identity.
+
+**Permitted:** pushing the branch, marking PR #7 ready and merging it into `master` once CI passes on its latest head; one CI re-run if the same browser timeout recurs.
+
+**Not permitted:** any use of the real HOME, including `state-setup`; live factory runs; factory model calls.
+
+Suite at `14d6e92`, macOS arm64, Python 3.14.7, temporary HOME: 1185 tests OK, 0 real-home fallbacks, 1234 s; edit gate 14 of 14. Python 3.10 NOT RUN. The merge does not accept any requirement.
+
 ## Phase 11 push and draft PR (authorized 2026-12-31 by the maintainer)
 
 Maintainer decision: "push_draft_pr" ("Approve: raise the CI limit, push, open a draft PR and check CI"). This is a receipt of the operator's decision, not proof of identity.
