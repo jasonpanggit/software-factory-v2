@@ -89,6 +89,91 @@ class LaunchTracerTests(LaunchTestCase):
         self.assertNotIn("Traceback", result.stderr)
 
 
+class PauseLabelTests(unittest.TestCase):
+    """D-09: every pause shows one of six labels; anything else shows UNKNOWN."""
+
+    def labels(self, *cases):
+        from _nominated_runner import pause_label
+
+        return [pause_label(*case) for case in cases]
+
+    def test_an_edited_or_deleted_comment(self):
+        self.assertEqual(self.labels(("nomination edited", None), ("nomination deleted", None)),
+                         ["comment edited or deleted"] * 2)
+
+    def test_an_author_no_longer_eligible(self):
+        self.assertEqual(self.labels(("eligibility lost", None), ("eligibility lost", "eligibility lost")),
+                         ["author no longer permitted or allowlisted"] * 2)
+
+    def test_an_unavailable_or_unclear_github_check(self):
+        self.assertEqual(self.labels(("re-fetch unavailable", None), ("re-fetch ambiguous", None),
+                                     ("eligibility lost", "permission uncertain")),
+                         ["GitHub check unavailable or unclear"] * 3)
+
+    def test_an_unconfirmed_effect(self):
+        self.assertEqual(self.labels(("effect unconfirmed", None)), ["an effect's outcome unconfirmed"])
+
+    def test_a_shared_safety_pause(self):
+        self.assertEqual(self.labels(("shared safety pause", None)), ["shared safety pause"])
+
+    def test_changed_factory_code(self):
+        self.assertEqual(self.labels(("factory code changed", None)), ["factory code changed"])
+
+    def test_anything_else_is_unknown(self):
+        self.assertEqual(self.labels(("transition conflict", None), (None, None), ("something else", None),
+                                     ("transition conflict", "permission uncertain")), ["UNKNOWN"] * 4)
+
+    def test_every_authority_reason_has_a_label_or_is_the_transition_conflict(self):
+        from _nomination_authority import PAUSE_REASONS
+
+        unknown = [reason for reason, label in zip(PAUSE_REASONS, self.labels(*((r, None) for r in PAUSE_REASONS)))
+                   if label == "UNKNOWN"]
+        self.assertEqual(unknown, ["transition conflict"])
+        self.assertLessEqual({"effect unconfirmed", "shared safety pause", "factory code changed"},
+                             set(PAUSE_REASONS))
+
+
+class PauseReasonTests(LaunchTestCase):
+    def setUp(self):
+        super().setUp()
+        self.to_spec()
+
+    def test_uncertain_permission_pauses_eligibility_lost_and_shows_the_github_check(self):
+        from _nominated_runner import pause_label
+
+        self.set_gh(people={LOGIN: {"id": AUTHOR_ID, "role": None}})  # the permission read answers HTTP 500
+        self.not_launched("effect checkpoint refused: permission uncertain", "spec-writer")
+        self.assertEqual(self.copilot_calls(), [])
+        self.assertEqual(self.paused(), (True, "eligibility lost"))
+        self.assertEqual(pause_label("eligibility lost", "permission uncertain"),
+                         "GitHub check unavailable or unclear")
+
+    def test_a_deleted_comment_pauses_as_deleted(self):
+        self.set_gh(gone=[self.COMMENT])
+        result = self.not_launched("effect checkpoint refused: nomination deleted", "spec-writer")
+        self.assertNotIn("HTTP", result.stderr)  # gh's own text is matched, never repeated
+        self.assertEqual(self.copilot_calls(), [])
+        self.assertEqual(self.paused(), (True, "nomination deleted"))
+
+    def test_a_404_of_an_unreadable_repository_pauses_as_unavailable(self):
+        self.set_gh(hidden=True)
+        result = self.not_launched("effect checkpoint refused: re-fetch unavailable", "spec-writer")
+        self.assertNotIn("HTTP", result.stderr)
+        self.assertEqual(self.copilot_calls(), [])
+        self.assertEqual(self.paused(), (True, "re-fetch unavailable"))
+
+    def test_an_interrupted_launch_pauses_as_unconfirmed_before_it_is_refused(self):
+        self.on_copilot(role={"kill": True})
+        self.assertNotEqual(self.dispatch("spec-writer").returncode, 0)
+        [spec] = self.role_calls()
+        name = self.entry("spec-writer", spec, round_number=0)
+        self.assertEqual((self.authority()["ledger"], self.paused()), ({name: "started"}, (False, None)))
+        self.not_launched("effect checkpoint refused: unconfirmed effect", "spec-writer")
+        self.assertEqual(len(self.role_calls()), 1)
+        self.assertEqual((self.authority()["ledger"], self.paused()),
+                         ({name: "unknown"}, (True, "effect unconfirmed")))
+
+
 class RecordedLoginTests(LaunchTestCase):
     """The checkpoint asks permission before it re-fetches the comment, and the permission read goes by login."""
 
