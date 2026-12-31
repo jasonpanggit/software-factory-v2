@@ -40,7 +40,7 @@ LIMITS = {"window_seconds": 604800, "skew_margin_seconds": 300, "retention_secon
 # Serves GET reads of one JSON state file. Anything else is logged to writes.log and fails. `mutations` change the
 # state after a request whose endpoint ends with `after` has been answered.
 FAKE_GH = r"""#!@PYTHON@
-import json, re, sys
+import json, re, subprocess, sys
 from pathlib import Path
 HERE = Path(@TOOLS@)
 args = sys.argv[1:]
@@ -68,8 +68,24 @@ if args[:2] == ["issue", "view"] and args[2] in state["issues"]:
                       "state": issue.get("state", "OPEN"),
                       "url": "https://github.com/" + state["repository"] + "/issues/" + number}))
     sys.exit(0)
-if args == ["api", "user", "--jq", ".login"]:
+if args in (["api", "user", "--jq", ".login"], ["api", "--hostname", "github.com", "user", "--jq", ".login"]):
     print("factory-operator")
+    sys.exit(0)
+# Pull requests can be listed and created only for a case that puts "prs" into the state (plan 12-06). The head is
+# what the local bare origin holds.
+if "prs" in state and args[:2] in (["pr", "list"], ["pr", "create"]):
+    branch = args[args.index("--head") + 1]
+    if args[1] == "create":
+        head = subprocess.run(["git", "-C", str(HERE / "origin.git"), "rev-parse", "refs/heads/" + branch],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        url = "https://github.com/" + state["repository"] + "/pull/1"
+        state["prs"].append({"number": 1, "url": url, "headRefOid": head, "headRefName": branch,
+                             "baseRefName": args[args.index("--base") + 1], "isCrossRepository": False,
+                             "isDraft": "--draft" in args})
+        path.write_text(json.dumps(state))
+        print(url)
+    else:
+        print(json.dumps([pr for pr in state["prs"] if pr["headRefName"] == branch]))
     sys.exit(0)
 if args[:5] != ["api", "--hostname", "github.com", "--method", "GET"] or len(args) != 6:
     with (HERE / "writes.log").open("a") as log:
@@ -126,10 +142,13 @@ for mutation in list(state["mutations"]):
 
 
 # A `copilot` for launch cases: it answers the ACP model probe and runs a role, writing the role's output and the
-# session events `dispatch` verifies. `copilot.json` may hold one action for the next "probe" or "role": replace
-# keys of the fake GitHub state, append to a file, or kill the dispatch that started it.
+# session events `dispatch` verifies. It answers the offline inventory run (prompt "Reply OK.") by posting the tool
+# list of `copilot.json` "tools" to the given provider: None posts nothing and "hang" does not return in time.
+# For a builder, "report" is its build.md and "files" are written into its worktree (None deletes one).
+# `copilot.json` may hold one action for the next "inventory", "probe" or "role": replace keys of the fake GitHub
+# state, append to a file, or kill the dispatch that started it.
 FAKE_COPILOT = r"""#!@PYTHON@
-import json, os, re, signal, sys
+import json, os, re, signal, sys, time, urllib.error, urllib.request
 from pathlib import Path
 HERE = Path(@TOOLS@)
 args = sys.argv[1:]
@@ -162,13 +181,46 @@ if "--acp" in args:
             result = {"models": {"availableModels": [{"modelId": model} for model in plan["models"]]}}
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
     sys.exit(0)
+prompt = args[args.index("-p") + 1]
+if prompt == "Reply OK.":
+    provider = os.environ.get("COPILOT_PROVIDER_BASE_URL", "")
+    # Names only, and only of the variables the inventory run must not get: never a value.
+    withheld = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "FACTORY_COPILOT_TOKEN", "FACTORY_CONTROLLER",
+                "FACTORY_CONTROLLER_COMMAND", "COPILOT_PROVIDER_API_KEY", "COPILOT_PROVIDER_TYPE")
+    with (HERE / "inventory.log").open("a") as log:
+        log.write(json.dumps({"offline": os.environ.get("COPILOT_OFFLINE") == "true",
+                              "loopback": provider.startswith("http://127.0.0.1:"), "cwd": os.getcwd(),
+                              "given": [name for name in withheld if name in os.environ]}) + "\n")
+    act("inventory")
+    tools = plan.get("tools", ["view", "create", "edit"])
+    if tools == "hang":
+        time.sleep(20)
+    elif tools is not None:
+        listed = [{"type": "custom", "custom": {"name": name}} if name == "apply_patch" else
+                  {"type": "function", "function": {"name": name}} for name in tools]
+        request = urllib.request.Request(provider + "/chat/completions", json.dumps({"tools": listed}).encode(),
+                                         {"Content-Type": "application/json"})
+        try:
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10)
+        except urllib.error.HTTPError:
+            pass
+    sys.exit(1)
 role = args[args.index("--agent") + 1].removeprefix("factory-nominated-")
 events = Path(os.environ["COPILOT_HOME"]) / "session-state" / args[args.index("--session-id") + 1]
 events.mkdir(parents=True)
 (events / "events.jsonl").write_text(json.dumps(
     {"type": "assistant.message", "data": {"model": args[args.index("--model") + 1]}}) + "\n")
-folder = Path(re.search(r"Job folder: (.+?)/\. Main checkout", args[args.index("-p") + 1])[1])
-(folder / {"spec-writer": "spec.md", "builder": "build.md"}[role]).write_text("STATUS: READY\n")
+folder = Path(re.search(r"Job folder: (.+?)/\. Main checkout", prompt)[1])
+report = "STATUS: READY\n"
+if role == "builder":
+    worktree = Path(re.search(r"Worktree: (.+?)\. Branch:", prompt)[1])
+    for name, content in plan.get("files", {}).items():
+        if content is None:
+            (worktree / name).unlink()
+        else:
+            (worktree / name).write_text(content)
+    report = plan.get("report", report)
+(folder / {"spec-writer": "spec.md", "builder": "build.md"}[role]).write_text(report)
 act("role")
 """
 
@@ -464,11 +516,13 @@ class LaunchCase(IntakeCase):
         """The fake GitHub state with the job's comment edited."""
         return {"comments": {str(ISSUE): [self.comment(self.COMMENT, updated=self.now, **changes)]}}
 
-    def dispatch(self, role):
+    def dispatch(self, role, **changes):
+        """The real `dispatch` with the authorization of the per-job form; a change of DROP leaves a key out."""
         path = self.tools / f"authorization-{role}.json"
-        write_owner(path, {"model_calls": True, "job": self.job_id, "issue": ISSUE, "operator": LOGIN,
-                           "repository": REPOSITORY, "role": role, "model": self.policy["roles"][role],
-                           "model_policy": self.policy})
+        value = {"model_calls": True, "job": self.job_id, "issue": ISSUE, "operator": LOGIN,
+                 "repository": REPOSITORY, "role": role, "model": self.policy["roles"][role],
+                 "model_policy": self.policy, "form_reference": "form-admit-1", **changes}
+        write_owner(path, {key: item for key, item in value.items() if item is not DROP})
         return self.command("dispatch", self.job_id, role, "--authorization", path)
 
     def launched(self, role):
@@ -488,7 +542,7 @@ class LaunchCase(IntakeCase):
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def role_calls(self):
-        return [args for args in self.copilot_calls() if "--acp" not in args]
+        return [args for args in self.copilot_calls() if "--acp" not in args and "Reply OK." not in args]
 
     def authority(self):
         return json.loads((self.state / "authority" / f"a-{self.job_id}.json").read_text())
