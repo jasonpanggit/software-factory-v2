@@ -313,10 +313,14 @@ const roundCache = new Map() // "<job>/<n>" -> verdicts of a finished round
 let openJobId = null
 let openPath = null
 let openText = null
+let hadJobs = false // a load in this page returned a job
+let jobsMissing = false // jobs/ answered 404 before any job was loaded
+let lastGood = null // local time of the last load that reached the board
+const currentGates = new Map() // job id -> its current round's gate verdict, as the card shows it
 
 async function fetchText(url) {
   const res = await fetch(url, { cache: 'no-store' })
-  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`)
+  if (!res.ok) throw Object.assign(new Error(`${url}: HTTP ${res.status}`), { status: res.status })
   return res.text()
 }
 
@@ -384,8 +388,11 @@ function roundRow(job, n, v) {
 }
 
 function elapsed(job) {
-  const end = job.ended ? new Date(job.ended) : new Date()
-  const min = Math.max(0, Math.floor((end - new Date(job.started)) / 60000))
+  const time = (value) => typeof value === 'string' ? Date.parse(value) : NaN
+  const start = time(job.started)
+  const end = job.ended ? time(job.ended) : Date.now()
+  if (Number.isNaN(start) || Number.isNaN(end)) return 'duration unavailable'
+  const min = Math.max(0, Math.floor((end - start) / 60000))
   return min >= 60 ? `${Math.floor(min / 60)}h${String(min % 60).padStart(2, '0')}m` : `${min}m`
 }
 
@@ -455,7 +462,7 @@ function card(job, rounds, currentGate = null) {
     `<span>${esc(usageLabel(job))}</span>`,
     job.intake?.source === 'maintainer' && job.stage !== 'accepted'
       ? '<span>intake: maintainer acceptance</span>' : '',
-    `<span>${scoped && !job.started ? 'duration unavailable' : elapsed(job)}</span>`,
+    `<span>${elapsed(job)}</span>`,
   ].join('')
   return `
     <article class="card ${live ? 'live' : ''} ${human ? 'human' : ''} ${done ? 'done' : ''} ${job.stage}"
@@ -488,6 +495,7 @@ async function render() {
       rounds.push(roundRow(job, n, verdicts))
       if (n === job.round) currentGate = verdicts.gate
     }
+    currentGates.set(job.id, currentGate)
     cards.get(COLUMNS.find((c) => c.stages.includes(job.stage))).push(card(job, rounds, currentGate))
   }
   // Newest first within a column.
@@ -514,12 +522,15 @@ async function poll() {
   try {
     jobs = await loadJobs()
     await render()
+    lastGood = new Date().toLocaleTimeString()
     if (openJobId) await refreshDrawer()
     status.className = 'status'
-    status.innerHTML = `<span class="dot"></span>jobs/ · ${new Date().toLocaleTimeString()}`
+    status.innerHTML = `<span class="dot"></span>${jobsMissing ? 'jobs/ not found' : 'jobs/'} · ${new Date().toLocaleTimeString()}`
   } catch (err) {
+    // The board, banner and totals stay as last rendered.
     status.className = 'status error'
-    status.innerHTML = `<span class="dot"></span>${esc(err.message)}`
+    const age = lastGood === null ? 'no data loaded' : `stale data · last good load ${esc(lastGood)}`
+    status.innerHTML = `<span class="dot"></span>${age} · ${esc(err.message)}`
   }
 }
 
@@ -540,7 +551,15 @@ function markdownEntry(href) {
 
 async function loadJobs() {
   let listing
-  try { listing = await fetchText('jobs/') } catch { return [] }
+  jobsMissing = false
+  try {
+    listing = await fetchText('jobs/')
+  } catch (err) {
+    // Only a 404 before any job was seen means there are no jobs; anything else is a failed load.
+    if (err.status !== 404 || hadJobs) throw err
+    jobsMissing = true
+    return []
+  }
   const doc = new DOMParser().parseFromString(listing, 'text/html')
   const entries = [...doc.querySelectorAll('a')].map((a) => a.getAttribute('href'))
   const ids = entries.map(directoryEntry).filter(Boolean).sort()
@@ -573,6 +592,7 @@ async function loadJobs() {
       records.push({id, issue: intent.identity.issue, title: 'Intake publication unconfirmed', stage: 'unconfirmed'})
     }
   }
+  if (records.length) hadJobs = true
   return records
 }
 
@@ -623,6 +643,17 @@ const firstLines = new Map()
 async function refreshDrawer() {
   const job = jobs.find((j) => j.id === openJobId)
   if (!job) return
+  try {
+    await showJob(job)
+  } catch (err) {
+    // Earlier content must not stay on screen as if it were current.
+    $('d-doc').innerHTML = '<p class="note">Could not refresh this job</p>'
+    openText = undefined
+    throw err
+  }
+}
+
+async function showJob(job) {
   $('d-num').textContent = `${job.id} · ${job.stage}${job.round ? ` · round ${job.round}` : ''} · ${usageLabel(job)} · ${job.updated ? `updated ${new Date(job.updated).toLocaleTimeString()}` : elapsed(job)}`
   $('d-title').textContent = job.title
   $('d-links').innerHTML = links(job)
@@ -635,6 +666,14 @@ async function refreshDrawer() {
   if (openPath) {
     text = await fetchText(base + openPath)
     firstLines.set(base + openPath, text.split('\n')[0].trim())
+  }
+  // The current round's gate report takes the card's verdict, and is read on every refresh.
+  const checks = `round-${job.round}/checks.md`
+  const gate = currentGates.get(job.id)
+  const mismatch = gate === 'stale' || gate === 'unverified' ? gate : null
+  if (files.includes(checks)) {
+    const report = openPath === checks ? text : await fetchText(base + checks)
+    firstLines.set(base + checks, report.split('\n')[0].trim())
   }
   await Promise.all(files.filter((f) => !firstLines.has(base + f)).map(async (f) => {
     firstLines.set(base + f, (await fetchText(base + f)).split('\n')[0].trim())
@@ -649,14 +688,16 @@ async function refreshDrawer() {
     const name = round
       ? `<span class="rn">R${round[1]} </span>${esc(f.split('/')[1].replace(/^review-|\.md$/g, ''))}`
       : esc(f)
-    const t = tone(firstLines.get(base + f) || '')
+    const t = mismatch && f === checks ? 'stop' : tone(firstLines.get(base + f) || '')
     return `${head}<button class="file ${f === openPath ? 'on' : ''}" data-file="${esc(f)}">
       <span class="v ${t || ''}"></span>${name}</button>`
   }).join('') || '<div class="empty">No files yet.</div>'
 
-  if (text !== openText) {
-    openText = text
-    $('d-doc').innerHTML = text === null ? '<p class="note">Intake hasn’t written anything yet.</p>' : markdown(text)
+  const shown = openPath === checks ? mismatch : null
+  const key = JSON.stringify([text, shown])
+  if (key !== openText) {
+    openText = key
+    $('d-doc').innerHTML = text === null ? '<p class="note">Intake hasn’t written anything yet.</p>' : markdown(text, shown)
   }
 }
 
@@ -667,8 +708,8 @@ async function openDrawer(id) {
   document.body.classList.add('open')
   try {
     await refreshDrawer()
-  } catch (err) {
-    $('d-doc').innerHTML = `<p class="note">${esc(err.message)}</p>`
+  } catch {
+    // refreshDrawer has already said so in the drawer.
   }
 }
 
@@ -694,6 +735,7 @@ document.addEventListener('click', (e) => {
 document.addEventListener('keydown', (e) => {
   if (scoped) return
   if (e.key === 'Escape') return closeDrawer()
+  if (e.target.closest?.('a')) return
   const cardEl = e.target.closest?.('[data-job]')
   if (cardEl && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openDrawer(cardEl.dataset.job) }
 })
@@ -722,7 +764,8 @@ function splitSummary(lines) {
   }
 }
 
-function markdown(src) {
+// `mismatch` is the card's "stale" or "unverified" when `src` is the current gate report.
+function markdown(src, mismatch = null) {
   const split = splitSummary(src.replace(/\r/g, '').split('\n'))
   const lines = split.lines
   let i = 0
@@ -730,7 +773,9 @@ function markdown(src) {
   const first = (lines[0] || '').trim()
   const t = tone(first)
   if (t) {
-    html += `<div class="verdict ${t}">${esc(first)}</div>`
+    html += mismatch
+      ? `<div class="verdict stop">GATE: ${esc(mismatch)} (report says ${esc(first.replace(/^(?:VERDICT|GATE):\s*/, ''))})</div>`
+      : `<div class="verdict ${t}">${esc(first)}</div>`
     i = 1
     // The rest of a KEY: value header block (intake.md, checks.md).
     const extra = []
