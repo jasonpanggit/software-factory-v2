@@ -58,6 +58,9 @@ def fail(text="gh: Not Found (HTTP 404)"):
 if args[:2] == ["issue", "list"]:
     print("[]")
     sys.exit(0)
+if args == ["pr", "view", "1", "--json", "state"]:  # the one pull request `finish` records
+    print(json.dumps({"state": "MERGED"}))
+    sys.exit(0)
 if args[:2] == ["issue", "view"] and args[2] in state["issues"]:
     number, issue = args[2], state["issues"][args[2]]
     print(json.dumps({"number": int(number), "title": issue["title"], "body": issue["body"],
@@ -121,6 +124,20 @@ for mutation in list(state["mutations"]):
 
 
 DROP = object()  # an approval key to leave out
+
+# Runs the checkout's real `job` with its clock moved by `offset` seconds, so that the times it stores are those of
+# a command run then.
+AT = r"""
+import os, runpy, sys, time
+from datetime import datetime, timezone
+script, offset = sys.argv[1], int(sys.argv[2])
+sys.path.insert(0, os.path.dirname(script))
+real = time.time
+time.time = lambda: real() + offset
+values = runpy.run_path(script)["main"].__globals__
+values["now"] = lambda: datetime.fromtimestamp(time.time(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+values["main"](sys.argv[3:])
+"""
 
 
 def timestamp(epoch):
@@ -279,6 +296,30 @@ class IntakeCase(unittest.TestCase):
         self.assertIn(text, result.stderr, args)
         self.assertNotIn("Traceback", result.stderr, args)
         return result.stderr
+
+    def job_at(self, offset, *args, root=None):
+        """`job` as if run `offset` seconds from now."""
+        root = self.root if root is None else root
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", AT, str(root / "factory" / "bin" / "job"), str(offset), *map(str, args)],
+            cwd=root, capture_output=True, text=True, check=False, timeout=120, stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0, f"{args}: {result.stdout}{result.stderr}")
+        return result.stdout
+
+    def finish(self, job_id, *, ago=0, root=None):
+        """The job's pull request was merged: the real `job advance <job> merged`, `ago` seconds ago."""
+        path = (root or self.root) / "factory" / "jobs" / job_id / "job.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "pr": 1}))
+        self.job_at(-ago, "advance", job_id, "merged", root=root)
+
+    def operator_approval(self, action, **values):
+        """An owner-only approval of one operator action, outside the checkout."""
+        directory = self.tools / "approvals"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = directory / f"{action}-{len(list(directory.iterdir()))}.json"
+        write_owner(path, {"approved": True, "action": action, "repository_id": REPOSITORY_ID,
+                           "repository": REPOSITORY, "reason": "An offline operator action.", **values})
+        return path
 
     # ---- the per-job approval ------------------------------------------------
 
