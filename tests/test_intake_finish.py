@@ -359,6 +359,71 @@ class EffectTests(FinishCase):
         self.assertEqual(self.effects(), [("push", "confirmed")])
 
 
+class FailingCheckTests(FinishCase):
+    """D-04: the fixture's check fails while the worktree holds FAIL_CHECKS."""
+
+    FAILING = {"number.txt": "42\n", "FAIL_CHECKS": "\n"}
+
+    def setUp(self):
+        super().setUp()
+        self.to_build()
+
+    def failed_check(self):
+        self.assert_refused(self.runner_check(), "runner checks failed: checks failed")
+
+    def fail_three_times(self):
+        self.build(files=self.FAILING)
+        for _ in range(3):
+            self.failed_check()
+
+    def test_a_failing_check_is_recorded_and_the_candidate_refused(self):
+        self.build(files=self.FAILING)
+        base = self.head()
+        self.failed_check()
+        record = self.record_now()
+        self.assertEqual((record["stage"], record["runner_check"]["status"], record["runner_check"]["exit_code"]),
+                         ("build", "FAIL", 1))
+        self.refused("BLOCKED builder requires passing runner check evidence", "candidate", self.job_id)
+        self.assertEqual((self.head(), self.record_now().get("candidate")), (base, None))
+
+    def test_the_builder_runs_again_in_the_round_under_the_form_and_the_job_is_published(self):
+        self.build(files=self.FAILING)
+        self.failed_check()
+        self.build(files={"FAIL_CHECKS": None})
+        self.checked()
+        self.ok("candidate", self.job_id)
+        self.ok("publish", self.job_id, self.publish_approval())
+        record = self.record_now()
+        self.assertEqual((record["round"], [item["status"] for item in record["runner_check_attempts"]]),
+                         (1, ["FAIL", "PASS"]))
+        self.assertEqual((len(self.pushes()), len(self.created_prs())), (1, 1))
+
+    def test_the_third_failed_check_of_a_round_stops_the_builder_and_the_checks(self):
+        self.fail_three_times()
+        sent = len(self.copilot_calls())
+        way_out = f"job advance {self.job_id} needs-human"
+        self.assert_refused(self.runner_check(), way_out)
+        self.not_launched(way_out, "builder")
+        self.assertEqual(len(self.copilot_calls()), sent)
+        self.assertEqual(len(self.record_now()["runner_check_attempts"]), 3)
+
+    def test_needs_human_frees_the_slot_and_feedback_starts_a_new_count(self):
+        self.fail_three_times()
+        self.set_gh(issues={**self.gh_state()["issues"], "8": {"title": "Next", "body": "Another fixture."}},
+                    comments={**self.gh_state()["comments"], "8": [self.comment(800)]})
+        self.ok("intake", 8)
+        self.assertIs(self.offer()["slot_free"], False)
+        self.ok("advance", self.job_id, "needs-human")
+        self.assertIs(self.offer()["slot_free"], True)
+        result = subprocess.run([sys.executable, "-B", str(self.root / "factory" / "bin" / "job"), "feedback",
+                                 self.job_id], cwd=self.root, input="Remove the file.\n", capture_output=True,
+                                text=True, check=False, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.record_now()["stage"], self.record_now()["round"]), ("build", 2))
+        self.build(files={"FAIL_CHECKS": None})
+        self.checked()
+
+
 class UnmarkedBuilderTests(IntakeCase):
     """An account that is not activated: a nominated job without a comment launches its builder as before."""
 
