@@ -37,8 +37,8 @@ from _nominated_validation import (ORDINARY_APPROVALS, ORDINARY_LOCAL, ORDINARY_
 from _proof import evidence_digest
 from _validation_report import (checkpoint_action, checkpoint_verdict, checkpoints_for, expected_cards,
                                 persist_screenshot, refresh_report, verdicts)
-from _validation_state import (ACCEPTED_HOOKS, DECISION_REF, HOOK_MODES, ORDINARY, RUN_ID, PreDispatchRefused,
-                               ValidationError, begin, finish,
+from _validation_state import (ACCEPTED_HOOKS, DECISION_REF, HOOK_MODES, MAX_RUN_BYTES, ORDINARY, RUN_ID,
+                               PreDispatchRefused, ValidationError, begin, finish,
                                locked_run, matching_model_binding, new_run, open_directory, protected_checkout,
                                propose, read_run, read_regular, require, require_unprotected_run, save_run,
                                write_private)
@@ -283,6 +283,30 @@ class _ControllerLease:
             raise ControllerRefused("builder is refused while the job has an open resume check")
         if self.verify_origin and not abandon and "worktree" in job:
             self._require_worktree_origin(job["worktree"], repository)
+        if not abandon and self.record.get("version") == 2:  # activated (D-15)
+            self._require_unpaused(job, command)
+
+    def _require_unpaused(self, job, command):
+        """A job whose state the sweep could not read is open to abandon only. A marked job whose authority is
+        paused is open only to the commands that settle or resume it (INTAKE-06)."""
+        from _nomination_authority import AuthorityError
+        from _nomination_store import NominationBindingError, NominationStoreError
+
+        unreadable = "the state of this job cannot be read or a transition is pending; it can only be abandoned"
+        context = active_context()
+        if context is not None and job.get("id") in context.unreadable:
+            raise ControllerRefused(unreadable)
+        if "nomination" not in job or command in PAUSED_COMMANDS:
+            return
+        if context is None:
+            raise ControllerRefused("nomination state is not connected")
+        try:
+            state = context.authority.load(job)
+        except (AuthorityError, NominationBindingError, NominationStoreError):
+            raise ControllerRefused(unreadable) from None
+        if state["paused"]:
+            raise CheckpointRefused("unconfirmed effect" if state["pause_reason"] == "effect unconfirmed"
+                                    else "paused")
 
     def _require_not_retired(self, job):
         """An interrupted abandon has retired the job before its record says so; only abandon goes on."""
@@ -510,7 +534,12 @@ INTAKE_LIMITS = dict(window_seconds=604800, skew_margin_seconds=300, retention_s
 PASS_LIMITS = dict(pass_size=20, scan_deadline_seconds=60, long_wait_seconds=86400)  # PassConfig(**PASS_LIMITS)
 RECOVERY_ATTEMPTS = 3
 NOTE_BYTES = 65536  # one note in <state>/intake/
+# What a paused marked job stays open to, besides abandon.
+PAUSED_COMMANDS = frozenset({"reconcile", "record-verified-merge", "runner-inputs", "resume"})
 _INTAKE = None
+# Of the open `intake_context`: the category of its last refusal and whether its last allowlist read failed.
+_CAUSE = None
+_ALLOWLIST_FAILED = False
 
 
 def active_context():
@@ -572,10 +601,96 @@ PAUSE_LABELS = {
 
 def pause_label(reason, cause=None):
     """The label of a paused authority's reason; UNKNOWN for anything else. `cause` is the refusal category that
-    led to the pause: an uncertain permission pauses as "eligibility lost" but is not a lost eligibility."""
-    if reason == "eligibility lost" and cause == "permission uncertain":
-        return "GitHub check unavailable or unclear"
+    led to the pause: the authority says "eligibility lost" also when the permission was uncertain, when the
+    allowlist could not be read and when nobody recorded why, and none of these is a lost eligibility."""
+    if reason == "eligibility lost":
+        if cause == "permission uncertain":
+            return "GitHub check unavailable or unclear"
+        if cause in (ALLOWLIST_UNREADABLE, CAUSE_NOT_RECORDED):
+            return "UNKNOWN"  # D-14: anything unreadable
     return PAUSE_LABELS.get(reason, "UNKNOWN")
+
+
+ALLOWLIST_UNREADABLE, CAUSE_NOT_RECORDED = "allowlist unreadable", "cause not recorded"
+
+
+def note_refusal(category):
+    """The category of a CheckpointRefused of this command: the cause written with a pause it made."""
+    global _CAUSE
+    _CAUSE = category
+
+
+def _keep_pause_note(state_root, job_id, state, new):
+    """`intake/p-<job>.json` says when the current pause of a job was first seen and why. It is written once per
+    pause and removed when the job is not paused. A pause lasts until a resume replaces the active nomination, so
+    a note naming another one belongs to an earlier pause."""
+    path = Path(state_root) / "intake" / f"p-{job_id}.json"
+    if not state["paused"]:
+        path.unlink(missing_ok=True)
+        return
+    active = state["active"]["key"]
+    note = read_intake_note(state_root, path.name)
+    if not new and note is not None and type(note.get("paused_at")) is int and note.get("active", active) == active:
+        return
+    cause = _CAUSE
+    if state["pause_reason"] == "eligibility lost":
+        if _ALLOWLIST_FAILED:
+            cause = ALLOWLIST_UNREADABLE
+        elif cause not in ("eligibility lost", "permission uncertain"):
+            cause = CAUSE_NOT_RECORDED
+    try:
+        write_intake_note(state_root, path.name, {"version": 1, "paused_at": int(time.time()), "cause": cause,
+                                                  "active": active})
+    except (OSError, ValidationError):
+        with suppress(OSError):  # no note counts as paused now; an older one would not
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _sweep_job(context, job):
+    """Sweep one unfinished marked job; True when this paused it."""
+    from _nomination_authority import STARTED, UNKNOWN
+
+    authority = context.authority
+    state = authority.load(job)
+    for name, status in list(state["ledger"].items()):
+        if status == STARTED:  # nothing else is running, so it was left behind
+            state = authority.mark_unknown(job, name, revision=state["revision"])
+    new = UNKNOWN in state["ledger"].values() and not state["paused"]
+    if new:
+        state = authority.pause(job, "effect unconfirmed", revision=state["revision"])
+    _keep_pause_note(context.state_root, job["id"], state, new)
+    if new:
+        print(f"factory: {job['id']} was paused: {pause_label(state['pause_reason'], _CAUSE)}", file=sys.stderr)
+    return new
+
+
+def sweep_marked(root, context):
+    """Pause, before anything acts on it, each unfinished marked job of this checkout that has an effect of
+    unknown outcome, and keep its pause note. Only for the owner of the command lock. Returns the ids it newly
+    paused. A job it cannot read or settle goes into `context.unreadable` and does not stop the others."""
+    from _nomination_store import JOB_ID, TERMINAL_STAGES
+
+    jobs = Path(root) / "factory" / "jobs"
+    try:
+        names = sorted(os.listdir(jobs))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise ControllerRefused("job state cannot be listed") from None
+    paused = []
+    for name in names:
+        if not JOB_ID.fullmatch(name):
+            continue
+        try:
+            with open_directory(jobs / name) as directory:
+                job = json.loads(read_regular(directory, "job.json", MAX_RUN_BYTES))
+            require(isinstance(job, dict) and job.get("id") == name, "job record is invalid")
+            if "nomination" in job and job.get("stage") not in TERMINAL_STAGES and _sweep_job(context, job):
+                paused.append(name)
+        except Exception:  # not BaseException: an interrupt is never contained
+            context.unreadable.add(name)
+    return paused
 
 
 def check_marked_launch(root, job, role, stage, *, session_id):
@@ -619,8 +734,9 @@ def intake_context(root, lease, claim=True):
     """Connect the Phase 8 store and the per-effect checkpoint to one checked command of an activated account.
 
     Only `lease.record` and `lease.state_root` are read. With `claim`, the command that owns the command lock
-    also holds the controller claim until it ends; a factory child never does."""
-    global _INTAKE
+    also holds the controller claim until it ends and sweeps the marked jobs before and after its body; a factory
+    child never does either."""
+    global _INTAKE, _CAUSE, _ALLOWLIST_FAILED
     from _config import load_config
     from _controller_claim import ClaimError, command_claim, owns_command_lock, require_held
     from _nominated_comment import allowlisted
@@ -652,16 +768,37 @@ def intake_context(root, lease, claim=True):
             source = RecordedSource(record["repository"], state_root)
 
             def allowlist_check(user_id):
-                return allowlisted(allowlist, root, user_id)
+                global _ALLOWLIST_FAILED
+                try:
+                    listed = allowlisted(allowlist, root, user_id)
+                except Exception:
+                    _ALLOWLIST_FAILED = True
+                    raise
+                _ALLOWLIST_FAILED = False
+                return listed
 
             configure_gate(store)
             held.callback(reset_gate)
             configure_checkpoint(store, source, source, allowlist_check)
             held.callback(reset_checkpoint)
-            _INTAKE = SimpleNamespace(
+            _CAUSE, _ALLOWLIST_FAILED = None, False
+            context = _INTAKE = SimpleNamespace(
                 store=store, source=source, allowlist_check=allowlist_check, state_root=state_root,
-                authority=NominationAuthority(store, source, source, allowlist_check), record=record)
-            yield _INTAKE
+                authority=NominationAuthority(store, source, source, allowlist_check), record=record, root=root,
+                unreadable=set(), newly_paused=set())
+            # No other command can be running beside the lock owner, so what is started now was left behind.
+            sweeping = claim and owns_command_lock(state_root)
+            if sweeping:
+                context.newly_paused.update(sweep_marked(root, context))
+            try:
+                yield context
+            finally:
+                if sweeping:
+                    try:
+                        sweep_marked(root, context)
+                    except Exception:  # the command's own result stands
+                        print("factory: warning: the exit sweep did not finish; the next command sweeps again",
+                              file=sys.stderr)
     finally:
         _INTAKE = previous
 

@@ -114,11 +114,9 @@ GENERATION = re.compile(r"[a-f0-9]{32}")
 SHARED_KINDS = ("claim lost", "ownership record unreadable", "genesis lost", "state divergence",
                 "repository-safety signal")
 JOB_LOCAL_KINDS = ("check failed", "review failed", "build blocked", "action uncertain")
-# The plan 08-02 pause-reason set is closed and has no failure-scope reason; this is the closest generic
-# fail-closed label ("leave the job paused"). The real failure kind lives in the shared pause record or is
-# known to the caller. Flagged in the 08-04 SUMMARY: a dedicated reason would need a change to
-# _nomination_authority.py, which this plan does not list.
-AUTHORITY_PAUSE_REASON = "transition conflict"
+# The pause reason of every job a failure report pauses (D-09). The real failure kind lives in the shared pause
+# record or is known to the caller.
+AUTHORITY_PAUSE_REASON = "shared safety pause"
 
 # Fixed categories a ClaimError can carry (nothing else, never free text).
 CATEGORIES = ("not initialized", "already initialized", "record unreadable", "target mismatch", "contended",

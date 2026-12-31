@@ -664,12 +664,19 @@ def report_contradiction(job_id, entry):
     note = "no controller command, so no pause was recorded"
     state = active_command_state()
     if state is not None:
+        from _nominated_runner import active_context
+
         names = sorted({job_id, *(name for name in unfinished_jobs(str(REPO)) if JOB_ID.fullmatch(name))})
+        context = active_context()  # on an activated account, the marked jobs are paused too (D-09)
+        authority = SimpleNamespace(load=lambda job: None) if context is None else context.authority
+
+        def bound_jobs():  # by name, then with their markers: the later entry of a job wins
+            found = [{"id": name} for name in names]
+            return found if context is None else found + context.store.active_bound_jobs()
+
         try:
-            report_failure(state["state_root"], "repository-safety signal",
-                           authority=SimpleNamespace(load=lambda job: None),
-                           store=SimpleNamespace(active_bound_jobs=lambda: [{"id": name} for name in names]),
-                           clock=epoch_seconds)
+            report_failure(state["state_root"], "repository-safety signal", authority=authority,
+                           store=SimpleNamespace(active_bound_jobs=bound_jobs), clock=epoch_seconds)
             note = "every job is paused"
         except ClaimError as error:
             note = f"the shared pause could not be recorded: {error}"
@@ -2083,7 +2090,8 @@ def cmd_reject_intake(path):
 def cmd_intake(number):
     """D-01, D-16: queue the fresh `/factory run` comments of one issue, oldest first. It admits nothing and
     writes nothing to GitHub. The listing is only a pointer: `receive` fetches every candidate again."""
-    from _nominated_runner import issue_cutoff, write_intake_note  # Phase 8 imports stay inside functions
+    # Phase 8 imports stay inside functions.
+    from _nominated_runner import issue_cutoff, pause_label, read_intake_note, write_intake_note
 
     context = require_intake()
     from _nomination_authority import AuthorityError
@@ -2159,7 +2167,12 @@ def cmd_intake(number):
         if not after_activation(nomination) or epoch_seconds() - nomination.created_at > store.limits.window_seconds:
             store.audit("stale")
             return "rejected stale"
-        return consumed(nomination) if obsolete(nomination, job) else "resume candidate"
+        if obsolete(nomination, job):
+            return consumed(nomination)
+        cause = (read_intake_note(context.state_root, f"p-{job['id']}.json") or {}).get("cause")
+        print(f"job: comment {nomination.comment_id}: {job['id']} is paused: "
+              f"{pause_label(context.authority.load(job)['pause_reason'], cause)}", file=sys.stderr)
+        return "resume candidate"
 
     reconcile_intake(context)  # takes the creation lock before any job lock
     candidates = sorted((item for item in context.source.list_comments(number) if item["body"] == COMMAND),
@@ -2168,6 +2181,10 @@ def cmd_intake(number):
         print(f"issue #{number}: no {COMMAND} comment")
     target = {"repository_id": record["repository_id"], "issue_number": number}
     try:
+        for job in open_jobs(number):
+            if job["id"] in context.unreadable:
+                context.authority.load(job)  # an authority that cannot be read says so itself
+                raise Refused(f"the state of {job['id']} cannot be read; nothing was consumed")
         for item in candidates:
             if store.read_record(f"{record['repository_id']}:{number}:{item['comment_id']}") is not None:
                 print(f"comment {item['comment_id']}: IGNORED_DUPLICATE")
@@ -3158,13 +3175,16 @@ def cmd_controller_claim(override=None):
 
 def cmd_controller_check(subject=None, role=None):
     """What the factory skill runs before it spawns an agent or writes to GitHub (D-05)."""
-    from _nominated_runner import controller_command
+    from contextlib import ExitStack
+    from _nominated_runner import controller_command, intake_context
 
     require((subject is None and role is None) or (subject is not None and role in CONTROLLER_ROLES),
             f"controller check takes a job and a role together; the role is one of {', '.join(CONTROLLER_ROLES)}")
     with controller_refusals():
         with controller_command(REPO, command="controller-check", environment=os.environ,
-                                verify_origin=True) as lease:
+                                verify_origin=True) as lease, ExitStack() as held:
+            if lease.record["version"] == 2:  # activated (D-15): sweep before and after
+                held.enter_context(intake_context(REPO, lease))
             if subject is not None:
                 job = resolve(subject)
                 lease.require_job(job, command="controller-check", role=role)
@@ -3175,12 +3195,16 @@ def cmd_controller_check(subject=None, role=None):
 
 def cmd_controller_release():
     """Give the target up at a clean finish (D-03). The record keeps its checkout."""
+    from contextlib import ExitStack
     from _controller_claim import release_session
-    from _nominated_runner import controller_command
+    from _nominated_runner import controller_command, intake_context
     from _safety_state import finish_action, start_action
 
     with controller_refusals():
-        with controller_command(REPO, command="controller-release", environment=os.environ) as lease:
+        with controller_command(REPO, command="controller-release",
+                                environment=os.environ) as lease, ExitStack() as held:
+            if lease.record["version"] == 2:  # activated (D-15): sweep before and after
+                held.enter_context(intake_context(REPO, lease))
             jobs = all_jobs()
             live = [job for job in jobs if job.get("stage") != "abandoned"]
             busy = [job["id"] for job in running(live)]
@@ -3459,8 +3483,14 @@ def retire_job(state_root, safety_record, job_id, approval_path, approval, exist
                        issue=job["issue"], branch=branch)
     close_intents(JOBS, job_id)
     if job["stage"] != "abandoned":
+        from _nominated_runner import active_context
+
+        context = active_context()
+        unknown = unknown_outcomes(job)
+        if context is not None and job_id in context.unreadable and "nomination" in job:
+            unknown.append({"nomination": "authority unreadable or pending"})
         job["abandoned"] = {"at": now(), "reason": approval["reason"], "from": job["stage"],
-                            "unknown_writes": unknown_outcomes(job)}
+                            "unknown_writes": unknown}
         job = advance(job, "abandoned")
     save_durable(job, "abandon")
     if not foreign:
@@ -3607,12 +3637,15 @@ def cmd_clear_pause(approval_path):
     """OPER-01: remove the shared pause or barrier on the maintainer's approval naming its current generation, once
     every job it names and every unfinished job is confirmed or abandoned. It runs its own controller command and
     never touches the claim record, genesis or any other safety state."""
+    from contextlib import ExitStack
     from _controller_claim import ClaimError, clear_barrier
-    from _nominated_runner import controller_command
+    from _nominated_runner import controller_command, intake_context
     from _safety_state import StateError, finish_action, start_action, use_approval
 
     with controller_refusals():
-        with controller_command(REPO, command="clear-pause", environment=os.environ) as lease:
+        with controller_command(REPO, command="clear-pause", environment=os.environ) as lease, ExitStack() as held:
+            if lease.record["version"] == 2:  # activated (D-15): sweep before and after
+                held.enter_context(intake_context(REPO, lease))
             approval = read_operator_approval(approval_path, lease.record, "clear-pause", "generation")
             asked, refusal, started = [], [], []
 
@@ -3813,6 +3846,11 @@ def main(argv):
         else:
             die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
     except (Refused, ValueError, ValidationError) as e:
+        if lease is not None and lease.record["version"] == 2:  # the cause of a pause this command made
+            from _nominated_runner import CheckpointRefused, note_refusal
+
+            if isinstance(e, CheckpointRefused):
+                note_refusal(e.category)
         die(str(e))
     except OSError:
         die("local job state is unavailable; inspect before retrying")

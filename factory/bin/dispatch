@@ -393,6 +393,11 @@ def main():
             sys.exit(f"dispatch: {failure}")
         sys.exit(result.returncode)
     except (Blocked, OSError, ValueError, KeyError, TypeError, ValidationError) as exc:
+        if held is not None:  # the cause of a pause this launch made
+            from _nominated_runner import CheckpointRefused, note_refusal
+
+            if isinstance(exc, CheckpointRefused):
+                note_refusal(exc.category)
         sys.exit(f"dispatch: {exc}")
     finally:
         if held is not None:

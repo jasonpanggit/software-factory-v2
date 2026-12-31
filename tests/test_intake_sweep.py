@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from intake_fixtures import (AUTHOR_ID, ISSUE, REPOSITORY, REPOSITORY_ID, LaunchCase, store_for, timestamp,
                              write_owner)
 
+import _nomination_store
 from _nominated_runner import pause_label
 from _nomination_authority import NominationAuthority
 
@@ -80,8 +81,10 @@ class SweepCase(LaunchCase):
     def in_process_authority(self):
         comment = {"id": 501, "repository_id": REPOSITORY_ID, "issue_number": ISSUE, "author_id": AUTHOR_ID,
                    "body": "/factory run", "created_at": self.now, "updated_at": self.now, "is_pull_request": False}
-        return NominationAuthority(store_for(self.home, self.root),
-                                   SimpleNamespace(get_comment=lambda repository_id, comment_id: comment),
+        store = store_for(self.home, self.root)
+        _nomination_store.configure_gate(store)  # a job's marker is checked against the configured store
+        self.addCleanup(_nomination_store.reset_gate)
+        return NominationAuthority(store, SimpleNamespace(get_comment=lambda repository_id, comment_id: comment),
                                    SimpleNamespace(permission=lambda repository_id, actor_id: "write"),
                                    lambda author: True)
 
@@ -228,7 +231,7 @@ class UnreadableAuthorityTests(SweepCase):
                 self.refused("cannot be read or a transition is pending", *args)
         for name in ("gate", "dispatch"):
             with self.subTest(name):
-                result = self.command("gate", self.job_id) if name == "gate" else self.dispatch("spec-writer")
+                result = self.command("gate", self.job_id) if name == "gate" else self.dispatch("intake")
                 self.assert_refused(result, "cannot be read or a transition is pending")
         self.assertEqual(self.copilot_calls(), [])
         self.assertFalse(self.note_path().exists())
