@@ -243,12 +243,15 @@ def effect_checkpoint(job, effect_class, action_digest, phase="before"):
 
 def _before(authority, job, effect_class, action_digest, name, state):
     # An effect left started or unknown has an outcome nobody knows: refuse the next
-    # effect, record the unknown honestly, and leave any pause as it is.
+    # effect, record the unknown honestly, and pause so that the job can be resumed.
+    # A pause already recorded keeps its reason.
     stuck = [item for item, status in state["ledger"].items() if status in (STARTED, UNKNOWN)]
     if stuck:
         for item in stuck:
             if state["ledger"][item] == STARTED:
                 state = authority.mark_unknown(job, item, revision=state["revision"])
+        if not state["paused"]:
+            authority.pause(job, "effect unconfirmed", revision=state["revision"])
         raise CheckpointRefused("unconfirmed effect")
     if state["paused"]:
         raise CheckpointRefused("paused")

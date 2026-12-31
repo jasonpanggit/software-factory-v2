@@ -43,6 +43,14 @@ def _epoch(value):
     return int(parsed.replace(tzinfo=timezone.utc).timestamp())
 
 
+class CommentDeleted(ValidationError, LookupError):
+    """The comment read answered "not found" while its repository can still be read."""
+
+
+class _NotFound(ValidationError):
+    """One read answered HTTP 404. GitHub also answers it for what the token may not read."""
+
+
 class Source:
     """The provider and permission reader of validate_event, for one repository."""
 
@@ -62,6 +70,8 @@ class Source:
             result = subprocess.run(argv, capture_output=True, check=False, timeout=TIMEOUT)
         except (OSError, subprocess.TimeoutExpired):
             raise ValidationError("GitHub read failed") from None
+        if result.returncode != 0 and b"(HTTP 404)" in result.stderr:  # matched only, never stored or printed
+            raise _NotFound("GitHub read failed")
         require(result.returncode == 0 and len(result.stdout) <= MAX_RESPONSE_BYTES, "GitHub read failed")
         try:
             value = json.loads(result.stdout)
@@ -79,7 +89,11 @@ class Source:
     def get_comment(self, repository_id, comment_id):
         """The comment as it is now. The returned repository id is the current one, not the argument."""
         require(_positive(comment_id), "comment id must be a positive integer")
-        comment = self._get(f"repos/{self.repository}/issues/comments/{comment_id}")
+        try:
+            comment = self._get(f"repos/{self.repository}/issues/comments/{comment_id}")
+        except _NotFound:
+            self.repository_id()  # an unreadable repository answers 404 too: then this raises instead
+            raise CommentDeleted("GitHub comment not found") from None
         require(type(comment.get("id")) is int and comment["id"] == comment_id, "another comment was returned")
         current = self.repository_id()
         url = comment.get("issue_url")

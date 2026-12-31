@@ -557,6 +557,26 @@ def _recorded_login(state_root, author_id):
 
 LAUNCH_STAGES = ("before-acp", "after-acp", "before-role", "after-role")
 
+# D-09: the six labels a pause shows. "transition conflict" is not one of them.
+PAUSE_LABELS = {
+    "nomination edited": "comment edited or deleted",
+    "nomination deleted": "comment edited or deleted",
+    "eligibility lost": "author no longer permitted or allowlisted",
+    "re-fetch unavailable": "GitHub check unavailable or unclear",
+    "re-fetch ambiguous": "GitHub check unavailable or unclear",
+    "effect unconfirmed": "an effect's outcome unconfirmed",
+    "shared safety pause": "shared safety pause",
+    "factory code changed": "factory code changed",
+}
+
+
+def pause_label(reason, cause=None):
+    """The label of a paused authority's reason; UNKNOWN for anything else. `cause` is the refusal category that
+    led to the pause: an uncertain permission pauses as "eligibility lost" but is not a lost eligibility."""
+    if reason == "eligibility lost" and cause == "permission uncertain":
+        return "GitHub check unavailable or unclear"
+    return PAUSE_LABELS.get(reason, "UNKNOWN")
+
 
 def check_marked_launch(root, job, role, stage, *, session_id):
     """The launch check of a nomination-bound job, with or without the Git guard (INTAKE-06, O-13).

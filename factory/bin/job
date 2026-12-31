@@ -1895,14 +1895,17 @@ def queue_pass(context, admitter):
 
     def get_comment(repository_id, comment_id):
         """A failed re-fetch of a comment that a complete listing of its issue no longer has is a deletion:
-        it must not hold the queue as an unreadable one does."""
+        it must not hold the queue as an unreadable one does. One that is still listed is not taken as deleted,
+        also when its own read answered "not found"."""
         try:
             return context.source.get_comment(repository_id, comment_id)
-        except ValidationError:
+        except ValidationError as error:
             issues = [record["issue"] for record in context.store.queued() if record["comment_id"] == comment_id]
             if issues and all(item["comment_id"] != comment_id
                               for item in context.source.list_comments(issues[0])):
                 raise LookupError("the comment is deleted") from None
+            if isinstance(error, LookupError):  # the pass would read it as deleted
+                raise ValidationError("GitHub read failed") from None
             raise
 
     try:
