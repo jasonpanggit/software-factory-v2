@@ -255,7 +255,8 @@ class NominationStore:
     """The durable nomination, tombstone and audit store for one factory checkout."""
 
     def __init__(self, directory, limits, clock, lock_path, jobs_dir, *, claim_check=None,
-                 configured_concurrency=None, genesis_check=None, claim_target=None, owner_jobs=None):
+                 configured_concurrency=None, genesis_check=None, claim_target=None, owner_jobs=None,
+                 queue_behind_waiting=False):
         if not isinstance(limits, Limits):
             raise NominationStoreError("finite limits are required")
         if not callable(clock):
@@ -288,6 +289,9 @@ class NominationStore:
         # record's job id, or None when that is unknown. Only `reconcile` reads it. Absent means this
         # checkout's jobs directory, as before.
         self._owner_jobs = owner_jobs
+        # Optional (plan 12-03, O-08): with True, `admit` treats capacity as full while any record is QUEUED, so
+        # a later arrival never takes a slot ahead of one that waits. Only the queue pass then admits.
+        self._queue_behind_waiting = queue_behind_waiting
         self._lock_path = Path(lock_path)
         self.jobs_dir = Path(jobs_dir)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -634,7 +638,8 @@ class NominationStore:
                 self._require_claim(claim_check, configured_concurrency)
                 self._write_new(directory, entries, nomination, IGNORED_DUPLICATE)
                 return IGNORED_DUPLICATE
-            full = capacity()
+            full = (self._queue_behind_waiting and any(e["disposition"] == QUEUED for e in entries.values())
+                    or capacity())
             if type(full) is not bool:
                 raise NominationStoreError("capacity answer must be a boolean")
             self._require_claim(claim_check, configured_concurrency)

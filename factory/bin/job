@@ -12,6 +12,7 @@ Usage:
   job intake <issue>             queue the issue's new `/factory run` comments (activated accounts only)
   job intake-next                offer the oldest queued comment for the maintainer's per-job form
   job admit <approval>           admit that comment as a job on the maintainer's approval
+  job reject-intake <approval>   close that nomination on the maintainer's rejection
   job create <issue>             new job for an open `factory` issue; prints the job id
   job create --nominated <issue>  new single-issue job without queue intake
   job candidate <job>            validate and commit a builder's local changes
@@ -1261,12 +1262,25 @@ def blocks_new_nomination(job):
         return True
 
 
-def nomination_gate(nomination, number, action):
+def finished_unmarked(job):
+    """A finished job without the nomination marker: a session admission may name it to start another (D-11)."""
+    if not (job.get("stage") in TERMINAL and "nomination" not in job):
+        return False
+    try:
+        return job["stage"] != "cancelled" or publication(JOBS, job)["effect"] == "cancelled"
+    except Exception:  # whatever went wrong, the cancellation is not confirmed
+        return False
+
+
+def nomination_gate(nomination, number, action, reopen=None, session=False):
     """Phase 8 nomination gate. Runs under the creation lock, before the
     existing-job refusal. The store comes from the persisting _nomination_store
     module (this script is re-executed on every call, so it keeps no state);
     job-namespace dependencies are passed as call arguments. `action` is the intake
-    action id, recorded with an admitted record so its recovery can find it."""
+    action id, recorded with an admitted record so its recovery can find it.
+
+    For a `session` admission, the finished job `reopen` that the approval names does not count, and the jobs
+    another checkout of this account admitted for the issue do."""
     from _nomination_store import NominationRefused, NominationStoreError, gate_store
     require(getattr(nomination, "issue", None) == int(number),
             "the nomination does not match the requested issue")
@@ -1277,8 +1291,11 @@ def nomination_gate(nomination, number, action):
         # An approved (or foreign) abandoned job is out of the way, also without the nomination marker.
         released = {name for name, record in active_retired_records().items()
                     if record["allowed"] or record["issue"] is None}
-        return [job["id"] for job in all_jobs() if job.get("issue") == issue and blocks_new_nomination(job)
-                and not (job.get("stage") == "abandoned" and job["id"] in released)]
+        found = [job["id"] for job in all_jobs() if job.get("issue") == issue and blocks_new_nomination(job)
+                 and not (job.get("stage") == "abandoned" and job["id"] in released) and job["id"] != reopen]
+        if session:
+            found += [job["id"] for job in gate_store().active_bound_jobs() if job["issue"] == issue]
+        return found
 
     def capacity():
         try:
@@ -1454,7 +1471,11 @@ def session_checks(path, nomination, number, issue, policy, retired):
         raise Refused(str(exc)) from None
     require(approval["merge_authorized"] is CONFIG["auto_merge"],
             "admit approval's merge_authorized does not equal auto_merge")
-    require(approval["reopen_job"] is None, "admit approval cannot reopen a finished job")
+    reopen = approval["reopen_job"]
+    require(reopen is None or any(job["id"] == reopen and job["issue"] == nomination.issue
+                                  and finished_unmarked(job) for job in all_jobs()),
+            "admit approval cannot reopen a finished job: reopen_job does not name a finished unmarked job of "
+            "this issue")
     try:
         entries = list(JOBS.iterdir()) if JOBS.exists() else []
         reserved = reserved_job_ids(context)
@@ -1612,19 +1633,22 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
         if waiting:
             unavailable(f"issue #{number} has abandoned job {waiting[0]}; "
                         "a new job needs the maintainer's approval (allow-new)")
+        reopen = None  # the finished unmarked job a session approval names (D-11)
         if session is not None:
             approval, note, home = session_checks(session, nomination, number, issue, policy, retired)
+            reopen = approval["reopen_job"]
             action = uuid.uuid4().hex
             started = consume_admit_approval(home, session, approval)
         if nomination is not None:
             disposition = nomination_gate(nomination, number,
-                                          action if session is not None else admission[0]["action"])
+                                          action if session is not None else admission[0]["action"],
+                                          reopen=reopen, session=session is not None)
             if disposition != "ADMITTED":
                 if session is not None:
                     finish_admission(home, started)
                 return disposition
             admitted = True
-        existing = [j for j in all_jobs() if j["issue"] == int(number)
+        existing = [j for j in all_jobs() if j["issue"] == int(number) and j["id"] != reopen
                     and not (j.get("stage") == "abandoned" and j["id"] in retired
                              and (retired[j["id"]]["allowed"] or retired[j["id"]]["issue"] is None))]
         # A nomination may also create a job when every job of the issue is finished and nomination-bound.
@@ -1855,6 +1879,7 @@ def queue_pass(context, admitter):
     """One bounded pass over the queue, oldest first, under the creation lock this command holds (O-08: a later
     entry is never offered or admitted ahead of an earlier valid one)."""
     from contextlib import nullcontext
+    from types import SimpleNamespace
 
     from _nominated_runner import PASS_LIMITS
     from _nomination_queue import PassConfig, wake_up
@@ -1866,10 +1891,22 @@ def queue_pass(context, admitter):
         except (ValidationError, NominationStoreError) as exc:
             raise Refused(str(exc)) from None  # the pass would only say that its admitter failed
 
+    def get_comment(repository_id, comment_id):
+        """A failed re-fetch of a comment that a complete listing of its issue no longer has is a deletion:
+        it must not hold the queue as an unreadable one does."""
+        try:
+            return context.source.get_comment(repository_id, comment_id)
+        except ValidationError:
+            issues = [record["issue"] for record in context.store.queued() if record["comment_id"] == comment_id]
+            if issues and all(item["comment_id"] != comment_id
+                              for item in context.source.list_comments(issues[0])):
+                raise LookupError("the comment is deleted") from None
+            raise
+
     try:
-        return wake_up(context.store, reported, provider=context.source, reader=context.source,
-                       allowlist_check=context.allowlist_check, creation_lock=lambda: nullcontext(_creation_lock),
-                       config=PassConfig(**PASS_LIMITS))
+        return wake_up(context.store, reported, provider=SimpleNamespace(get_comment=get_comment),
+                       reader=context.source, allowlist_check=context.allowlist_check,
+                       creation_lock=lambda: nullcontext(_creation_lock), config=PassConfig(**PASS_LIMITS))
     except NominationStoreError as exc:
         raise Refused(f"nomination state refused: {exc}; inspect before recovery") from None
 
@@ -1887,9 +1924,12 @@ def offer(context, nomination):
     entries = list(JOBS.iterdir()) if JOBS.exists() else []
     entries += [Path(name) for name in (*retired, *reserved_job_ids(context))]
     released = {name for name, record in retired.items() if record["allowed"] or record["issue"] is None}
-    existing = [job["id"] for job in all_jobs()
+    existing = [job for job in all_jobs()
                 if job.get("issue") == nomination.issue and blocks_new_nomination(job)
                 and not (job.get("stage") == "abandoned" and job["id"] in released)]
+    finished = [job["id"] for job in existing if finished_unmarked(job)]
+    others = ([job["id"] for job in existing if job["id"] not in finished]
+              + [job["id"] for job in context.store.active_bound_jobs() if job["issue"] == nomination.issue])
     try:
         require_slot(None)
         slot_free = True
@@ -1903,10 +1943,15 @@ def offer(context, nomination):
         blocked = "issue needs a nonempty title and body"
     elif any(record["issue"] == nomination.issue and not record["allowed"] for record in retired.values()):
         blocked = "allow-new needed"
-    elif existing:
-        blocked = f"issue already has job {existing[0]}; admitting would consume the comment"
+    elif others or len(finished) > 1:  # the form names one finished job
+        blocked = f"issue already has job {(others or finished)[0]}; admitting would consume the comment"
+    elif finished:
+        blocked = f"finished job {finished[0]} must be named as reopen_job"
     else:
         blocked = None if slot_free else "no free slot"
+    if blocked not in (None, "no free slot"):  # the oldest entry must not hold the queue for ever
+        print(f"job: comment {nomination.comment_id} is blocked; rejecting the form runs `job reject-intake`",
+              file=sys.stderr)
     return {"comment_id": nomination.comment_id, "issue": nomination.issue, "requester_id": nomination.author_id,
             "requester_login": login,
             "comment_url": f"https://github.com/{context.record['repository']}/issues/{nomination.issue}"
@@ -1930,8 +1975,12 @@ def cmd_intake_next():
     if offered:
         print(json.dumps(offered[0], indent=2))
         return
-    require(result.ran and not context.store.queued(),
-            f"nothing offered: {result.reason or 'the pass bound was reached'}; queued nominations stay queued")
+    waiting = context.store.queued()
+    # Named, so that one that stays unreadable can be closed with `reject-intake`.
+    oldest = f" (comment {waiting[0]['comment_id']} of issue #{waiting[0]['issue']})" if waiting else ""
+    require(result.ran and not waiting,
+            f"nothing offered: {result.reason or 'the pass bound was reached'}{oldest}; "
+            "queued nominations stay queued")
     print("nothing queued")
 
 
@@ -1967,6 +2016,63 @@ def cmd_admit(path):
         else:
             reason = result.reason
     raise Refused(f"nothing admitted: {reason}")
+
+
+def cmd_reject_intake(path):
+    """D-08: the maintainer rejected the per-job form, so that nomination is closed and only a newer comment can
+    ask again. A queued comment is marked invalid. A resume candidate of a paused job has no record: it is
+    consumed, and the time of the rejection is kept as a cutoff."""
+    from _nominated_runner import note_cutoff
+    from _safety_state import finish_action, start_action, use_approval
+
+    context = require_intake()
+    from _nomination_provenance import COMMAND, Rejected, validate_event
+    from _nomination_store import QUEUED, NominationBindingError, NominationRefused, NominationStoreError
+    from _nomination_authority import AuthorityError
+
+    store, record = context.store, context.record
+    with controller_refusals():
+        approval = read_operator_approval(path, record, "reject-intake", "issue", "comment_id")
+        issue, comment_id = approval["issue"], approval["comment_id"]
+        require(type(issue) is int and issue > 0 and type(comment_id) is int and comment_id > 0,
+                "reject-intake approval names no issue and comment")
+        reconcile_intake(context)  # takes the creation lock
+        key = f"{record['repository_id']}:{issue}:{comment_id}"
+        try:
+            found = store.read_record(key)
+            if found is None:
+                paused = any(job.get("issue") == issue and job.get("stage") not in TERMINAL and "nomination" in job
+                             and context.authority.load(job)["paused"] for job in all_jobs())
+                require(paused, f"comment {comment_id} is not queued")
+                comment = context.source.get_comment(record["repository_id"], comment_id)
+                require(comment["issue_number"] == issue and comment["body"] == COMMAND,
+                        f"comment {comment_id} is not a {COMMAND} comment of issue #{issue}")
+            else:
+                require(not found["tombstone"] and found["disposition"] == QUEUED,
+                        f"comment {comment_id} is not queued")
+            home = context.state_root.parent
+            started = start_action(home, "reject-intake", subject=str(comment_id), at=epoch_seconds(),
+                                   fields=approval)
+            use_approval(path)
+            if found is not None:
+                store.mark_invalid(key, creation_lock=_creation_lock)
+            else:
+                note_cutoff(context.state_root, issue, rejected_at=epoch_seconds())
+                try:
+                    nomination = validate_event(
+                        {"event": "issue_comment", "action": "created", "comment_id": comment_id,
+                         "repository_id": record["repository_id"], "issue_number": issue,
+                         "actor_id": comment["author_id"], "is_pull_request": None},
+                        context.source, context.source, context.allowlist_check,
+                        {"repository_id": record["repository_id"], "issue_number": issue})
+                    store.admit(nomination, creation_lock=_creation_lock, capacity=lambda: True,
+                                active_jobs=lambda issue: True)
+                except (Rejected, NominationRefused):
+                    pass  # it gets no tombstone; the cutoff alone keeps it from resuming the job
+            finish_action(home, started, at=epoch_seconds())
+        except (NominationStoreError, NominationBindingError, AuthorityError) as exc:
+            raise Refused(f"nomination state refused: {exc}; inspect before recovery") from None
+    print(f"comment {comment_id}: rejected; only a newer {COMMAND} comment can ask again")
 
 
 def cmd_intake(number):
@@ -3577,9 +3683,9 @@ def main(argv):
         return job
 
     try:
-        # The first argument of these three is an approval file, not a job.
+        # The first argument of these four is an approval file, not a job.
         if cmd not in {"queue", "create", "summary", "state-setup", "controller-claim", "controller-takeover",
-                       "clear-pause", "admit"} and args:
+                       "clear-pause", "admit", "reject-intake"} and args:
             subject = args[0]
             require_unprotected_effect(REPO, issue=int(subject) if subject.isdigit() else None,
                                        job_id=None if subject.isdigit() else subject)
@@ -3607,6 +3713,8 @@ def main(argv):
             cmd_intake_next()
         elif cmd == "admit" and len(args) == 1:
             cmd_admit(args[0])
+        elif cmd == "reject-intake" and len(args) == 1:
+            cmd_reject_intake(args[0])
         elif cmd == "create" and len(args) == 1 and args[0].isdigit():
             cmd_create(args[0])
         elif cmd == "create" and len(args) >= 2 and args[0] == "--nominated" and args[1].isdigit():

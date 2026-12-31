@@ -544,7 +544,7 @@ def intake_context(root, lease, claim=True):
                     lambda: int(time.time()), root / "factory" / ".creation.lock", root / "factory" / "jobs",
                     claim_check=require_held, configured_concurrency=concurrency,
                     genesis_check=lambda: verify(state_root, target)["genesis_id"], claim_target=target,
-                    owner_jobs=functools.partial(owner_jobs, state_root))
+                    owner_jobs=functools.partial(owner_jobs, state_root), queue_behind_waiting=True)
                 if claim and owns_command_lock(state_root):
                     held.enter_context(command_claim(state_root, target))
             except (ClaimError, StateError) as error:
