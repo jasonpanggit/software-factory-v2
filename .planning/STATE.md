@@ -477,6 +477,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 | 20261224-sanitized-readonly-inspection | Record one-time sanitized repository inspection | 2026-12-24 | — | [20261224-sanitized-readonly-inspection](./quick/20261224-sanitized-readonly-inspection/) |
 | 261224-d41 | Record sanitized Phase 06 target-policy qualification | 2026-12-24 | — | [261224-d41-record-sanitized-phase-06-target-policy-](./quick/261224-d41-record-sanitized-phase-06-target-policy-/) |
 | 261224-dhq | Record planned v0.2 target and failed PR-head check evidence | 2026-12-24 | — | [261224-dhq-record-planned-target-selection-and-exis](./quick/261224-dhq-record-planned-target-selection-and-exis/) |
+| 8 | Add session-structure rules to copilot-instructions.md | 2026-12-30 | 990f465 | — |
 
 ### Roadmap Evolution
 
