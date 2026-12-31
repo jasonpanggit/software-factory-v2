@@ -2176,6 +2176,16 @@ def cmd_intake(number):
         return "resume candidate"
 
     reconcile_intake(context)  # takes the creation lock before any job lock
+    # A pause that this command is the first to see must not swallow the comment just posted: a comment has to be
+    # newer than the pause, so nothing of the issue is judged now.
+    for job in open_jobs(number):
+        if job["id"] in context.newly_paused:
+            note = read_intake_note(context.state_root, f"p-{job['id']}.json")
+            usable = datetime.fromtimestamp(note["paused_at"] + store.limits.skew_margin_seconds, timezone.utc)
+            label = pause_label(context.authority.load(job)["pause_reason"], note.get("cause"))
+            print(f"issue #{number}: {job['id']} was paused just now ({label}); nothing was recorded. Post a new "
+                  f"{COMMAND} comment after {usable.strftime('%Y-%m-%dT%H:%M:%SZ')}, then run job intake again")
+            return
     candidates = sorted((item for item in context.source.list_comments(number) if item["body"] == COMMAND),
                         key=lambda item: (item["created_at"], item["comment_id"]))
     if not candidates:
@@ -3309,9 +3319,17 @@ def cmd_controller_takeover(approval=None, override=None):
         store = SimpleNamespace(directory=state_root / "nominations")
         gate = RecoveryGate(state_root, target, NominationAuthority(store, None, None, None), None, epoch_seconds,
                             attempt_limit=1)
+        from contextlib import nullcontext
+        from _safety_state import read_record
+
+        record, connected = read_record(home=home), nullcontext()
+        if record["version"] == 2:  # activated (D-15): the new code records its mismatch now
+            from _nominated_runner import intake_context, sweep_marked
+
+            connected = intake_context(REPO, SimpleNamespace(record=record, state_root=state_root), claim=False)
         try:
             # claim.lock is not taken here: the claim reports "contended" while any command holds it (D-02).
-            with no_children(state_root):
+            with connected as context, no_children(state_root):
                 result = gate.take_over_or_release(session_digest(token), [],
                                                    state_root / CLAIM_DIRECTORY / TAKEOVER_RUN_NAME,
                                                    confirm=confirm)
@@ -3321,6 +3339,11 @@ def cmd_controller_takeover(approval=None, override=None):
                     raise Refused(refusal[0] if refusal else f"takeover refused: {result['category']}")
                 unread = flag_resume_checks()
                 bind_session(str(REPO), code_digest(BIN))
+                if context is not None:
+                    try:  # the claim moved already: the token below must still be printed
+                        sweep_marked(REPO, context)
+                    except (Refused, ValidationError, OSError):
+                        print("job: warning: the sweep did not finish; the next command sweeps", file=sys.stderr)
         except ClaimError as error:
             if error.category != "contended":
                 raise

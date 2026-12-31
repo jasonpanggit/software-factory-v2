@@ -224,6 +224,20 @@ class SharedPauseTests(SweepCase):
         self.assertEqual(self.paused(), (True, "shared safety pause"))
         self.assertGreaterEqual(self.pause_note()["paused_at"], self.now)
 
+        # The approved exits still work: clear-pause enters the intake context itself.
+        self.ok("abandon", OTHER_ID,
+                self.operator_approval("abandon", job=OTHER_ID, issue=8, processes_stopped=True))
+        status = dict(line.split(": ", 1) for line in self.ok("controller-status").splitlines() if ": " in line)
+        self.ok("clear-pause", self.operator_approval("clear-pause",
+                                                      generation=json.loads(status["generation"])))
+        self.refused("effect checkpoint refused: paused", "sync", self.job_id)  # its own pause stays
+
+    def test_check_and_release_of_an_activated_account_still_succeed(self):
+        self.assertEqual(self.ok("controller-check", self.job_id, "spec-writer"), "controller check: ok\n")
+        self.ok("abandon", self.job_id,
+                self.operator_approval("abandon", job=self.job_id, issue=ISSUE, processes_stopped=True))
+        self.assertEqual(self.ok("controller-release"), "controller released\n")
+
 
 class UnreadableAuthorityTests(SweepCase):
     def assert_only_abandon_is_open(self):
