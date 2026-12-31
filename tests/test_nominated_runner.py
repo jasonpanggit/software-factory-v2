@@ -14,6 +14,7 @@ from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+import controller_fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
@@ -111,6 +112,7 @@ class NominatedRunnerTests(unittest.TestCase):
         save_run(self.path, run)
         self.approval = {"approved": True, "action_id": pending["id"],
                          "digest": pending["digest"], "candidate": True}
+        controller_fixtures.hold_controller(self, checkout=ROOT, repository="example/sandbox")
 
     def run_action(self, approval, callback, context=None):
         with patch("_nominated_runner.next_operation", return_value="candidate"):
@@ -401,6 +403,7 @@ class LocalRiskOfflineTests(unittest.TestCase):
                       "poll": {"reads": 1, "seconds": 1, "interval": 1},
                       "source_paths": ["fixture/arithmetic.py", "fixture/test_arithmetic.py"]}
         self.write_scope()
+        controller_fixtures.hold_controller(self, checkout=self.root, repository=SANDBOX)
 
     @staticmethod
     def write_private(path, value):
@@ -1474,6 +1477,7 @@ class GitBoundaryOfflineTests(unittest.TestCase):
         self.worktree.mkdir()
         self.hooks = self.root / "fabricated-hooks"
         self.hooks.mkdir()
+        controller_fixtures.hold_controller(self, checkout=self.root, repository=SANDBOX)
 
     def test_scoped_guard_rechecks_synthetic_monitor_and_hook_drift(self):
         monitor, hook_path, actions = [b"false"], [self.hooks], []
