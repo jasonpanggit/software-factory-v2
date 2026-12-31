@@ -28,5 +28,14 @@ jobs:
         # sandbox needs. The product launches Chrome with its sandbox on; this lifts
         # the runner restriction instead of weakening that.
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "setting not present on this runner image"
+      - name: Start Chrome once before the suite
+        # The first browser tests of a run have failed with browser-timeout (the dashboard
+        # check allows 15 s), so the first start happens here. The times are printed.
+        run: |
+          for attempt in first second; do
+            start=$(date +%s.%N)
+            timeout 180 google-chrome --headless --use-mock-keychain --dump-dom 'data:text/html,<p>warm</p>' >/dev/null 2>&1 || echo "$attempt Chrome start failed"
+            echo "$attempt Chrome start: $(echo "$(date +%s.%N) - $start" | bc) s"
+          done
       - name: Run the offline suite
         run: PYTHONPATH=tests python3 -B -m unittest discover -s tests -q

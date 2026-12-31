@@ -76,6 +76,16 @@ Maintainer decision: "plan" ("Approve: plan Phase 11"). This is a receipt of the
 
 Maintainer decision 2026-12-30, after research: "both" ("Approve both changes"): the plan may change the two existing assertions recorded as D-16 and D-17 in `11-CONTEXT.md`. No code or test changes before Gate A.
 
+## Phase 11 CI follow-up (authorized 2026-12-31 by the maintainer)
+
+Maintainer decision: "fix_timeouts" ("Recommended: investigate and fix the browser timeouts in a new draft PR"). This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** a fix on `jasonpanggit-phase-11-execution`, offline tests, a push, a draft pull request against `master` and reading its CI results.
+
+**Not permitted:** merging; any use of the real HOME; live factory runs; factory model calls.
+
+Observation: every `browser-timeout` failure checked (runs 52554990082, 52928872138, 52949583860) hit the first one or two real-browser tests of the suite in `test_dashboard_proof`. Inference: a slow first Chrome start on the runner. Change: the workflow starts Chrome once before the suite and prints both start times.
+
 ## Phase 11 merge (authorized 2026-12-31 by the maintainer)
 
 Maintainer decisions: "review_then_merge" ("Recommended: review the two fixes, then merge if nothing blocks and CI passes"), then, told that the re-check returned REVISE and that the last one-line fix (`14d6e92`) had no independent check, "push_and_merge" ("Recommended: push, then merge once CI passes"). These are receipts of the operator's decisions, not proof of identity.
