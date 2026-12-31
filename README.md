@@ -345,6 +345,13 @@ skill's new instructions.
 - If `job merge` is interrupted while it escalates a job, running `reconcile`
   and then `job merge` again reruns the gate. A different gate output can post
   a second needs-human comment, and a gate that now passes can merge.
+- Retired jobs are recorded by job id alone. If two checkouts hold the same job
+  id (same number and title) for different issues, the second one cannot be
+  abandoned. If it is also older than the safety state it cannot be advanced,
+  holds its slot and has no logged way out.
+- If a retired record cannot be read, a state reset warns and does not carry it
+  over. Its job id, branch name and issue can then be used again without
+  `allow-new`; check the warning before creating jobs.
 - `job merge` confirms its merge only by reading the pull request back. If it is
   not shown merged (for example it was only queued), the job stays in `merging`,
   the branch is kept and the write is unconfirmed: it blocks `clear-pause` and

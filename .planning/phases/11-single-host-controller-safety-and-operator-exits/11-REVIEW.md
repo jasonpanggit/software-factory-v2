@@ -65,3 +65,12 @@ paths inspected.
 `HOME="$(mktemp -d)" PYTHONPATH=tests python3 -B tests/real_home_guard.py` at `daf5202`, macOS arm64,
 Python 3.14.7: 1183 tests, OK, 0 real-home fallbacks, 1187 s. `11-test-edit-gate.py`: ok, 14 of 14 files.
 Linux, Python 3.10 and CI: NOT RUN. The CI job limit is 20 minutes (1200 s), so CI may time out.
+
+## Addition 2026-12-31, later
+
+- Goal verification (`11-VERIFICATION.md`) reproduced that finding 2's fix was incomplete: a queued merge was
+  still recorded as confirmed, so `clear-pause` succeeded. Fixed in `1eeffa6`, which replaces the B effects in
+  the re-check above: the job stays held until `reconcile` reads the merge. **Not independently reviewed.**
+  Suite at `1eeffa6`: 1183 tests OK, 0 real-home fallbacks, 1135 s; edit gate 14 of 14.
+- Maintainer form answer `accept_limits`: findings 3, 5 and 6 are accepted as named limits. Findings 9 and 10
+  stay open (test and scan coverage); 7 is carried to Phase 12; 8 was accepted at Gate A.

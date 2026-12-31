@@ -4,17 +4,17 @@ milestone: v0.4
 milestone_name: Single-Host Intake and Controller Safety
 current_phase: 11
 current_phase_name: Single-Host Controller Safety and Operator Exits
-status: executing
-stopped_at: Phase 11 Gate A granted, ready to execute
-last_updated: "2026-12-30T16:13:46.007Z"
+status: verifying
+stopped_at: Phase 11 executed offline, not verified; three limits accepted
+last_updated: "2026-12-31T07:00:00.000Z"
 last_activity: 2026-12-31
-last_activity_desc: Phase 11 execution started
-state_head: 8c34216bd25fae97fad2418cc4d36f7e2f03a23d
+last_activity_desc: Phase 11 plans executed; verification gaps_found, limits accepted
+state_head: 1eeffa6
 progress:
   total_phases: 4
   completed_phases: 1
   total_plans: 13
-  completed_plans: 4
+  completed_plans: 13
   percent: 25
 ---
 
@@ -31,11 +31,11 @@ v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 a
 
 ## Current Position
 
-Phase: 11 (Single-Host Controller Safety and Operator Exits) — EXECUTING
-Plan: 1 of 9
-Status: Executing Phase 11
-Last activity: 2026-12-31 — Phase 11 execution started
-Next action: finish plans 11-01 to 11-09 on branch `jasonpanggit-phase-11-execution` (local, not pushed). Separately pending: `state-setup` has not been run against the real HOME, so nomination runs from the merged code refuse until that is approved.
+Phase: 11 (Single-Host Controller Safety and Operator Exits) — EXECUTED OFFLINE, NOT VERIFIED
+Plan: 9 of 9 executed
+Status: Verification returned `gaps_found`; three limits accepted, one gap fixed and not re-verified (record below). No requirement is accepted.
+Last activity: 2026-12-31 — Phase 11 executed, reviewed and verified
+Next action: maintainer decision on pushing `jasonpanggit-phase-11-execution` (local, not pushed; Gate A does not cover it). CI may time out: the suite took 1135 to 1216 s on macOS and `offline-tests.yml` allows 1200 s. Separately pending: `state-setup` has not been run against the real HOME; every state-changing run of this code refuses until that is approved.
 
 Addition 2026-12-30, later: the maintainer chose to fix the four remaining findings and check only those. Fixed in `9478970`; the targeted check returned REVISE (one resolved; two partly open: the older unwired clear path and lock failure in a report, and a worktree without `.git`; one wording error). Those three were then edited in plan text and **not independently checked**.
 
@@ -75,6 +75,14 @@ Maintainer decision: "plan" ("Approve: plan Phase 11"). This is a receipt of the
 **Not permitted:** product code; push; merge; live runs; `state-setup` against the real HOME. This is NOT Gate A, which is asked after plan review with the exact existing-test edits.
 
 Maintainer decision 2026-12-30, after research: "both" ("Approve both changes"): the plan may change the two existing assertions recorded as D-16 and D-17 in `11-CONTEXT.md`. No code or test changes before Gate A.
+
+## Phase 11 execution (2026-12-31)
+
+Plans 11-01 to 11-09 executed offline under the Gate A below, on branch `jasonpanggit-phase-11-execution`, local commits only. At `1eeffa6`, macOS arm64, Python 3.14.7, temporary HOME: `tests/real_home_guard.py` ran 1183 tests, OK, 0 real-home fallbacks, 1135 s; `11-test-edit-gate.py` ok, 14 of 14 files. Linux, Python 3.10, CI and real GitHub: NOT RUN. Review: `phases/11-single-host-controller-safety-and-operator-exits/11-REVIEW.md` (re-check REVISE). Verification: `11-VERIFICATION.md`, `gaps_found`. The fixes `daf5202` and `1eeffa6` have no independent review.
+
+Maintainer decision 2026-12-31, answered on a form: "accept_limits" ("Recommended: accept items 1, 2 and 3 as named limits"). This is a receipt of the operator's decision, not proof of identity. Accepted: (1) the second of two jobs with the same id and different issues cannot be abandoned; (2) a reset does not carry a retired record it cannot read; (3) rerunning `job merge` after an interrupted escalation can post a second comment. **Not permitted by it:** push, PR, merge, real-HOME use; no requirement is ticked. OPER-02 is not accepted before Phase 12.
+
+Before that answer the maintainer was once unavailable to a form; the orchestrator then applied its recommended option (fix review findings 1, 2 and 4, record the rest).
 
 ## Gate A — Phase 11 (granted 2026-12-30 by the maintainer)
 
@@ -443,10 +451,10 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 ## Session Continuity
 
-Last offline verification: 2026-12-30 (Phase 10, 942 tests OK)
-Last session: 2026-12-30T08:08:39.938Z
-Stopped at: Phase 11 Gate A granted, ready to execute
-Evidence: [Phase 10 verification](phases/10-durable-safety-state-and-known-defects/10-VERIFICATION.md)
+Last offline verification: 2026-12-31 (Phase 11 at `1eeffa6`, 1183 tests OK; phase verification `gaps_found`)
+Last session: 2026-12-31
+Stopped at: Phase 11 executed offline, not verified; three limits accepted
+Evidence: [Phase 11 verification](phases/11-single-host-controller-safety-and-operator-exits/11-VERIFICATION.md)
 Resume file: .planning/phases/11-single-host-controller-safety-and-operator-exits/11-01-PLAN.md
 
 The frontier plan review flagged GSD's default commit behavior and a

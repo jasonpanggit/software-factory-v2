@@ -678,3 +678,12 @@ and the store's production limits are deferred to Phase 12 (proposal Q10, confir
 2026-12-30). So no store is built, its genesis check and the registry's genesis id are not wired, and the command
 lock is not registered for a store claim check yet. The O-06 condition above still applies to whoever builds the
 store.
+
+### Phase 11 addition (2026-12-31, after verification)
+
+Maintainer form answer `accept_limits`: three limits are accepted by name and stay open. (1) Retired jobs are keyed
+by job id alone, so the second of two jobs with the same id and different issues cannot be abandoned. (2) A reset
+does not carry a retired record it cannot read, so that identity can be used again. (3) Rerunning `job merge`
+after an interrupted escalation can post a second comment. Also open, not part of that answer: the call-site scan
+does not see `write_once`, and `tests/real_home_guard.py` does not cover child processes. A queued merge recorded
+as confirmed was fixed in `1eeffa6` (1183 tests OK; not independently reviewed).
