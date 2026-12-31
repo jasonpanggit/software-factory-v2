@@ -76,6 +76,14 @@ Maintainer decision: "plan" ("Approve: plan Phase 11"). This is a receipt of the
 
 Maintainer decision 2026-12-30, after research: "both" ("Approve both changes"): the plan may change the two existing assertions recorded as D-16 and D-17 in `11-CONTEXT.md`. No code or test changes before Gate A.
 
+## Phase 11 push and draft PR (authorized 2026-12-31 by the maintainer)
+
+Maintainer decision: "push_draft_pr" ("Approve: raise the CI limit, push, open a draft PR and check CI"). This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** raising the `offline-tests` job limit from 20 to 30 minutes, pushing `jasonpanggit-phase-11-execution`, opening a draft pull request against `master` and reading its CI result.
+
+**Not permitted:** merging; any use of the real HOME; live factory runs; factory model calls.
+
 ## Phase 11 execution (2026-12-31)
 
 Plans 11-01 to 11-09 executed offline under the Gate A below, on branch `jasonpanggit-phase-11-execution`, local commits only. At `1eeffa6`, macOS arm64, Python 3.14.7, temporary HOME: `tests/real_home_guard.py` ran 1183 tests, OK, 0 real-home fallbacks, 1135 s; `11-test-edit-gate.py` ok, 14 of 14 files. Linux, Python 3.10, CI and real GitHub: NOT RUN. Review: `phases/11-single-host-controller-safety-and-operator-exits/11-REVIEW.md` (re-check REVISE). Verification: `11-VERIFICATION.md`, `gaps_found`. The fixes `daf5202` and `1eeffa6` have no independent review.
