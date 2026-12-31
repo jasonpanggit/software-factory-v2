@@ -411,5 +411,61 @@ class ChokePointTests(SweepCase):
         self.assertEqual(self.job_json(self.job_id)["stage"], "abandoned")
 
 
+class OrderTests(SweepCase):
+    """The pause is on record before a comment is classified, so it never swallows a comment made afterwards."""
+
+    def change(self, name):
+        path = self.root / name
+        path.write_text(path.read_text() + "\n# changed\n")
+
+    def post(self, *comment_ids):
+        """Add comments made now, or `later` than now: more than the skew margin after anything done here."""
+        self.comments(self.comment(self.COMMENT),
+                      *(self.comment(number, created=self.now + (600 if number == 502 else 0))
+                        for number in comment_ids))
+
+    def later_intake(self):
+        return self.job_at(700, "intake", ISSUE)
+
+    def test_intake_records_the_code_pause_and_judges_no_comment_of_the_issue(self):
+        self.change("factory/checks.sh")
+        self.post(501)
+
+        result = self.job("intake", ISSUE)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.paused(), (True, "factory code changed"))
+        self.assertIn(f"{self.job_id} was paused just now (factory code changed); nothing was recorded", result.stdout)
+        self.assertIn(f"after {timestamp(self.pause_note()['paused_at'] + 300)}", result.stdout)
+        self.assertNotIn("comment 501", result.stdout)
+        self.assertEqual(self.records(), {self.COMMENT: "ADMITTED"})
+        self.assertFalse((self.state / "intake" / "c-501.json").exists())
+
+    def test_the_comment_posted_after_the_pause_resumes_and_the_earlier_one_never_does(self):
+        self.change("factory/checks.sh")
+        self.post(501)
+        self.ok("intake", ISSUE)
+
+        self.post(501, 502)
+        output = self.later_intake()
+
+        self.assertIn("comment 501: IGNORED_DUPLICATE\ncomment 502: resume candidate\n", output)
+        self.assertEqual(self.records(), {self.COMMENT: "ADMITTED", 501: "IGNORED_DUPLICATE"})
+
+    def test_takeover_under_changed_code_pauses_the_job_so_a_later_comment_resumes(self):
+        self.change("factory/bin/_config.py")
+        status = dict(line.split(": ", 1) for line in self.ok("controller-status").splitlines() if ": " in line)
+        approval = self.operator_approval("controller-takeover", replaces=json.loads(status["replaces"]),
+                                          checkout=str(self.root), old_session_stopped=True)
+
+        output = self.ok("controller-takeover", approval)
+
+        os.environ["FACTORY_CONTROLLER"] = output.split("FACTORY_CONTROLLER=")[1].split()[0]
+        self.assertEqual(self.paused(), (True, "factory code changed"))
+        self.assertGreaterEqual(self.pause_note()["paused_at"], self.now)
+        self.post(502)
+        self.assertIn("comment 502: resume candidate\n", self.later_intake())
+
+
 if __name__ == "__main__":
     unittest.main()
