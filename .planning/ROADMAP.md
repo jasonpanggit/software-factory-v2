@@ -385,7 +385,45 @@ Plans:
   4. The dashboard shows each nominated job as running, queued, paused with its reason, or UNKNOWN.
   5. Every command that can act on the target is listed and each applies these checks or refuses; a run records the exact version of every enforcing module and refuses if one changed (O-11).
 **Notes**: Before planning, settle how queued admission fits the operator's grant and receipt steps, where the production acceptance record comes from (Phase 8 had a fixture-only one, P8-D1), and how the store's admission window applies to an operator-run command. "Paused with its reason" likely needs O-10 (not in the carried list): the authority records one generic reason today. The allowlist is a maintainer-owned file of numeric GitHub user IDs outside the repository (P-08).
-**Plans**: TBD
+**Plans**: 12 plans (planned 2026-12-31; plan review history in `12-PLAN-REVIEW.md`, last verdict PASS on the last open finding; O-10 added by D-09; no Gate A)
+
+Plans:
+**Wave 1**
+- [ ] 12-01-PLAN.md — Activated temporary-HOME tracer: one comment to a queued record (inert; Gate A disclosures)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 12-02-PLAN.md — Per-job approval to marked job, interrupted and two-checkout admission
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 12-03-PLAN.md — Intake rules: cutoffs, queue order, form rejection, reopening, abandon
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 12-04-PLAN.md — Marked launch check and fixed pause reasons
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 12-05-PLAN.md — Pause before any later action: outstanding effects and changed code
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 12-06-PLAN.md — Build to draft PR: no builder shell, factory checks with a bound
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [ ] 12-07-PLAN.md — Merge approvals and hold state
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [ ] 12-08-PLAN.md — Resume from a fresh comment without replay
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [ ] 12-09-PLAN.md — Status file and dashboard
+
+**Wave 10** *(blocked on Wave 9 completion)*
+- [ ] 12-10-PLAN.md — Refusals on every other command and script
+
+**Wave 11** *(blocked on Wave 10 completion)*
+- [ ] 12-11-PLAN.md — The activation command, inventory, operator instructions and limits
+
+**Wave 12** *(blocked on Wave 11 completion)*
+- [ ] 12-12-PLAN.md — Full suite, CI limit, independent review, open-item records
+
 **UI hint**: yes
 
 ### Phase 13: Conditional Live Proof

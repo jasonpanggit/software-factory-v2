@@ -5,15 +5,15 @@ milestone_name: Single-Host Intake and Controller Safety
 current_phase: 12
 current_phase_name: Connected Nomination Intake and Enforcement
 status: planning
-stopped_at: Phase 12 context complete (D-01 to D-18); not planned
+stopped_at: Phase 12 planned (12 plans); awaiting Gate A
 last_updated: "2026-12-31T12:52:59.000Z"
 last_activity: 2026-12-31
-last_activity_desc: Phase 12 context complete; open points decided after review
+last_activity_desc: Phase 12 planned and plan-reviewed; no Gate A
 state_head: 3992f18830f305acef74a5d4f658a03fe7984398
 progress:
   total_phases: 4
   completed_phases: 1
-  total_plans: 13
+  total_plans: 25
   completed_plans: 13
   percent: 25
 ---
@@ -53,6 +53,12 @@ Maintainer decision: "start_phase_12" ("Recommended: start Phase 12 context in a
 Addition 2026-12-31: context gathered on `jasonpanggit-phase-12-context` (`93c0c98` plus a merge of `origin/master` at `4e0f73b`). The maintainer's form answers are D-01 to D-14 in `phases/12-connected-nomination-intake-and-enforcement/12-CONTEXT.md`. They add O-10 to Phase 12 (D-09). **Not decided:** Q-1 (the sandbox grant runner; the maintainer was unavailable to the form) and Q-2 to Q-4 (not asked). No test was run; no existing test change is approved. This supersedes "Next action" under Current Position: the next action is to settle Q-1 to Q-4, then plan Phase 12.
 
 Addition 2026-12-31, later: maintainer instruction "recommend and use rubber-duck review agent to review to decide for me". An independent rubber-duck review returned CHANGE on the four drafts; its rules are recorded as D-15 to D-18 in `12-CONTEXT.md`. This supersedes "Not decided" and "settle Q-1 to Q-4" above: the next action is to plan Phase 12, which has not been authorized. No Gate A or Gate B; no test change approved.
+
+## Phase 12 planning (2026-12-31)
+
+Maintainer instruction: "as long as there is a consensus, proceed", answering a message whose next step was to plan Phase 12. This is a receipt, not proof of identity. **Read as:** research, plans, independent plan review and local commits. **Not permitted:** product code; push; merge; live use; `state-setup` or activation against the real HOME; any existing-test edit. This is NOT Gate A.
+
+Result: 12 plans, `12-01-PLAN.md` to `12-12-PLAN.md`, with `12-RESEARCH.md`, `12-PATTERNS.md` and `12-PLAN-REVIEW.md`. The reviewer's last pass returned PASS with no remaining blocker known; no test was run. The plans need no existing-test edit according to research, which has not been proven by implementation. Items the maintainer decides at Gate A are items 1 to 10 in `12-01-PLAN.md`. Next action: Gate A for Phase 12.
 
 ## Phase 10 push and draft PR (authorized 2026-12-30 by the maintainer)
 
@@ -507,7 +513,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 Last offline verification: 2026-12-31 (Phase 11 at `1eeffa6`, 1183 tests OK; phase verification `gaps_found`)
 Last session: 2026-12-31T12:52:58.734Z
-Stopped at: Phase 12 context complete (D-01 to D-18), not planned. Phase 11 is executed, not verified
+Stopped at: Phase 12 planned (12 plans), awaiting Gate A. Phase 11 is executed, not verified
 Evidence: [Phase 11 verification](phases/11-single-host-controller-safety-and-operator-exits/11-VERIFICATION.md)
 Resume file: .planning/phases/12-connected-nomination-intake-and-enforcement/12-CONTEXT.md
 
