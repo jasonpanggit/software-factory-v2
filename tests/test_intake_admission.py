@@ -5,7 +5,9 @@ Offline: a temporary activated checkout and HOME, a fake `gh`, and the checkout'
 
 import json
 import os
+import re
 import runpy
+import shutil
 import subprocess
 import sys
 import unittest
@@ -30,6 +32,20 @@ class AdmissionCase(IntakeCase):
         self.activate()
         self.comments(self.comment(5001))
         self.assertEqual(self.ok("intake", ISSUE), "comment 5001: QUEUED\n")
+
+    def interrupted(self, approval, mode, name, document=""):
+        return subprocess.run(
+            [sys.executable, "-B", "-c", INTERRUPT, str(self.root / "factory" / "bin" / "job"), mode, name,
+             document, str(approval)], cwd=self.root, capture_output=True, text=True, check=False, timeout=120)
+
+    def crash(self, name, document=""):
+        """Admit comment 5001 and crash at `name`."""
+        approval = self.approval(self.offer())
+        result = self.interrupted(approval, "crash", name, document)
+        self.assertEqual(result.returncode, 86, result.stdout + result.stderr)
+        self.assertFalse(approval.exists())
+        self.assertEqual(self.records(), {5001: "admitted-unpublished"})
+        self.assertEqual(self.record(5001)["job_id"], JOB_ID)
 
 
 class AdmissionTracerTests(AdmissionCase):
@@ -277,20 +293,6 @@ values["main"](["admit", approval])
 
 
 class InterruptedAdmissionTests(AdmissionCase):
-    def interrupted(self, approval, mode, name, document=""):
-        return subprocess.run(
-            [sys.executable, "-B", "-c", INTERRUPT, str(self.root / "factory" / "bin" / "job"), mode, name,
-             document, str(approval)], cwd=self.root, capture_output=True, text=True, check=False, timeout=120)
-
-    def crash(self, name, document=""):
-        """Admit comment 5001 and crash at `name`."""
-        approval = self.approval(self.offer())
-        result = self.interrupted(approval, "crash", name, document)
-        self.assertEqual(result.returncode, 86, result.stdout + result.stderr)
-        self.assertFalse(approval.exists())
-        self.assertEqual(self.records(), {5001: "admitted-unpublished"})
-        self.assertEqual(self.record(5001)["job_id"], JOB_ID)
-
     def staged(self):
         return sorted(path.name for folder in self.jobs.glob(".intake-stage-*") for path in folder.iterdir())
 
@@ -349,6 +351,112 @@ class InterruptedAdmissionTests(AdmissionCase):
                 self.assertIn("cannot persist the admission", result.stderr)
                 self.assertEqual(self.records()[comment_id], "closed-unpublished")
                 self.assertEqual(self.job_folders(), [])
+
+
+class TwoCheckoutTests(AdmissionCase):
+    """INTAKE-03: only the checkout that admitted a job can say that it has none."""
+
+    def setUp(self):
+        super().setUp()
+        self.other = self.tools / "checkout-b"
+        shutil.copytree(self.root, self.other)  # the same code and origin, before any job
+        self.away = self.tools / "checkout-a-away"
+
+    # ---- moving the claim with the operator commands ------------------------
+
+    def operator_approval(self, action, **values):
+        path = self.tools / f"{action}.json"
+        write_owner(path, {"approved": True, "action": action, "repository_id": REPOSITORY_ID,
+                           "repository": REPOSITORY, "reason": "Move the offline claim.", **values})
+        return path
+
+    def adopt(self, output):
+        os.environ["FACTORY_CONTROLLER"] = re.search(r"FACTORY_CONTROLLER=(\S+)", output)[1]
+
+    def release_to_other(self):
+        self.ok("controller-release")
+        self.adopt(self.ok("controller-claim", root=self.other))
+
+    def takeover(self):
+        status = self.ok("controller-status", root=self.other)
+        holder = json.loads(re.search(r"^replaces: (.*)$", status, re.MULTILINE)[1])
+        return self.operator_approval("controller-takeover", replaces=holder, checkout=str(self.root),
+                                      old_session_stopped=True)
+
+    def take_over_while_gone(self):
+        """A claim leaves a checkout with unfinished work only while that checkout is gone."""
+        self.root.rename(self.away)
+        override = self.operator_approval("claim-override", checkout=str(self.root))
+        self.adopt(self.ok("controller-takeover", self.takeover(), override, root=self.other))
+
+    def intake_in_other(self):
+        result = self.job("intake", ISSUE, root=self.other)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def assert_held(self, recorded):
+        result = self.intake_in_other()
+        self.assertEqual(self.records()[5001], "admitted-unpublished")
+        for text in (JOB_ID, recorded, f"job abandon {JOB_ID}"):
+            self.assertIn(text, result.stderr)
+        offered = self.job("intake-next", root=self.other)
+        self.assertEqual((offered.returncode, offered.stdout), (0, "nothing queued\n"), offered.stderr)
+        self.assertIn(f"job abandon {JOB_ID}", offered.stderr)
+
+    # ---- the behaviours ------------------------------------------------------
+
+    def test_another_checkout_marks_a_published_job_admitted(self):
+        self.crash("nomination_published")
+        refused = self.job("controller-takeover", self.takeover(), root=self.other)
+        self.assertIn("has unfinished or unconfirmed work", refused.stderr)
+        self.take_over_while_gone()
+        self.assert_held(str(self.root))
+        self.away.rename(self.root)
+
+        result = self.intake_in_other()
+
+        self.assertEqual(result.stderr, "")
+        record = self.record(5001)
+        self.assertEqual((record["disposition"], record["job_id"]), ("ADMITTED", JOB_ID))
+        self.assertEqual(self.job_json(JOB_ID)["nomination"]["key"], record["key"])
+        self.assertFalse((self.other / "factory" / "jobs" / JOB_ID).exists())
+
+    def test_an_unknown_owner_leaves_the_record_and_refuses_a_second_job(self):
+        self.crash("nomination_published")
+        self.take_over_while_gone()
+        self.assert_held(str(self.root))  # renamed away
+        self.comments(self.comment(5001), self.comment(5002))
+        self.assertIn("comment 5002: IGNORED_DUPLICATE\n", self.intake_in_other().stdout)
+        self.away.rename(self.root)
+        jobs, note = self.jobs, self.state / "intake" / f"j-{JOB_ID}.json"
+        owner = json.loads(note.read_text())
+
+        with self.subTest("the owning checkout has no jobs directory"):
+            jobs.rename(self.away)
+            self.assert_held(str(self.root))
+            self.away.rename(jobs)
+        for name, value in (("another key", {**owner, "key": f"{REPOSITORY_ID}:{ISSUE}:4999"}),
+                            ("another issue", {**owner, "issue": 8}),
+                            ("another job", {**owner, "job": "002-add-a-number"})):
+            with self.subTest("the owner note names " + name):
+                write_owner(note, value)
+                self.assert_held(str(self.root))
+        with self.subTest("the owner note is missing"):
+            note.unlink()
+            self.assert_held("no readable owner note")
+
+        write_owner(note, owner)
+        self.intake_in_other()
+        self.assertEqual(self.records(), {5001: "ADMITTED", 5002: "IGNORED_DUPLICATE"})
+
+    def test_another_checkout_closes_an_admission_that_published_no_job(self):
+        self.crash("nomination_bind")
+        self.release_to_other()
+
+        result = self.intake_in_other()
+
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.records(), {5001: "closed-unpublished"})
 
 
 if __name__ == "__main__":
