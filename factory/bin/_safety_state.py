@@ -25,7 +25,7 @@ import os
 import re
 import stat
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 
 from _validation_state import (GENESIS_ID, ValidationError, open_directory, read_regular, write_private)
@@ -208,12 +208,12 @@ def activation_state(home=None):
 
 @contextmanager
 def activation_held_off(home=None):
-    """`activation_state`, with `job activate` (and a state reset) kept out until the block ends: for a long
-    run that checks once and runs no controller command, as the proof harness and the development loop do.
-    An account without safety state has nothing to activate, and no lock file is created for it."""
+    """`activation_state`, with `job activate`, `state-setup` and a state reset kept out until the block ends: for
+    a long run that checks once and runs no controller command, as the proof harness and the development loop do.
+    Also in a HOME without safety state, where the account could otherwise be set up and activated while the run
+    goes on. The lock file this leaves there holds no data and does not count as safety state."""
     home = _home(home)
-    present = any(os.path.lexists(home / name) for name in (LOCK_NAME, RECORD_NAME))
-    with locked(exclusive=False, home=home) if present else nullcontext():
+    with locked(exclusive=False, home=home):
         yield activation_state(home)
 
 

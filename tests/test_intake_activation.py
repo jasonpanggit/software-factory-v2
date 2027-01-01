@@ -263,6 +263,12 @@ echo '[{"type":"repo","sourcePath":".github/copilot-instructions.md","defaultDis
 """
 
 
+LOOP_SETUP = """#!/bin/sh
+"@PYTHON@" -B "@JOB@" state-setup @ID@ @NAME@ >/dev/null 2>>"@LOG@"
+echo '[{"type":"repo","sourcePath":".github/copilot-instructions.md","defaultDisabled":false}]'
+"""
+
+
 class RunningRunTests(ActivationCase):
     """The proof harness, the development loop and the grant runner check activation themselves."""
 
@@ -296,6 +302,49 @@ class RunningRunTests(ActivationCase):
         self.assertIn("safety state refused: busy", log.read_text())
         self.assertTrue(approval.exists())
         self.assertEqual(self.state_of(), "inactive")
+
+    def unset_home(self):
+        """A HOME without safety state."""
+        home = self.tools / "no-state-home"
+        home.mkdir()
+        return home
+
+    def setup_in(self, home):
+        return subprocess.run(
+            [sys.executable, "-B", str(self.root / "factory" / "bin" / "job"), "state-setup", str(REPOSITORY_ID),
+             REPOSITORY], cwd=self.root, capture_output=True, text=True, check=False, timeout=120,
+            env={**os.environ, "HOME": str(home)})
+
+    def test_the_proof_harness_holds_the_account_lock_before_any_safety_state(self):
+        home, seen = self.unset_home(), []
+
+        def issue(number):
+            seen.append(self.setup_in(home))
+            raise Blocked("stop here")
+
+        remote = Mock(repository=REPOSITORY)
+        remote.issue.side_effect = issue
+        with patch.dict(os.environ, {"HOME": str(home)}), self.assertRaisesRegex(Blocked, "stop here"):
+            run_proof(self.tools / "proof-jobs", remote, Mock(), ISSUE, "failing-check")
+        self.assertIn("safety state refused: busy", seen[0].stderr)
+        self.assertEqual(os.listdir(home), [".software-factory-state.lock"])  # which is no safety state
+        self.assertEqual(_safety_state.activation_state(str(home)), "inactive")
+        self.assertEqual(self.setup_in(home).returncode, 0)  # once the run has ended
+
+    def test_the_development_loop_holds_the_account_lock_before_any_safety_state(self):
+        home, log = self.unset_home(), self.tools / "setup.log"
+        (self.root / "scripts").mkdir()
+        shutil.copy2(ROOT / "scripts" / "factory-loop.py", self.root / "scripts" / "factory-loop.py")
+        copilot = self.tools / "fakes" / "copilot"
+        copilot.write_text(LOOP_SETUP.replace("@PYTHON@", sys.executable).replace("@LOG@", str(log))
+                           .replace("@JOB@", str(self.root / "factory" / "bin" / "job"))
+                           .replace("@ID@", str(REPOSITORY_ID)).replace("@NAME@", REPOSITORY))
+        result = subprocess.run([sys.executable, "-B", str(self.root / "scripts" / "factory-loop.py"),
+                                 "--preflight"], cwd=self.root, capture_output=True, text=True, check=False,
+                                timeout=120, env={**os.environ, "HOME": str(home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("safety state refused: busy", log.read_text())
+        self.assertEqual(os.listdir(home), [".software-factory-state.lock"])
 
     def test_a_runner_step_rechecks_activation_inside_its_lease(self):
         @contextlib.contextmanager
