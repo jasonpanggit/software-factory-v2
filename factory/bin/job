@@ -1494,9 +1494,15 @@ def cmd_activate(approval_path):
             except (OSError, ValueError, ValidationError):
                 raise Refused("activate refused: the allowlist must be a valid, owner-only file outside the "
                               "repository, named by its absolute path") from None
+            # The version 2 record is written last. With it an activation was completed and is never repeated: a
+            # lost store would come back empty and forget held jobs and deduplication. A version 1 record is a
+            # first activation, an interrupted one, or a reset account.
             try:
                 require_state(REPO, record["repository_id"], verify_genesis=verify, home=home)
             except StateError as error:
+                if record["version"] == 2:
+                    raise Refused(f"activate refused: activated state is damaged ({error}); only the approved "
+                                  "state reset recovers it") from None
                 # "partial" and "unreadable" are what an interrupted activation or a reset leaves behind.
                 if error.category not in ("partial", "unreadable"):
                     raise

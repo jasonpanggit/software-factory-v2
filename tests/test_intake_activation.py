@@ -181,6 +181,41 @@ class InterruptedActivationTests(ActivationCase):
         self.refuses_everything_until_completed("after the header")
 
 
+class DamagedStateTests(ActivationCase):
+    """A completed activation is never repeated: only an interrupted one, whose record is still version 1, is
+    completed. Repeating it would recreate an empty store and forget held jobs and deduplication."""
+
+    def damaged(self, damage):
+        self.ok("activate", self.approve())
+        self.comments(self.comment(500, created=self.now + 600))
+        self.job_at(900, "intake", ISSUE)
+        self.assertEqual(self.records(), {500: "QUEUED"})
+        damage()
+
+        def kept():
+            return {path.relative_to(self.home).as_posix(): path.read_bytes()
+                    for path in self.home.rglob("*") if path.is_file() and not path.name.startswith(".software-factory-state")}
+
+        before, approval = kept(), self.approve()
+        self.refused("activated state is damaged", "activate", approval)
+        self.assertTrue(approval.exists())
+        self.assertEqual(kept(), before)
+        self.assertEqual(self.state_of() == "active", (self.home / WITNESS_NAME).exists())
+
+    def test_a_lost_nomination_store_is_not_recreated(self):
+        self.damaged(lambda: shutil.rmtree(self.state / "nominations"))
+        self.assertFalse((self.state / "nominations").exists())
+
+    def test_a_lost_store_header_is_not_rewritten(self):
+        self.damaged(lambda: (self.state / "nominations" / "header.json").unlink())
+
+    def test_an_unreadable_store_header_is_not_replaced(self):
+        self.damaged(lambda: write_owner(self.state / "nominations" / "header.json", "not a header\n"))
+
+    def test_a_lost_witness_is_not_rewritten_with_a_new_cutoff(self):
+        self.damaged(lambda: (self.home / WITNESS_NAME).unlink())
+
+
 class ResetTests(ActivationCase):
     def test_after_a_state_reset_the_account_reads_partial_and_older_comments_stay_refused(self):
         self.ok("activate", self.approve())
