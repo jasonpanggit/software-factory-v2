@@ -95,7 +95,7 @@ coverage:
 
 duration: "not measured (host sleep gaps in the wall clock)"
 completed: 2027-01-01
-status: halted
+status: complete # was "halted"; see "Addition 2027-01-01" at the end
 ---
 
 # Phase 12 Plan 06: Marked Build to Draft PR Summary
@@ -209,3 +209,21 @@ The build path works offline with fakes. The publish form decision is open. No r
 ## Self-Check: PASSED
 
 The six commits are ancestors of HEAD, and the new test file and this SUMMARY exist. PASSED covers these facts only, not the stopped item.
+
+## Addition 2027-01-01: the blocked item is done
+
+The record above is unchanged except the frontmatter `status`, now `complete` (was `halted`).
+
+Decision: STATE.md, "Execution decision 2026-12-31" (consensus of orchestrator and reviewer): `publish` requires the per-job form whenever the nomination intake context is connected, checked before the command writes anything. This is option A above. No existing test was edited.
+
+Commit `98653f2`:
+
+- `cmd_publish` calls `require_form` for a marked job when `active_context()` is not None, before any write or effect.
+- `publication-body.md` is now written only before `gh pr create`, after the push checkpoint passed. Before, a publish with no context wrote it and was then refused.
+- The skipped test runs. New cases: removed or null comment note, and a marked job on an account whose activation was removed (refused `claim not held`). Each leaves `job.json`, the ledger, pushes, pull requests and the body file unchanged.
+
+Observed: `HOME="$(mktemp -d)" PYTHONPATH=tests python3 -B -m unittest -q test_intake_finish test_effect_checkpoint test_effect_callsites test_intake_effects`: 65 tests, OK, no skips. RED before the fix was observed in `test_intake_finish.FormTests`.
+
+Coverage D4 (left as written above) is now covered by those tests.
+
+Remaining limit (STATE.md): a hand-configured in-process call with no intake context is not covered.
