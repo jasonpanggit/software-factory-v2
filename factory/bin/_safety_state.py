@@ -7,11 +7,12 @@ record kept apart from both. Only `job state-setup` creates them, and only its
 creates, repairs or syncs anything, and absent, partial or unreadable state
 refuses. The record is written last, so an interrupted setup reads as partial.
 
-ACTIVATION of connected intake (D-15) is read here and written nowhere yet. An
-activated account has a witness directly in HOME, an existence record of version 2
-with the same `activated_at`, and a header of the same genesis in the state
-directory's `nominations/`. Any of the three missing, unreadable or disagreeing
-refuses; none is ever read as "not activated".
+ACTIVATION of connected intake (D-15). An activated account has a witness directly
+in HOME, an existence record of version 2 with the same `activated_at`, and a
+header of the same genesis in the state directory's `nominations/`. Any of the
+three missing, unreadable or disagreeing refuses; none is ever read as "not
+activated". Only `job activate` writes them, under the exclusive state lock: the
+witness, the header, then the record. There is no deactivation.
 
 This does not protect against the same OS user, another HOME, another user or
 another host.
@@ -24,7 +25,7 @@ import os
 import re
 import stat
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from _validation_state import (GENESIS_ID, ValidationError, open_directory, read_regular, write_private)
@@ -159,10 +160,8 @@ def read_witness(*, home=None):
     return witness
 
 
-def read_record(*, home=None):
-    """The valid existence record: version 1 without an activation witness, or version 2 with one that
-    agrees. Never creates anything."""
-    home = _home(home)
+def _existence_record(home):
+    """The existence record, its own shape and digest checked. Nothing here looks at the witness's content."""
     try:
         with open_directory(home) as handle:
             record = json.loads(read_regular(handle, RECORD_NAME, MAX_BYTES, private=True))
@@ -180,7 +179,15 @@ def read_record(*, home=None):
                     for key in ("repository_id", "created_at", "comment_cutoff",
                                 *(("activated_at",) if activated else ())))):
         raise StateError("unreadable")
-    if not activated:
+    return record
+
+
+def read_record(*, home=None):
+    """The valid existence record: version 1 without an activation witness, or version 2 with one that
+    agrees. Never creates anything."""
+    home = _home(home)
+    record = _existence_record(home)
+    if record["version"] == 1:
         if os.path.lexists(home / WITNESS_NAME):
             raise StateError("partial")  # activated, then reset or interrupted: never read as inactive
         return record
@@ -197,6 +204,47 @@ def activation_state(home=None):
     except StateError as error:
         return "inactive" if error.category == "not set up" else "partial"
     return "active" if record["version"] == 2 else "inactive"
+
+
+@contextmanager
+def activation_held_off(home=None):
+    """`activation_state`, with `job activate` (and a state reset) kept out until the block ends: for a long
+    run that checks once and runs no controller command, as the proof harness and the development loop do.
+    An account without safety state has nothing to activate, and no lock file is created for it."""
+    home = _home(home)
+    present = any(os.path.lexists(home / name) for name in (LOCK_NAME, RECORD_NAME))
+    with locked(exclusive=False, home=home) if present else nullcontext():
+        yield activation_state(home)
+
+
+def read_record_for_activation(*, home):
+    """The existence record, version 1 or 2, whether or not the witness agrees: a partial activation is
+    refused by `read_record` everywhere. `job activate`, which completes it, is the one caller."""
+    return _existence_record(_home(home))
+
+
+def _replace_signed(home, name, body, keys):
+    value = {**body, "digest": _digest(body)}
+    content = _encode(value)
+    if set(value) != keys or len(content) > MAX_BYTES:
+        raise StateError("invalid argument")
+    try:
+        with open_directory(_home(home)) as handle:
+            write_private(handle, name, content)  # whole, synced, and the directory synced
+    except (OSError, ValidationError):
+        raise StateError("unreadable") from None
+
+
+def write_witness(home, fields):
+    """Write the activation witness, replacing an older one. The caller holds `locked(exclusive=True)`."""
+    _replace_signed(home, WITNESS_NAME, {"version": 1, **fields}, WITNESS_KEYS)
+
+
+def upgrade_record(home, activated_at):
+    """Raise the existence record to version 2. The last step of an activation, under the same lock."""
+    record = read_record_for_activation(home=home)
+    body = {key: value for key, value in record.items() if key != "digest"}
+    _replace_signed(home, RECORD_NAME, {**body, "version": 2, "activated_at": activated_at}, ACTIVATED_KEYS)
 
 
 def _require_store_header(state, genesis_id):

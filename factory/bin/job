@@ -37,6 +37,8 @@ Usage:
   job state-setup ID OWNER/NAME [--reset APPROVAL]
                                  create the account safety state for one repository, or replace it
                                  with a maintainer's approval file (never automatic)
+  job activate APPROVAL          switch connected intake on for this account, one way, on the maintainer's
+                                 approval (never automatic)
   job controller-init            create the ownership record of this account's target, once
   job controller-status          holder, pause and interrupted operator actions (no token needed)
   job controller-claim [OVERRIDE]  hold the target for a new session and print its token once
@@ -1450,6 +1452,62 @@ def cmd_state_setup(repository_id, repository, *, approval=None):
           "/factory run comments created up to now are refused")
     if unread:
         print(f"warning: these retired records cannot be read and are not carried over: {', '.join(unread)}")
+
+
+def cmd_activate(approval_path):
+    """D-15: the one account-wide switch to connected intake, on its own approval that names the allowlist. It
+    runs no controller command, which would refuse the partial state an interrupted activation leaves; it
+    takes the exclusive state lock instead, which every checked command and long run holds shared."""
+    from _controller_claim import ClaimError, session_digest, session_record
+    from _nominated_comment import allowlisted
+    from _nominated_runner import activate_intake  # Phase 8 imports stay inside functions
+    from _nomination_store import NominationStoreError
+    from _safety_state import (StateError, finish_action, locked, read_record_for_activation, require_state,
+                               start_action, state_directory, use_approval)
+    from _state_genesis import GenesisError, verify
+
+    token = os.environ.pop("FACTORY_CONTROLLER", None)
+    os.environ.pop("FACTORY_CONTROLLER_COMMAND", None)
+    home = controller_home()
+    with controller_refusals():
+        read_record_for_activation(home=home)  # creates nothing, so a HOME without state gets no lock file
+        with locked(exclusive=True, home=home):
+            record = read_record_for_activation(home=home)
+            state_root = state_directory(home=home)
+            target = {name: record[name] for name in ("repository_id", "repository")}
+            try:
+                genesis = verify(state_root, target)["genesis_id"]
+            except GenesisError:
+                genesis = None
+            require(genesis == record["genesis_id"], "safety state refused: partial")
+            claim = session_record(state_root, target)
+            require(claim["controller_id"] is None or claim.get("released_at") is not None
+                    or token is not None and session_digest(token) == claim["controller_id"],
+                    "activate refused: another session holds the claim")
+            approval = read_operator_approval(approval_path, record, "activate", "allowlist")
+            allowlist = approval["allowlist"]
+            try:
+                allowlisted(allowlist, REPO, 0)  # only to check the file: which id is asked does not matter
+            except (OSError, ValueError, ValidationError):
+                raise Refused("activate refused: the allowlist must be a valid, owner-only file outside the "
+                              "repository, named by its absolute path") from None
+            try:
+                require_state(REPO, record["repository_id"], verify_genesis=verify, home=home)
+            except StateError as error:
+                # "partial" and "unreadable" are what an interrupted activation or a reset leaves behind.
+                if error.category not in ("partial", "unreadable"):
+                    raise
+            else:
+                require(record["version"] == 1, "activate refused: this account is already activated")
+            started = start_action(home, "activate", subject=None, at=epoch_seconds(), fields=approval)
+            use_approval(approval_path)
+            try:
+                activate_intake(REPO, home, allowlist=allowlist, now=epoch_seconds())
+            except NominationStoreError as exc:
+                raise Refused(f"activation incomplete: {exc}; the account refuses until it is completed") from None
+            require_state(REPO, record["repository_id"], verify_genesis=verify, home=home)
+            finish_action(home, started, at=epoch_seconds())
+    print(f"connected intake is active for {record['repository']}; comments created up to now are refused")
 
 
 def require_safety_state(block):
@@ -4262,9 +4320,9 @@ def main(argv):
         return job
 
     try:
-        # The first argument of these four is an approval file, not a job.
+        # The first argument of these five is an approval file, not a job.
         if cmd not in {"queue", "create", "summary", "state-setup", "controller-claim", "controller-takeover",
-                       "clear-pause", "admit", "reject-intake"} and args:
+                       "clear-pause", "admit", "reject-intake", "activate"} and args:
             subject = args[0]
             require_unprotected_effect(REPO, issue=int(subject) if subject.isdigit() else None,
                                        job_id=None if subject.isdigit() else subject)
@@ -4273,7 +4331,8 @@ def main(argv):
             for name in ("FACTORY_CONTROLLER", "FACTORY_CONTROLLER_COMMAND"):
                 os.environ.pop(name, None)
         elif cmd not in {"controller-init", "controller-status", "controller-claim", "controller-check",
-                         "controller-takeover", "controller-release", "clear-pause"}:  # each checks for itself
+                         "controller-takeover", "controller-release", "clear-pause",
+                         "activate"}:  # each checks for itself
             from contextlib import ExitStack
             from _nominated_runner import controller_command
 
@@ -4369,6 +4428,8 @@ def main(argv):
             cmd_summary(args)
         elif cmd == "state-setup" and len(args) in (2, 4) and args[0].isdigit() and args[2:3] in ([], ["--reset"]):
             cmd_state_setup(int(args[0]), args[1], approval=args[3] if len(args) == 4 else None)
+        elif cmd == "activate" and len(args) == 1:
+            cmd_activate(args[0])
         elif cmd == "controller-init" and not args:
             cmd_controller_init()
         elif cmd == "controller-status" and not args:

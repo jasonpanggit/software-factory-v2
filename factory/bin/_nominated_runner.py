@@ -1001,6 +1001,25 @@ def reconcile_marked(context, job, read_back, clock):
             reconcile(context.authority, job, name, read_back, clock=clock)
 
 
+def activate_intake(root, home, *, allowlist, now):
+    """D-15: switch connected intake on for the account, as of `now`: the witness, then the store's genesis
+    header, then the version 2 record. Until the record is written the account reads "partial" and refuses, and
+    running this again completes it; it also replaces the witness a state reset left behind. The caller
+    (`job activate`) holds the state lock exclusively and has made every check."""
+    from _config import load_config
+    from _nomination_store import Limits, NominationStore
+    from _safety_state import read_record_for_activation, state_directory, upgrade_record, write_witness
+
+    root, record = Path(root), read_record_for_activation(home=home)
+    write_witness(home, {**{key: record[key] for key in ("genesis_id", "repository_id", "repository")},
+                         "activated_at": now, "allowlist": allowlist})
+    limits = Limits(**INTAKE_LIMITS, concurrency=load_config(root / "factory")["concurrency"])
+    NominationStore(state_directory(home=home) / "nominations", limits, lambda: now,
+                    root / "factory" / ".creation.lock", root / "factory" / "jobs").stamp_genesis(
+        record["genesis_id"])
+    upgrade_record(home, now)
+
+
 @contextmanager
 def intake_context(root, lease, claim=True):
     """Connect the Phase 8 store and the per-effect checkpoint to one checked command of an activated account.
