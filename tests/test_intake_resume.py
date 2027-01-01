@@ -6,6 +6,7 @@ as origin. Every command is the checkout's real `job`, `gate` or `dispatch`.
 """
 
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -49,6 +50,10 @@ def gh(*args):
 
 
 _effect_checkpoint.effect_checkpoint, values["gh"] = checkpoint, gh
+if point == "before apply":  # between the resume's transition intent and its apply
+    import _nomination_authority
+
+    _nomination_authority.NominationAuthority._apply = lambda *args: os._exit(9)
 values["main"](sys.argv[3:])
 """
 
@@ -517,6 +522,155 @@ class OperatorExitTests(ResumeCase):
         self.assertEqual(self.paused(), (True, "factory code changed"))
         self.abandon()
         self.assertEqual(self.ok("controller-release"), "controller released\n")
+
+
+class TakeoverCase(ResumeCase):
+    def takeover_approval(self, **changes):
+        status = dict(line.split(": ", 1) for line in self.ok("controller-status").splitlines() if ": " in line)
+        return self.operator_approval("controller-takeover", **{
+            "replaces": json.loads(status["replaces"]), "checkout": str(self.root), "old_session_stopped": True,
+            **changes})
+
+    def take_over(self):
+        """As 900 seconds ago, so that a pause it causes is older than a comment posted now."""
+        output = self.job_at(-900, "controller-takeover", self.takeover_approval())
+        os.environ["FACTORY_CONTROLLER"] = output.split("FACTORY_CONTROLLER=")[1].split()[0]
+
+    def identities(self):
+        data = json.loads((self.state / "fence" / f"i-{self.job_id}.json").read_text())
+        return sorted((item["epoch"], item["spent"]) for item in data["identities"].values())
+
+    def x_note(self):
+        return self.state / "intake" / f"x-{self.job_id}.json"
+
+    def authority_path(self):
+        return self.state / "authority" / f"a-{self.job_id}.json"
+
+
+class TakeoverResumeTests(TakeoverCase):
+    def test_a_job_paused_before_a_takeover_resumes_with_the_earlier_identities_spent(self):
+        self.to_candidate()
+        self.pause_after_the_push()
+        self.assertEqual({spent for _, spent in self.identities()}, {False})
+
+        self.take_over()
+
+        self.assertEqual({spent for _, spent in self.identities()}, {True})
+        self.post()
+        self.resume()
+        self.publish_resumed()
+        self.assertEqual((self.publication()[0], self.published()), ("confirmed", (1, 1)))
+
+    def test_changed_factory_code_resumes_through_takeover_comment_and_approval(self):
+        self.to_build()
+        code = self.root / "factory" / "bin" / "_config.py"
+        code.write_text(code.read_text() + "\n# changed\n")
+        self.refused_at(-900, "jobs hold a slot", "controller-release")
+        self.assertEqual(self.paused(), (True, "factory code changed"))  # the refused release's sweep records it
+
+        self.take_over()
+
+        self.assertEqual(self.paused(), (True, "factory code changed"))
+        self.comments(self.comment(self.COMMENT), self.comment(501))
+        result = self.job("intake", ISSUE)
+        self.assertIn("comment 501: resume candidate\n", result.stdout, result.stderr)
+        self.assertEqual(self.records(), {self.COMMENT: "ADMITTED"})  # not a duplicate
+
+        self.resume(pause_reason="factory code changed")
+
+        self.assertEqual(self.version_reasons(), ["admission", "resume"])
+        first, second = self.note(f"v-{self.job_id}.json")["entries"]
+        self.assertNotEqual(first["files"]["factory/bin/_config.py"], second["files"]["factory/bin/_config.py"])
+        self.assertEqual(self.paused(), (False, None))
+        self.set_builder()
+        self.assertEqual(self.dispatch("builder", form_reference=RESUMED).returncode, 0)
+
+    def test_a_refused_takeover_restricts_nothing(self):
+        self.to_build()
+        write_owner(self.authority_path(), "not json")
+        for label, changes in (("stale", {"replaces": "0" * 64}), ("checkout", {"checkout": "/elsewhere"})):
+            with self.subTest(label):
+                self.refused("takeover approval does not name", "controller-takeover",
+                             self.takeover_approval(**changes))
+                self.assertFalse(self.x_note().exists())
+                self.assertNotIn("abandon_only", self.record_now())
+
+    def test_a_job_unreadable_at_a_takeover_stays_open_to_abandon_only(self):
+        self.to_candidate()
+        intact = self.authority_path().read_text()
+        write_owner(self.authority_path(), "not json")
+
+        self.take_over()
+
+        note = json.loads(self.x_note().read_text())
+        self.assertEqual((note["job"], note["reason"]), (self.job_id, "nomination unreadable at takeover"))
+        self.assertEqual(self.record_now()["abandon_only"], "nomination unreadable at takeover")
+        write_owner(self.authority_path(), intact)
+        self.post()
+        path = self.jobs / self.job_id / "job.json"
+        restricted, kept = path.read_text(), self.x_note().read_text()
+        for label in ("both", "without the x-note", "without abandon_only"):
+            with self.subTest(label):
+                path.write_text(restricted)
+                write_owner(self.x_note(), kept)
+                if label == "without the x-note":
+                    self.x_note().unlink()
+                elif label == "without abandon_only":
+                    path.write_text(json.dumps({key: value for key, value in json.loads(restricted).items()
+                                                if key != "abandon_only"}))
+                refusal = "it can only be abandoned"
+                self.refused(refusal, "resume", self.job_id, self.resume_approval())
+                self.refused(refusal, "publish", self.job_id, self.publish_approval())
+                result = self.dispatch("builder")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(refusal, result.stderr)
+        self.assertEqual(self.published(), (0, 0))
+
+        self.abandon()
+
+
+class RecoveryLimitTests(ResumeCase):
+    def pause_for_changed_checks(self, number):
+        checks = self.root / "factory" / "checks.sh"
+        checks.write_text(checks.read_text() + f"\n# change {number}\n")
+        self.refused_at(-900, "effect checkpoint refused: factory code changed", "sync", self.job_id)
+
+    def test_the_fourth_attempt_after_three_counted_ones_is_refused(self):
+        self.to_spec()
+        posted = [self.comment(self.COMMENT)]
+        for number in range(1, 5):
+            self.pause_for_changed_checks(number)
+            posted.append(self.comment(500 + number))
+            self.comments(*posted)
+            approval = self.resume_approval(500 + number, pause_reason="factory code changed",
+                                            form_reference=f"form-resume-{number}")
+            if number < 4:
+                self.ok("resume", self.job_id, approval)
+            else:
+                self.refused("not resumed: recovery limit reached", "resume", self.job_id, approval)
+        self.assertEqual((self.paused(), len(self.record_now()["resumes"])), ((True, "factory code changed"), 3))
+        self.abandon()
+
+
+class InterruptedResumeTests(TakeoverCase):
+    def test_a_crash_between_the_intent_and_its_apply_leaves_only_abandon(self):
+        self.to_candidate()
+        self.pause_after_the_push()
+        self.post()
+        self.crash("before apply", "resume", self.job_id, self.resume_approval())
+        self.assertTrue((self.state / "authority" / f"t-{self.job_id}.json").exists())
+
+        for takeover in (False, True):
+            with self.subTest(takeover=takeover):
+                if takeover:
+                    self.take_over()
+                    self.assertTrue(self.x_note().exists())
+                self.refused("a transition is pending" if not takeover else "it can only be abandoned",
+                             "publish", self.job_id, self.publish_approval())
+                self.refused("a transition is pending" if not takeover else "it can only be abandoned",
+                             "resume", self.job_id, self.resume_approval())
+
+        self.abandon()
 
 
 class UnconfirmedResumeTests(ResumeCase):
