@@ -3637,6 +3637,50 @@ def flag_resume_checks():
     return unread
 
 
+def takeover_jobs(context, registry):
+    """(jobs, ids) of this checkout's unfinished marked jobs: those whose earlier attempt identities a takeover
+    can spend, and those it cannot because their nomination or attempt registry, or their record, cannot be read.
+    Reads only, but for the markers an authority keeps of itself."""
+    from _controller_claim import retired_record
+    from _effect_fence import FenceError
+    from _nomination_authority import AuthorityError
+    from _nomination_store import NominationBindingError, NominationStoreError
+
+    require(not JOBS.is_symlink(), "invalid jobs directory; inspect before recovery")
+    marked, unreadable = [], []
+    for name in sorted(path.name for path in JOBS.iterdir()) if JOBS.exists() else []:
+        if job_number(name) is None or retired_record(context.state_root, name) is not None:
+            continue  # a retired job is open to abandon only as it is
+        job = read_job_record(job_dir(name))
+        if job is None or job.get("id") != name:
+            if os.path.lexists(context.state_root / "intake" / f"j-{name}.json"):  # admitted here as a marked job
+                unreadable.append(name)
+        elif "nomination" in job and job.get("stage") not in TERMINAL:
+            try:
+                context.authority.load(job)
+                registry.attempt_counter(job)
+            except (AuthorityError, FenceError, NominationBindingError, NominationStoreError):
+                unreadable.append(name)
+            else:
+                marked.append(job)
+    return marked, unreadable
+
+
+def restrict_to_abandon(state_root, job_id):
+    """D-12: the earlier claim's attempt identities of this job are not spent, so only abandon is left, also once
+    it reads again. Recorded durably twice, in the account state and in its job.json: losing one lifts nothing."""
+    from _nominated_runner import write_intake_note
+
+    reason = "nomination unreadable at takeover"
+    write_intake_note(state_root, f"x-{job_id}.json",
+                      {"version": 1, "job": job_id, "reason": reason, "at": epoch_seconds()})
+    record = read_job_record(job_dir(job_id))
+    if record is not None and record.get("id") == job_id:
+        job = load(job_id)
+        job["abandon_only"] = reason
+        save_durable(job, "abandon only")
+
+
 def cmd_controller_takeover(approval=None, override=None):
     """D-02, D-16: move a held claim to a new session on the maintainer's approval. Nothing checks that the old
     session is stopped. Without an approval it only turns a mode-0 barrier into the marker and reports."""
@@ -3645,8 +3689,10 @@ def cmd_controller_takeover(approval=None, override=None):
     from _controller_claim import (CLAIM_DIRECTORY, TAKEOVER_RUN_NAME, ClaimError, barrier_report, bind_session,
                                    code_digest, convert_barrier, new_token, no_children, reset_claim,
                                    session_digest, session_record)
+    from _effect_fence import AttemptRegistry
     from _nominated_runner import require_state_origin
     from _nomination_authority import NominationAuthority
+    from _nomination_store import NominationStoreError
     from _recovery_gate import RecoveryGate
     from _safety_state import StateError, finish_action, read_approval, start_action, use_approval
 
@@ -3669,7 +3715,7 @@ def cmd_controller_takeover(approval=None, override=None):
         # An epoch only grows, so this holds at the transfer; a claim with no prior epoch asks no confirmation.
         require(session_record(state_root, target)["epoch"] > 0,
                 "takeover refused: nothing was ever claimed; run job controller-claim")
-        refusal, started = [], []
+        refusal, started, restricted = [], [], []
 
         def confirm(previous):
             """Runs under claim.lock on the record read there, immediately before the transfer."""
@@ -3683,18 +3729,18 @@ def cmd_controller_takeover(approval=None, override=None):
                 fields = {**allowed, "claim_override": overriding} if overriding else allowed
                 started.append(start_action(home, "controller-takeover", subject=None, at=epoch_seconds(),
                                             fields=fields))
+                for job_id in restricted:  # after the action is logged, before anything transfers
+                    restrict_to_abandon(state_root, job_id)
                 use_approval(approval)
                 if overriding:
                     use_approval(override)
-            except (Refused, StateError) as exc:
+            except (Refused, StateError, ValidationError, OSError) as exc:
                 refusal.append(str(exc))  # the claim only reports "transfer not authorized"
                 return False
             return True
 
         token = new_token()
         store = SimpleNamespace(directory=state_root / "nominations")
-        gate = RecoveryGate(state_root, target, NominationAuthority(store, None, None, None), None, epoch_seconds,
-                            attempt_limit=1)
         from contextlib import nullcontext
         from _safety_state import read_record
 
@@ -3706,7 +3752,15 @@ def cmd_controller_takeover(approval=None, override=None):
         try:
             # claim.lock is not taken here: the claim reports "contended" while any command holds it (D-02).
             with connected as context, no_children(state_root):
-                result = gate.take_over_or_release(session_digest(token), [],
+                registry, marked = None, []
+                if context is not None:
+                    registry = AttemptRegistry(state_root, genesis_id=context.store.verified_genesis_id(),
+                                               claim_binding=context.store.verify_claim_binding)
+                    marked, unreadable = takeover_jobs(context, registry)
+                    restricted.extend(unreadable)
+                gate = RecoveryGate(state_root, target, NominationAuthority(store, None, None, None), registry,
+                                    epoch_seconds, attempt_limit=1)
+                result = gate.take_over_or_release(session_digest(token), marked,
                                                    state_root / CLAIM_DIRECTORY / TAKEOVER_RUN_NAME,
                                                    confirm=confirm)
                 if not result["established"]:
@@ -3720,6 +3774,8 @@ def cmd_controller_takeover(approval=None, override=None):
                         sweep_marked(REPO, context)
                     except (Refused, ValidationError, OSError):
                         print("job: warning: the sweep did not finish; the next command sweeps", file=sys.stderr)
+        except NominationStoreError as exc:
+            raise Refused(f"nomination state refused: {exc}; inspect before recovery") from None
         except ClaimError as error:
             if error.category != "contended":
                 raise

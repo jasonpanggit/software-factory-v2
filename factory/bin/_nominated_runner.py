@@ -285,6 +285,7 @@ class _ControllerLease:
             raise ControllerRefused("job is abandoned")
         if not abandon:
             self._require_not_retired(job)
+            self._require_not_restricted(job)
         if role == "builder" and "resume_check" in job:
             raise ControllerRefused("builder is refused while the job has an open resume check")
         if self.verify_origin and not abandon and "worktree" in job:
@@ -320,6 +321,12 @@ class _ControllerLease:
             raise ControllerRefused(unreadable) from None
         if command in COMMENT_CHECKED_COMMANDS:
             _check_comment(context, job)
+
+    def _require_not_restricted(self, job):
+        """A job that could not be read at a takeover kept the earlier claim's attempt identities unspent, so only
+        abandon is left, also once it reads again. Either record of that is enough."""
+        if "abandon_only" in job or os.path.lexists(self.state_root / "intake" / f"x-{job.get('id')}.json"):
+            raise ControllerRefused("job could not be read at a takeover; it can only be abandoned")
 
     def _require_not_retired(self, job):
         """An interrupted abandon has retired the job before its record says so; only abandon goes on."""
