@@ -58,6 +58,30 @@ def fail(text="gh: Not Found (HTTP 404)"):
 if args[:2] == ["issue", "list"]:
     print("[]")
     sys.exit(0)
+# A case with "prs" in the state can also view, ready and merge a listed pull request (plan 12-07). "fail_ready"
+# makes `pr ready` fail and "on_ready" replaces keys of the state once it was ready. A required check is listed for
+# the head when the state has "check", its conclusion.
+if state.get("prs") and args[:2] in (["pr", "view"], ["pr", "ready"], ["pr", "merge"]):
+    [pr] = [item for item in state["prs"] if str(item["number"]) == args[2]]
+    if args[1] == "view":
+        print(json.dumps({name: pr.get(name, "OPEN") for name in args[args.index("--json") + 1].split(",")}))
+    elif args[1] == "ready":
+        if state.get("fail_ready"):
+            sys.exit(1)
+        pr["isDraft"] = False
+        state.update(state.pop("on_ready", {}))
+    elif args[args.index("--match-head-commit") + 1] != pr["headRefOid"] or pr["isDraft"]:
+        sys.exit(1)
+    else:
+        pr["state"] = "MERGED"
+    path.write_text(json.dumps(state))
+    sys.exit(0)
+if "check" in state and args[:5] == ["api", "--hostname", "github.com", "--paginate", "--slurp"]:
+    head = args[5].split("/commits/")[1].split("/")[0]
+    print(json.dumps([{"total_count": 1, "check_runs": [
+        {"name": "factory-required-check", "app": {"id": 15368}, "head_sha": head, "status": "completed",
+         "conclusion": state["check"]}]}]))
+    sys.exit(0)
 if args == ["pr", "view", "1", "--json", "state"]:  # the one pull request `finish` records
     print(json.dumps({"state": "MERGED"}))
     sys.exit(0)
@@ -144,11 +168,12 @@ for mutation in list(state["mutations"]):
 # A `copilot` for launch cases: it answers the ACP model probe and runs a role, writing the role's output and the
 # session events `dispatch` verifies. It answers the offline inventory run (prompt "Reply OK.") by posting the tool
 # list of `copilot.json` "tools" to the given provider: None posts nothing and "hang" does not return in time.
-# For a builder, "report" is its build.md and "files" are written into its worktree (None deletes one).
+# For a builder, "report" is its build.md and "files" are written into its worktree (None deletes one). "review"
+# and "decision" are what the code reviewer and the approver write; "{head}" is the worktree's head.
 # `copilot.json` may hold one action for the next "inventory", "probe" or "role": replace keys of the fake GitHub
 # state, append to a file, or kill the dispatch that started it.
 FAKE_COPILOT = r"""#!@PYTHON@
-import json, os, re, signal, sys, time, urllib.error, urllib.request
+import json, os, re, signal, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 HERE = Path(@TOOLS@)
 args = sys.argv[1:]
@@ -221,7 +246,19 @@ if role == "builder":
         else:
             (worktree / name).write_text(content)
     report = plan.get("report", report)
-(folder / {"spec-writer": "spec.md", "builder": "build.md"}[role]).write_text(report)
+name = {"spec-writer": "spec.md", "builder": "build.md", "reviewer-code": "review-code.md",
+        "approver": "decision.md"}[role]
+if role in ("reviewer-code", "approver"):
+    worktree = Path(re.search(r"Worktree: (.+?)\. Branch:", prompt)[1])
+    head = subprocess.run(["git", "-C", str(worktree), "rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+    if role == "reviewer-code":
+        folder = folder / ("round-" + re.search(r"Round: ([0-9]+)\.", prompt)[1])
+        report = plan.get("review", "VERDICT: PASS\nCOMMIT: {head}\n\nNo findings.\n")
+    else:
+        report = plan.get("decision", "APPROVE\nCOMMIT: {head}\n\n## Why\nIt does what the issue asks.\n")
+    report = report.replace("{head}", head)
+(folder / name).write_text(report)
 act("role")
 """
 
