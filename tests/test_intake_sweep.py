@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import unittest
 from types import SimpleNamespace
 
@@ -299,6 +300,19 @@ class VersionRecordTests(SweepCase):
               for path in (self.root / ".github" / "agents").glob("factory-nominated-*.agent.md")),
             "factory/checks.sh", self.SKILL})
         self.assertIn("factory/config.json", files)
+        self.assertTrue(self.matches())
+
+    def test_a_directory_beside_the_modules_is_a_mismatch_and_is_never_recorded(self):
+        # A package would be imported instead of the module of the same name.
+        package = self.root / "factory" / "bin" / "_effect_checkpoint"
+        package.mkdir()
+        (package / "__init__.py").write_text("")
+        self.assertFalse(self.matches())
+        with self.assertRaises(ValidationError):
+            _nominated_runner.record_versions(self.root, self.state, self.job_id, "resume")
+        self.assertEqual(len(self.note(f"v-{self.job_id}.json")["entries"]), 1)
+        shutil.rmtree(package)
+        (self.root / "factory" / "bin" / "__pycache__").mkdir(exist_ok=True)
         self.assertTrue(self.matches())
 
     def test_each_changed_enforcing_file_is_a_mismatch(self):

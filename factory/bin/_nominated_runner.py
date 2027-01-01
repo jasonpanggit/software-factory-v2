@@ -674,16 +674,20 @@ def pause_label(reason, cause=None):
 def _enforcing_files(root):
     """Relative path -> sha256 of every file that enforces a marked job's rules: the files directly in
     factory/bin, the checks, the nominated profiles, the factory skill and the config without its model ids.
+    A directory in factory/bin, which an import would prefer to a module of its name, is listed as such.
     A symlink or a file that cannot be read refuses. The interpreter, git, gh, copilot and modules already
     imported are not covered."""
     root = Path(root)
     config = root / "factory" / "config.json"
     try:
-        paths = [path for path in (root / "factory" / "bin").iterdir()  # a dot name is never imported or run
-                 if not path.name.startswith(".") and not stat.S_ISDIR(os.lstat(path).st_mode)]
+        paths, directories = [], []
+        for path in (root / "factory" / "bin").iterdir():
+            if path.name.startswith(".") or path.name == "__pycache__":  # a dot name is never imported or run
+                continue
+            (directories if stat.S_ISDIR(os.lstat(path).st_mode) else paths).append(path)
         paths += (root / ".github" / "agents").glob("factory-nominated-*.agent.md")
         paths += [root / "factory" / "checks.sh", root / ".github" / "skills" / "factory" / "SKILL.md", config]
-        files = {}
+        files = {f"{path.relative_to(root).as_posix()}/": "directory" for path in directories}
         for path in paths:
             with open_directory(path.parent) as directory:
                 content = read_regular(directory, path.name, MAX_RUN_BYTES)
@@ -716,6 +720,8 @@ def record_versions(root, state_root, job_id, reason):
     (D-12: earlier records stay). The git HEAD is information only."""
     require(reason in ("admission", "resume"), "unknown version record reason")
     entries, files = _version_entries(state_root, job_id), _enforcing_files(root)
+    require("directory" not in files.values(),
+            "factory/bin holds a directory, which could replace an enforcing module; remove it")
     try:
         head = text(git(root, "rev-parse", "HEAD"))
     except (OSError, ValueError, WorktreeError, ValidationError):

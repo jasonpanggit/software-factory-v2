@@ -559,8 +559,9 @@ read as accepting all of them". It is a receipt, not proof of identity.
   another checkout (after a claim override): `job abandon` frees it.
 - A finished job whose record was not settled in its own checkout can keep that
   issue blocked elsewhere until an admission runs there.
-- The version check does not cover the interpreter, `git`, `gh`, `copilot`,
-  imported modules or subdirectories of `factory/bin`. Changing a covered file,
+- The version check does not cover the interpreter, `git`, `gh`, `copilot` or
+  imported modules outside `factory/bin`. A directory in `factory/bin` other
+  than `__pycache__` counts as a change. Changing a covered file,
   the factory skill included, pauses every unfinished nomination job.
 - A command killed after pausing a job leaves no pause time; the next command
   notes it, and a comment posted before then is used up.
