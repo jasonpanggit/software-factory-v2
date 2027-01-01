@@ -13,6 +13,8 @@ from _proof import evidence_digest  # after the fixtures, which put factory/bin 
 from test_intake_finish import FORM, FinishCase
 
 SECOND_FORM = "form-merge-1"
+READ_BACK_BLOCKED = ("12-07 stopped: refusing record-verified-merge for a marked job, as the plan says, breaks the "
+                     "existing tests/test_nomination_tracer.py; the orchestrator or maintainer has to decide")
 
 
 class MergeCase(FinishCase):
@@ -228,6 +230,127 @@ class RecheckTests(MergeCase):
         self.refused("effect checkpoint refused: claim not held", "merge-nominated", self.job_id, approval)
         self.assertEqual(self.sent(), [])
         self.refused("intake is inactive", "merge-inputs", self.job_id)
+
+
+class UnattendedTests(MergeCase):
+    """auto_merge is true and the per-job form authorized the unattended ready and merge."""
+
+    AUTO_MERGE = True
+
+    def test_the_per_job_form_readies_and_merges_after_rechecks(self):
+        self.ok("merge-nominated", self.job_id, self.merge_approval())
+        self.assertNotIn("merge_forms", self.assert_merged())
+
+    def test_another_reference_without_inputs_is_refused(self):
+        for reference in (None, SECOND_FORM):
+            with self.subTest(reference=repr(reference)):
+                self.assert_refused_before_anything("does not carry the reference of the job's per-job form",
+                                                    self.merge_approval(form_reference=reference))
+
+    def test_a_comment_edited_after_ready_is_not_merged(self):
+        self.set_gh(on_ready=self.edited())
+        self.refused("effect checkpoint refused: nomination edited", "merge-nominated", self.job_id,
+                     self.merge_approval())
+        self.assertEqual((self.sent(), self.paused()), (["ready"], (True, "nomination edited")))
+
+
+class HoldCase(MergeCase):
+    def queue_another(self):
+        """A second nomination waits while this job holds the one slot."""
+        self.set_gh(issues={**self.gh_state()["issues"], "8": {"title": "Next", "body": "Another fixture."}},
+                    comments={**self.gh_state()["comments"], "8": [self.comment(800)]})
+        self.ok("intake", 8)
+
+    def assert_held(self, reason):
+        self.queue_another()
+        self.ok("hold", self.job_id, reason)
+        record = self.record_now()
+        self.assertEqual((record["stage"], record["hold"]["reason"], set(record["hold"])),
+                         ("approve", reason, {"reason", "at"}))
+        self.assertIs(self.offer()["slot_free"], False)
+        self.assertEqual(self.records()[800], "QUEUED")
+        self.assertEqual(self.sent(), [])
+
+
+class HoldTests(HoldCase):
+    def test_a_job_waiting_for_the_merge_decision_keeps_its_slot_and_can_still_merge(self):
+        self.assert_held("merge-decision")
+
+        self.ok("merge-nominated", self.job_id, self.second_approval())
+
+        self.assert_merged()
+        self.assertIs(self.offer()["slot_free"], True)
+
+    def test_a_hold_needs_the_matching_decision_and_a_known_reason(self):
+        self.assert_refused_before_anything_by_hold("decision.md starts with 'APPROVE', not ESCALATE", "escalated")
+        self.assert_refused_before_anything_by_hold("merge-decision or escalated", "later")
+
+    def assert_refused_before_anything_by_hold(self, text, reason):
+        before = self.nothing_happens()
+        self.refused(text, "hold", self.job_id, reason)
+        self.assertEqual(self.nothing_happens(), before)
+
+    def test_a_pull_request_merged_by_hand_is_not_recorded_as_a_factory_merge(self):
+        approval = self.second_approval()
+        self.set_gh(prs=[{**self.gh_state()["prs"][0], "state": "MERGED", "isDraft": False}])
+        record = self.record_now()
+        receipt = self.approval_file("receipt", {
+            "repository": REPOSITORY, "job": self.job_id, "pr": 1, "head": record["candidate"]["head"],
+            "base": "main", "base_sha": record["candidate"]["base"], "branch": record["branch"],
+            "intent": "a" * 64, "method": "merge", "state": "MERGED", "on_base": True,
+            "parents": [record["candidate"]["base"], record["candidate"]["head"]],
+            "request_attribution": "unknown", "commit": "e" * 40})
+        self.assert_refused_before_anything("only merge-nominated records a merge of a nomination job", "merged",
+                                            command="advance")
+        self.assert_refused_before_anything("merge read-back does not match the started job", receipt,
+                                            command="record-verified-merge")
+        self.assert_refused_before_anything("nominated PR head, branch or base changed", approval)
+
+        self.ok("abandon", self.job_id,
+                self.operator_approval("abandon", job=self.job_id, issue=ISSUE, processes_stopped=True))
+
+        record = self.record_now()
+        self.assertEqual((record["stage"], record["candidate"].get("merge"), self.sent()), ("abandoned", None, []))
+
+    def test_controller_check_takes_no_role_for_a_nomination_job(self):
+        for role in ("reviewer-code", "approver", "github-write"):
+            with self.subTest(role):
+                self.refused("takes no role for a nomination job", "controller-check", self.job_id, role)
+        self.assertEqual(self.ok("controller-check"), "controller check: ok\n")
+
+    @unittest.skip(READ_BACK_BLOCKED)
+    def test_a_started_merge_is_not_recorded_by_read_back(self):
+        path = self.jobs / self.job_id / "job.json"
+        record = self.record_now()
+        record["candidate"].update(merge="started", merge_intent="a" * 64)
+        path.write_text(json.dumps(record))
+        receipt = self.approval_file("receipt", {
+            "repository": REPOSITORY, "job": self.job_id, "pr": 1, "head": record["candidate"]["head"],
+            "base": "main", "base_sha": record["candidate"]["base"], "branch": record["branch"],
+            "intent": "a" * 64, "method": "merge", "state": "MERGED", "on_base": True,
+            "parents": [record["candidate"]["base"], record["candidate"]["head"]],
+            "request_attribution": "unknown", "commit": "e" * 40})
+        self.assert_refused_before_anything("attribution unknown", receipt, command="record-verified-merge")
+
+
+class EscalatedTests(HoldCase):
+    DECISION = "ESCALATE\n\n## Why\nA person has to look at this.\n"
+
+    def test_an_escalated_decision_never_merges(self):
+        for label, approval in (("per-job form", self.merge_approval()),
+                                ("second form", self.second_approval())):
+            with self.subTest(label):
+                self.assert_refused_before_anything("technical approval is missing or stale", approval)
+
+    def test_an_escalated_job_stays_in_approve(self):
+        self.assert_refused_before_anything("a nomination job stays held in approve", "needs-human",
+                                            command="advance")
+
+    def test_an_escalated_job_is_held_and_keeps_its_slot(self):
+        self.assert_held("escalated")
+        before = self.nothing_happens()
+        self.refused("decision.md starts with 'ESCALATE', not APPROVE", "hold", self.job_id, "merge-decision")
+        self.assertEqual(self.nothing_happens(), before)
 
 
 if __name__ == "__main__":
