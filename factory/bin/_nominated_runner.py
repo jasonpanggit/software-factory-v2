@@ -1840,9 +1840,9 @@ def _run_action(path, root, run, approval, operation_executor, read_context, obs
     require(isinstance(pending, dict), "no action is pending")
     expected = next_operation(root, run)
     require(pending["operation"] == expected, "pending action no longer matches the cursor")
-    if not expected.startswith("verify-"):  # those only record work already done
-        from _safety_state import activation_state
+    from _safety_state import activation_state
 
+    if not expected.startswith("verify-"):  # those only record work already done
         # D-15: also grants bound before activation. The preflight probes a model, so nothing else comes first.
         # A partial or unreadable state is refused by the lease's `confirm` below, as a recorded step and also
         # before the executor.
@@ -1850,6 +1850,8 @@ def _run_action(path, root, run, approval, operation_executor, read_context, obs
     # The command is reentrant; entering again refuses a pause, another checkout or changed code before `begin`.
     with controller_run_lease(root, run.get("repository"), os.environ,
                               verifying=expected.startswith("verify-")) as lease:
+        if not expected.startswith("verify-"):  # again, now that the lease holds the state lock
+            require(activation_state() != "active", "grant runner is disabled after activation")
         _perform_action(lease, path, root, run, approval, operation_executor, read_context, observer, report_error,
                         grant=grant, granted=granted)
 

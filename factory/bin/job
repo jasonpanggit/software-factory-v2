@@ -1458,7 +1458,7 @@ def cmd_activate(approval_path):
     """D-15: the one account-wide switch to connected intake, on its own approval that names the allowlist. It
     runs no controller command, which would refuse the partial state an interrupted activation leaves; it
     takes the exclusive state lock instead, which every checked command and long run holds shared."""
-    from _controller_claim import ClaimError, session_digest, session_record
+    from _controller_claim import ClaimError, claim_recorded, session_digest, session_record
     from _nominated_comment import allowlisted
     from _nominated_runner import activate_intake  # Phase 8 imports stay inside functions
     from _nomination_store import NominationStoreError
@@ -1466,7 +1466,7 @@ def cmd_activate(approval_path):
                                start_action, state_directory, use_approval)
     from _state_genesis import GenesisError, verify
 
-    token = os.environ.pop("FACTORY_CONTROLLER", None)
+    token = os.environ.pop("FACTORY_CONTROLLER", None) or None
     os.environ.pop("FACTORY_CONTROLLER_COMMAND", None)
     home = controller_home()
     with controller_refusals():
@@ -1480,10 +1480,13 @@ def cmd_activate(approval_path):
             except GenesisError:
                 genesis = None
             require(genesis == record["genesis_id"], "safety state refused: partial")
-            claim = session_record(state_root, target)
-            require(claim["controller_id"] is None or claim.get("released_at") is not None
-                    or token is not None and session_digest(token) == claim["controller_id"],
-                    "activate refused: another session holds the claim")
+            # No claim record means nobody holds it. After a reset it has to be so: `controller-init` refuses
+            # the partial state that only this command ends.
+            if claim_recorded(state_root):
+                claim = session_record(state_root, target)
+                require(claim["controller_id"] is None or claim.get("released_at") is not None
+                        or token is not None and session_digest(token) == claim["controller_id"],
+                        "activate refused: another session holds the claim")
             approval = read_operator_approval(approval_path, record, "activate", "allowlist")
             allowlist = approval["allowlist"]
             try:
