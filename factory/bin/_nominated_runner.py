@@ -582,11 +582,11 @@ UNRECORDED_RESUME = "a resume of this job was interrupted before it was recorded
 def resume_unrecorded(job, active):
     """Whether the job's authority runs under a comment that the job's own record does not name, neither as its
     admission nor as its last resume: a resume that ended between the authority transition and its record."""
-    resumes = job.get("resumes")
-    if not resumes:
-        return active["key"] != job["nomination"]["key"]
-    last = resumes[-1] if isinstance(resumes, list) else None
-    return not (isinstance(last, dict) and last.get("comment_id") == active["comment_id"])
+    resumes = job.get("resumes", [])
+    if not isinstance(resumes, list):
+        return True
+    named = [item["comment_id"] for item in resumes if isinstance(item, dict) and "comment_id" in item]
+    return named[-1] != active["comment_id"] if named else active["key"] != job["nomination"]["key"]
 
 
 def active_context():
