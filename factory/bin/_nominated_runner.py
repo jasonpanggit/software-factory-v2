@@ -319,6 +319,8 @@ class _ControllerLease:
             raise ControllerRefused("nomination state is not connected")
         try:
             state = context.authority.load(job)
+            if resume_unrecorded(job, state["active"]):
+                raise ControllerRefused(UNRECORDED_RESUME)
             if state["paused"]:  # named for the two causes a sweep finds; else only that it is paused
                 raise CheckpointRefused({"effect unconfirmed": "unconfirmed effect",
                                          "factory code changed": "factory code changed"}.get(
@@ -572,6 +574,19 @@ _INTAKE = None
 # Of the open `intake_context`: the category of its last refusal and whether its last allowlist read failed.
 _CAUSE = None
 _ALLOWLIST_FAILED = False
+
+
+UNRECORDED_RESUME = "a resume of this job was interrupted before it was recorded; it can only be abandoned"
+
+
+def resume_unrecorded(job, active):
+    """Whether the job's authority runs under a comment that the job's own record does not name, neither as its
+    admission nor as its last resume: a resume that ended between the authority transition and its record."""
+    resumes = job.get("resumes")
+    if not resumes:
+        return active["key"] != job["nomination"]["key"]
+    last = resumes[-1] if isinstance(resumes, list) else None
+    return not (isinstance(last, dict) and last.get("comment_id") == active["comment_id"])
 
 
 def active_context():
@@ -1203,6 +1218,8 @@ def _job_status(jobs, name, context, shared):
     known.update(comment_id=active["comment_id"], requester_id=active["author_id"], requester_login=login)
     if name in context.unreadable:
         return _status_entry("UNKNOWN", reason="the job state cannot be read", **known)
+    if resume_unrecorded(job, active):
+        return _status_entry("UNKNOWN", reason="the job can only be abandoned", **known)
     if state["paused"]:
         note = read_intake_note(context.state_root, f"p-{name}.json") or {}
         if note.get("active", active["key"]) != active["key"]:  # of an earlier pause

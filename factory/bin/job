@@ -2859,8 +2859,8 @@ def cmd_resume(job, path):
     next command continues from the last confirmed step."""
     from _controller_claim import CLAIM_DIRECTORY, TAKEOVER_RUN_NAME, shared_pause_state
     from _effect_fence import AttemptRegistry, FenceError
-    from _nominated_runner import (RECOVERY_ATTEMPTS, issue_cutoff, pause_label, read_intake_note,
-                                   record_versions, write_intake_note)
+    from _nominated_runner import (RECOVERY_ATTEMPTS, UNRECORDED_RESUME, issue_cutoff, pause_label, read_intake_note,
+                                   record_versions, resume_unrecorded, write_intake_note)
     from _nomination_authority import AuthorityError
     from _nomination_provenance import Rejected, validate_event
     from _nomination_store import NominationBindingError, NominationStoreError
@@ -2888,6 +2888,7 @@ def cmd_resume(job, path):
                 "resume needs a form reference of its own that the job never used")
         try:
             state = context.authority.load(job)
+            require(not resume_unrecorded(job, state["active"]), f"{job['id']}: {UNRECORDED_RESUME}")
             require(state["paused"], f"{job['id']} is not paused")
             cause = (read_intake_note(context.state_root, f"p-{job['id']}.json") or {}).get("cause")
             label = pause_label(state["pause_reason"], cause)
@@ -2935,17 +2936,22 @@ def cmd_resume(job, path):
             decision = gate.resume(job, event, state_root / CLAIM_DIRECTORY / TAKEOVER_RUN_NAME,
                                    creation_lock=_creation_lock, executor=points.append,
                                    read_back=github_read_back(job))
-            finish_action(home, started, at=epoch_seconds())
+            if not decision.allowed:
+                finish_action(home, started, at=epoch_seconds())  # nothing was changed
             require(decision.allowed, f"{job['id']}: not resumed: {decision.blocker}")
+            # The record of the resume is durable before the action is marked done. Until it is, the authority
+            # names a comment the job does not, and only abandon is left (resume_unrecorded).
+            job.setdefault("resumes", []).append({
+                "comment_id": comment_id, "comment_url": url,
+                "login": context.source.logins.get(nomination.author_id), "form_reference": reference,
+                "merge_authorized": approval["merge_authorized"], "at": now()})
+            save_durable(job, "resume")
+            finish_action(home, started, at=epoch_seconds())
             (context.state_root / "intake" / f"p-{job['id']}.json").unlink(missing_ok=True)
             # In this command, or the exit sweep pauses the job again for changed code (D-12).
             record_versions(REPO, context.state_root, job["id"], "resume")
         except (AuthorityError, FenceError, GateError, NominationBindingError, NominationStoreError) as exc:
             raise Refused(f"resume refused: {exc}; inspect before recovery") from None
-    job.setdefault("resumes", []).append({
-        "comment_id": comment_id, "comment_url": url, "login": context.source.logins.get(nomination.author_id),
-        "form_reference": reference, "merge_authorized": approval["merge_authorized"], "at": now()})
-    save_durable(job, "resume")
     where = f"; the ledger continues at {points[0]}" if points else ""
     print(f"{job['id']}: resumed under comment {comment_id}{where}")
 

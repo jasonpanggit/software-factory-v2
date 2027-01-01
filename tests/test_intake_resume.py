@@ -12,6 +12,7 @@ import sys
 import unittest
 
 from intake_fixtures import AT, ISSUE, LOGIN, REPOSITORY, timestamp, write_owner
+from _safety_state import unfinished_actions
 from test_intake_finish import FinishCase
 from test_intake_merge import MergeCase
 
@@ -52,7 +53,16 @@ def gh(*args):
     return out
 
 
-_effect_checkpoint.effect_checkpoint, values["gh"] = checkpoint, gh
+real_save = values["save_durable"]
+
+
+def save_durable(job, operation):
+    if point == "before resume record" and operation == "resume":
+        os._exit(9)
+    return real_save(job, operation)
+
+
+_effect_checkpoint.effect_checkpoint, values["gh"], values["save_durable"] = checkpoint, gh, save_durable
 if point == "before apply":  # between the resume's transition intent and its apply
     import _nomination_authority
 
@@ -741,6 +751,28 @@ class InterruptedResumeTests(TakeoverCase):
                              "publish", self.job_id, self.publish_approval())
                 self.refused("a transition is pending" if not takeover else "it can only be abandoned",
                              "resume", self.job_id, self.resume_approval())
+
+        self.abandon()
+
+
+    def test_a_crash_before_the_resume_is_recorded_leaves_only_abandon(self):
+        self.to_candidate()
+        self.pause_after_the_push()
+        self.post()
+        self.crash("before resume record", "resume", self.job_id, self.resume_approval())
+        self.assertNotIn("resumes", self.record_now())
+        self.assertEqual(self.paused(), (False, None))  # the new authority is already active
+        [unfinished] = unfinished_actions(str(self.home))  # and the resume was not marked done
+        self.assertEqual((unfinished["action"], unfinished["subject"]), ("resume", self.job_id))
+
+        interrupted = "a resume of this job was interrupted before it was recorded; it can only be abandoned"
+        for args in (("publish", self.job_id, self.publish_approval(form_reference=RESUMED)),
+                     ("sync", self.job_id), ("resume", self.job_id, self.resume_approval())):
+            with self.subTest(command=args[0]):
+                self.refused(interrupted, *args)
+        self.assertEqual(self.published(), (1, 0))
+        [entry] = json.loads((self.jobs / "intake-status.json").read_text())["entries"]
+        self.assertEqual((entry["state"], entry["reason"]), ("UNKNOWN", "the job can only be abandoned"))
 
         self.abandon()
 
