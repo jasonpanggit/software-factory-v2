@@ -757,6 +757,31 @@ def write_once(job, before, transition, kind, target, value, argv=None, cwd=None
     save_confirmation(before)
 
 
+def cmd_reconcile_marked(job):
+    """INTAKE-07: read back the started and unknown effects of a marked job, then save what the ledger confirmed.
+    Nothing is sent, the pause stays, and absence is never proof. Refused while anything stays unknown."""
+    from _effect_fence import FenceError
+    from _nominated_runner import reconcile_marked
+
+    context = require_intake()
+    try:
+        reconcile_marked(context, job, github_read_back(job), epoch_seconds)
+    except FenceError as exc:
+        raise Refused(f"reconcile refused: {exc}; inspect before recovery") from None
+    align_candidate(job)
+    remaining = unknown_ledger_effects(context, job)
+    require(not remaining, f"{job['id']}: still UNKNOWN, nothing was sent: "
+                           f"{', '.join(item.get('effect', 'authority unreadable') for item in remaining)}; "
+                           "reconcile again later, or approved `job abandon` is the way out")
+    operation = unconfirmed_operation(job)
+    if operation == "merge" and ledger_states(job).get("merge") == "confirmed":
+        print(f"{job['id']}: the ledger shows the merge confirmed; run job merge-nominated again to record it")
+        return
+    require(not operation, f"{job['id']}: {operation} outcome stays unconfirmed, nothing was sent; approved "
+                           "`job abandon` is the way out")
+    print(f"{job['id']}: reconciled; nothing was sent")
+
+
 def cmd_reconcile(job):
     """D-08, D-09: read back every intended write of an ordinary job in recorded order, then record a passed
     builder check of a flagged job. Nothing is ever sent and the job does not advance. Runs inside a controller
@@ -2652,39 +2677,58 @@ def view_pr(job, repository):
                    "state,headRefOid,headRefName,baseRefName,isCrossRepository,isDraft")
 
 
-def align_candidate(job):
-    """Marked only: save what the effect ledger already confirmed where the save after it was lost, so that the
-    command continues instead of sending again (the ledger is the evidence, job.json a copy). It reads GitHub and
-    never sends. Without an intake context there is no ledger to read and nothing changes."""
-    from _nominated_runner import active_context, candidate_effects, recorded_pr_open
-    from _nomination_authority import CONFIRMED, AuthorityError
+def ledger_states(job):
+    """Effect class -> ledger state of the current candidate's effects of a marked job. {} without an intake
+    context or a candidate. A ledger that cannot be read refuses."""
+    from _nominated_runner import active_context, candidate_effects
+    from _nomination_authority import AuthorityError
     from _nomination_store import NominationBindingError, NominationStoreError
 
-    context, candidate = active_context(), job.get("candidate") or {}
-    publication, merge = candidate.get("publication"), candidate.get("merge")
-    unsaved = publication in ("push-started", "pr-started")
-    if context is None or not unsaved and merge != "ready-started":
-        return
+    context = active_context()
+    if context is None or not job.get("candidate"):
+        return {}
     try:
         ledger = context.authority.load(job)["ledger"]
     except (AuthorityError, NominationBindingError, NominationStoreError):
         raise Refused("the effect ledger of the job cannot be read; nothing was changed") from None
-    repository = origin_repository(job)
-    states = {kind: ledger.get(name)
-              for name, kind in candidate_effects(job, repository, BASE, CONFIG["merge_method"]).items()}
+    effects = candidate_effects(job, origin_repository(job), BASE, CONFIG["merge_method"])
+    return {kind: ledger.get(name) for name, kind in effects.items()}
+
+
+def align_candidate(job):
+    """Marked only: save what the effect ledger already confirmed where the save after it was lost, so that the
+    command continues instead of sending again (the ledger is the evidence, job.json a copy). It reads GitHub and
+    never sends. Without an intake context there is no ledger to read and nothing changes."""
+    from _nominated_runner import recorded_pr_open
+
+    candidate = job.get("candidate") or {}
+    publication, merge = candidate.get("publication"), candidate.get("merge")
+    unsaved = publication in ("push-started", "pr-started")
+    if not unsaved and merge != "ready-started":
+        return
+    states = ledger_states(job)
+    if not states:
+        return
     before = dict(candidate)
-    if publication == "push-started" and states.get("push") == CONFIRMED:
+    if publication == "push-started" and states.get("push") == "confirmed":
         candidate["push_confirmed"] = True
     # A later round has no pull request to create: its confirmed push is what the recorded one shows.
-    created = states.get("pr_create") == CONFIRMED or (
-        candidate.get("previous_head") and states.get("push") == CONFIRMED)
-    if unsaved and created and job.get("pr") and recorded_pr_open(job, view_pr(job, repository), BASE):
+    created = states.get("pr_create") == "confirmed" or (
+        candidate.get("previous_head") and states.get("push") == "confirmed")
+    if unsaved and created and job.get("pr") and recorded_pr_open(job, view_pr(job, origin_repository(job)), BASE):
         candidate["publication"] = "confirmed"
     # Each request is sent only after its entry is started, so no merge entry means no merge was sent.
-    if merge == "ready-started" and states.get("merge") is None and states.get("pr_ready") in (None, CONFIRMED):
+    if merge == "ready-started" and states.get("merge") is None and states.get("pr_ready") in (None, "confirmed"):
         del candidate["merge"]
     if candidate != before:
         save_durable(job, "ledger alignment")
+
+
+def merge_not_sent(job):
+    """Marked only: a refused check before ready or merge sent nothing, so no started merge value stays."""
+    if "nomination" in job:
+        job["candidate"].pop("merge", None)
+        save_durable(job, "merge not sent")
 
 
 def github_read_back(job):
@@ -2878,10 +2922,7 @@ def cmd_publish(job, approval_path):
     push_digest = bind_digest("push", job["id"], {"head": candidate["head"], "branch": job["branch"],
                                                    "repository": repository})
     if pushed:  # only the ledger's own confirmation counts
-        from _effect_checkpoint import effect_name
-
-        ledger = require_intake().authority.load(job)["ledger"]
-        require(ledger.get(effect_name("push", push_digest)) == "confirmed",
+        require(ledger_states(job).get("push") == "confirmed",
                 "the effect ledger does not show the push of this head confirmed; inspect before recovery")
     else:
         effect_checkpoint(job, "push", push_digest, "before")
@@ -2990,10 +3031,23 @@ def cmd_hold(job, reason):
 
 
 def cmd_merge_nominated(job, approval_path):
-    from _effect_checkpoint import bind_digest, effect_checkpoint  # per-effect checkpoint (DR-04)
+    # per-effect checkpoint (DR-04)
+    from _effect_checkpoint import CheckpointRefused, bind_digest, effect_checkpoint
     require(job.get("pipeline") == "nominated" and job["stage"] == "approve",
             "nominated merge requires a job in the approval stage")
+    if "nomination" in job:
+        align_candidate(job)
     candidate = job.get("candidate") or {}
+    # Only the command's own confirmation writes that entry: the merge happened here and only the save was lost.
+    # Nothing is sent, so no form is asked again.
+    if "nomination" in job and candidate.get("merge") == "started" and ledger_states(job).get("merge") == "confirmed":
+        candidate["merge"] = "confirmed"
+        job["stage"] = "merged"
+        job["ended"] = now()
+        job.pop("hold", None)
+        save_confirmation(job)
+        print(f"{job['id']}: merged PR #{job['pr']}")
+        return
     require(candidate.get("publication") == "confirmed" and not candidate.get("merge"),
             "merge has already started or publication is unconfirmed; inspect before recovery")
     try:
@@ -3045,14 +3099,22 @@ def cmd_merge_nominated(job, approval_path):
     if pr["isDraft"]:
         ready_digest = bind_digest("pr_ready", job["id"], {"pr": job["pr"], "head": candidate["head"],
                                                             "repository": repository})
-        effect_checkpoint(job, "pr_ready", ready_digest, "before")
+        try:
+            effect_checkpoint(job, "pr_ready", ready_digest, "before")
+        except CheckpointRefused:
+            merge_not_sent(job)
+            raise
         gh("pr", "ready", str(job["pr"]), "--repo", repository)
         effect_checkpoint(job, "pr_ready", ready_digest, "confirm")
     verify_previous_retry(job)
     check_nominated_remote(job)
     merge_digest = bind_digest("merge", job["id"], {"pr": job["pr"], "head": candidate["head"],
                                                      "repository": repository, "method": CONFIG["merge_method"]})
-    effect_checkpoint(job, "merge", merge_digest, "before")
+    try:
+        effect_checkpoint(job, "merge", merge_digest, "before")
+    except CheckpointRefused:
+        merge_not_sent(job)
+        raise
     candidate["merge"] = "started"
     if "action_id" in approval:
         candidate["merge_intent"] = evidence_digest(approval)
@@ -3532,6 +3594,11 @@ def cmd_controller_release():
             busy += [name for name in protected_capacity_subjects(REPO, jobs)  # as require_slot counts them
                      if name not in gone and name not in busy]
             require(not busy, f"release refused; jobs hold a slot: {', '.join(busy)}")
+            # A paused job in a waiting stage holds no slot, but must not cross claim epochs by release and claim:
+            # its attempt identities would then block its resume.
+            paused = [job["id"] for job in live
+                      if job["stage"] not in TERMINAL and "nomination" in job and paused_marked_job(job)]
+            require(not paused, f"release refused; paused nomination jobs: {', '.join(paused)}")
             pending = [target["job"] for target in holds(JOBS, {job["id"]: job for job in jobs})]
             require(not pending, f"release refused; intake is pending: {', '.join(pending)}")
             unsettled = [job["id"] for job in live
@@ -4053,9 +4120,33 @@ def unsettled_for_clear(state_root, record):
                 found.append(f"{name} (not found here)")
         elif job.get("stage") != "abandoned" and (
                 unconfirmed_write(job) or unconfirmed_operation(job) or "resume_check" in job
-                and not (isinstance(job["resume_check"], dict) and job["resume_check"].get("passed") is True)):
+                and not (isinstance(job["resume_check"], dict) and job["resume_check"].get("passed") is True)
+                or "nomination" in job and open_marked_effects(job)):
             found.append(name)
     return found
+
+
+def open_marked_effects(job):
+    """Whether a marked job's ledger still holds a started or unknown effect; what cannot be read counts."""
+    from _nominated_runner import active_context
+
+    context = active_context()
+    return context is not None and bool(unknown_ledger_effects(context, job))
+
+
+def paused_marked_job(job):
+    """Whether a marked job's authority is paused; what cannot be read counts."""
+    from _nominated_runner import active_context
+    from _nomination_authority import AuthorityError
+    from _nomination_store import NominationBindingError, NominationStoreError
+
+    context = active_context()
+    if context is None:
+        return False
+    try:
+        return context.authority.load(job)["paused"]
+    except (AuthorityError, NominationBindingError, NominationStoreError):
+        return True
 
 
 def main(argv):
@@ -4195,7 +4286,10 @@ def main(argv):
             job = resolve(args[0])
             require_unprotected_effect(REPO, job_id=job["id"], issue=job["issue"])
             lease.require_job(job, command=cmd)
-            cmd_reconcile(job)
+            if "nomination" in job and lease.record["version"] == 2:  # activated: its ledger is read back
+                cmd_reconcile_marked(job)
+            else:
+                cmd_reconcile(job)
         elif cmd == "clear-pause" and len(args) == 1:
             cmd_clear_pause(args[0])
         elif cmd == "abandon" and len(args) == 2:

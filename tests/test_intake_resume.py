@@ -66,6 +66,7 @@ class Resuming:
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(text, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
+        return result.stderr
 
     def to_candidate(self):
         self.to_build()
@@ -303,6 +304,7 @@ class LostSaveTests(ResumeCase):
         self.ok("candidate", self.job_id)
         self.crash("confirmed push", "publish", self.job_id, self.publish_approval())
         self.assertEqual(self.publication()[0], "push-started")
+        self.set_gh(prs=[{**self.gh_state()["prs"][0], "headRefOid": self.head()}])  # the fake head does not move
 
         self.reconcile()
 
@@ -444,7 +446,7 @@ class MergeResumeTests(Resuming, MergeCase):
         self.crash("before pr merge", "merge-nominated", self.job_id, self.merge_approval())
         self.set_gh(prs=[{**self.gh_state()["prs"][0], "state": "MERGED"}])
 
-        error = self.refused("merge outcome stays unconfirmed", "reconcile", self.job_id)
+        error = self.refused_at(-900, "still UNKNOWN, nothing was sent: merge-", "reconcile", self.job_id)
 
         self.assertIn("attribution unknown", error)
         observed = self.record_now()["merge_observed"]
@@ -499,6 +501,8 @@ class OperatorExitTests(ResumeCase):
                      self.operator_approval("clear-pause", generation=generation))
 
         self.abandon()
+        self.ok("abandon", "002-ordinary",
+                self.operator_approval("abandon", job="002-ordinary", issue=8, processes_stopped=True))
         self.ok("clear-pause", self.operator_approval("clear-pause", generation=generation))
 
     def test_release_refuses_while_a_marked_job_that_holds_no_slot_is_paused(self):

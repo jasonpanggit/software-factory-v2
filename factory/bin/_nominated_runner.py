@@ -969,6 +969,22 @@ def marked_read_back(job, effects, base, *, origin_head, view_pr, merge_seen):
     return read_back
 
 
+def reconcile_marked(context, job, read_back, clock):
+    """Read back every started or unknown entry of a marked job's ledger and record the outcome. A launch has no
+    read-back and is left alone."""
+    from _effect_fence import reconcile
+    from _nomination_authority import STARTED, UNKNOWN, AuthorityError
+    from _nomination_store import NominationBindingError, NominationStoreError
+
+    try:
+        ledger = context.authority.load(job)["ledger"]
+    except (AuthorityError, NominationBindingError, NominationStoreError):
+        raise ValidationError("the effect ledger of the job cannot be read") from None
+    for name, status in sorted(ledger.items()):
+        if status in (STARTED, UNKNOWN) and not name.startswith("launch-"):
+            reconcile(context.authority, job, name, read_back, clock=clock)
+
+
 @contextmanager
 def intake_context(root, lease, claim=True):
     """Connect the Phase 8 store and the per-effect checkpoint to one checked command of an activated account.

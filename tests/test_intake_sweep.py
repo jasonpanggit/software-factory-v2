@@ -419,7 +419,8 @@ class ChokePointTests(SweepCase):
 
     def test_reconcile_runner_inputs_and_abandon_stay_open_on_a_paused_job(self):
         self.pause_in_process()
-        self.refused("reconcile is for ordinary jobs", "reconcile", self.job_id)
+        self.assertIn("reconciled; nothing was sent", self.ok("reconcile", self.job_id))  # 12-08: read back only
+        self.assertEqual(self.paused(), (True, "nomination edited"))
         self.refused("cannot validate runner check inputs", "runner-inputs", self.job_id)
         self.ok("abandon", self.job_id,
                 self.operator_approval("abandon", job=self.job_id, issue=ISSUE, processes_stopped=True))
