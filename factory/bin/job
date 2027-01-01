@@ -2632,6 +2632,17 @@ def cmd_inject_sandbox_failure(job, approval_path):
     print(f"{job['id']}: authorized sandbox failure marker recorded")
 
 
+def connected_nomination(job):
+    """Whether `publish`, `merge-nominated` and `record-verified-merge` hold this job to the connected intake's
+    rules (STATE.md, execution decision 2026-12-31 and its addition): it is marked and has a `request` block,
+    which only the connected intake writes, or an intake context is connected. A job with a `request` block and
+    no marker lost it and is refused. Ask only for a job with either key. Reads only."""
+    require("nomination" in job, "the job has a request block and no nomination marker; nothing was done")
+    from _nominated_runner import active_context
+
+    return "request" in job or active_context() is not None
+
+
 def cmd_publish(job, approval_path):
     from _effect_checkpoint import bind_digest, effect_checkpoint  # per-effect checkpoint (DR-04)
     require(job.get("pipeline") == "nominated" and job["stage"] == "build",
@@ -2652,11 +2663,12 @@ def cmd_publish(job, approval_path):
             and isinstance(approval.get("repository"), str)
             and isinstance(approval.get("operator"), str),
             "publication approval does not match this candidate")
-    if "nomination" in job:  # D-03: before anything is written or sent
-        from _nominated_runner import active_context, require_form
+    # D-03: before anything is written or sent. A marked job without a request block on an account with no
+    # intake context keeps the old behaviour: the push checkpoint below refuses it, before any effect.
+    if ("nomination" in job or "request" in job) and connected_nomination(job):
+        from _nominated_runner import require_form
 
-        if active_context() is not None:  # without one the push checkpoint below refuses, before any effect
-            require_form(job, approval)
+        require_form(job, approval)
     repository = origin_repository(job)
     require(approval["repository"].lower() == repository.lower(),
             "publication approval does not match origin")
@@ -2833,11 +2845,9 @@ def cmd_merge_nominated(job, approval_path):
     check_nominated_approver_evidence(job, candidate["head"], decision)
     verify_previous_retry(job)
     second_form = None
-    if "nomination" in job:  # D-18: decided before anything is written (check_reviews_done saves) or sent
-        from _nominated_runner import active_context
-
-        if active_context() is not None:  # without one the ready and merge checkpoints refuse
-            second_form = merge_form(job, approval)
+    # D-18: decided before anything is written (check_reviews_done saves) or sent.
+    if ("nomination" in job or "request" in job) and connected_nomination(job):
+        second_form = merge_form(job, approval)
     check_reviews_done(job)
     if second_form is not None:
         job.setdefault("merge_forms", []).append(second_form)  # saved below, before the first request
@@ -2885,6 +2895,9 @@ def cmd_merge_nominated(job, approval_path):
 
 def cmd_record_verified_merge(job, receipt_path):
     """Persist an observed GitHub outcome; never initiate a remote operation."""
+    if ("nomination" in job or "request" in job) and connected_nomination(job):  # D-18: a person may have merged
+        raise Refused("a read-back leaves the merge's attribution unknown; only merge-nominated records a merge "
+                      "of this nomination job")
     try:
         receipt = json.loads(Path(receipt_path).read_text())
     except (OSError, ValueError) as exc:

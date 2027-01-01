@@ -407,6 +407,14 @@ class IntakeCase(unittest.TestCase):
         activate(self.home, checkout=self.root, repository=REPOSITORY, repository_id=REPOSITORY_ID,
                  allowlist=self.allowlist, now=self.activated_at)
 
+    def deactivate(self):
+        """The account's activation is gone, so that no command opens an intake context."""
+        (self.home / WITNESS_NAME).unlink()
+        record = json.loads((self.home / RECORD_NAME).read_text())
+        write_owner(self.home / RECORD_NAME, signed(
+            {**{key: value for key, value in record.items() if key not in ("digest", "activated_at")},
+             "version": 1}))
+
     # ---- the fake GitHub ----------------------------------------------------
 
     def put_gh(self, state):

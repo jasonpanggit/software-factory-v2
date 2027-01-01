@@ -14,8 +14,7 @@ import time
 import unittest
 import uuid
 
-from intake_fixtures import (DROP, FAKE_COPILOT, ISSUE, LOGIN, RECORD_NAME, REPOSITORY, WITNESS_NAME, IntakeCase,
-                             LaunchCase, signed, write_owner)
+from intake_fixtures import (DROP, FAKE_COPILOT, ISSUE, LOGIN, REPOSITORY, IntakeCase, LaunchCase, write_owner)
 
 HANDOFF = "STATUS: BLOCKED\nHANDOFF: checks-only/v1\n\nNo shell here; the factory runs the checks.\n"
 FORM = "form-admit-1"
@@ -320,14 +319,11 @@ class FormTests(FinishCase):
                 write_owner(self.note_file(), intact)
 
     def test_publish_without_an_intake_context_is_refused_before_anything_is_sent_or_written(self):
-        """A marked job on an account whose activation is gone: no command opens a context."""
+        """A marked job on an account whose activation is gone: no command opens a context. Its `request` block
+        still holds it to the per-job form, which cannot be read then."""
         self.to_publish()
-        (self.home / WITNESS_NAME).unlink()
-        record = json.loads((self.home / RECORD_NAME).read_text())
-        write_owner(self.home / RECORD_NAME, signed(
-            {**{key: value for key, value in record.items() if key not in ("digest", "activated_at")},
-             "version": 1}))
-        self.assert_publish_sends_and_writes_nothing("effect checkpoint refused: claim not held")
+        self.deactivate()
+        self.assert_publish_sends_and_writes_nothing("nomination state is not connected")
 
     def assert_each_command_refuses_without_the_form(self, damage):
         """`publish` has its own cases above: it comes after a passed check, which needs the form."""

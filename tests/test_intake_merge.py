@@ -8,13 +8,11 @@ as origin. Every command is the checkout's real `job`, `gate` or `dispatch`.
 import json
 import unittest
 
-from intake_fixtures import ISSUE, LOGIN, RECORD_NAME, REPOSITORY, WITNESS_NAME, signed, write_owner
+from intake_fixtures import ISSUE, LOGIN, REPOSITORY
 from _proof import evidence_digest  # after the fixtures, which put factory/bin on the path
 from test_intake_finish import FORM, FinishCase
 
 SECOND_FORM = "form-merge-1"
-READ_BACK_BLOCKED = ("12-07 stopped: refusing record-verified-merge for a marked job, as the plan says, breaks the "
-                     "existing tests/test_nomination_tracer.py; the orchestrator or maintainer has to decide")
 
 
 class MergeCase(FinishCase):
@@ -77,6 +75,19 @@ class MergeCase(FinishCase):
         return self.merge_approval(**changes)
 
     # ---- what happened ----------------------------------------------------------------
+
+    def started_merge_receipt(self):
+        """A started merge with an intent, and a read-back receipt that matches it."""
+        path = self.jobs / self.job_id / "job.json"
+        record = self.record_now()
+        record["candidate"].update(merge="started", merge_intent="a" * 64)
+        path.write_text(json.dumps(record))
+        return self.approval_file("receipt", {
+            "repository": REPOSITORY, "job": self.job_id, "pr": 1, "head": record["candidate"]["head"],
+            "base": "main", "base_sha": record["candidate"]["base"], "branch": record["branch"],
+            "intent": "a" * 64, "method": "merge", "state": "MERGED", "on_base": True,
+            "parents": [record["candidate"]["base"], record["candidate"]["head"]],
+            "request_attribution": "unknown", "commit": "e" * 40})
 
     def sent(self):
         """The ready and merge requests that reached GitHub, in order."""
@@ -220,15 +231,10 @@ class RecheckTests(MergeCase):
         self.refused("effect checkpoint refused", "merge-nominated", self.job_id, approval)
         self.assertEqual((self.sent(), self.paused()), (["ready"], (True, "eligibility lost")))
 
-    def test_without_an_intake_context_nothing_is_sent(self):
+    def test_without_an_intake_context_nothing_is_sent_or_written(self):
         approval = self.second_approval()
-        (self.home / WITNESS_NAME).unlink()
-        record = json.loads((self.home / RECORD_NAME).read_text())
-        write_owner(self.home / RECORD_NAME, signed(
-            {**{key: value for key, value in record.items() if key not in ("digest", "activated_at")},
-             "version": 1}))
-        self.refused("effect checkpoint refused: claim not held", "merge-nominated", self.job_id, approval)
-        self.assertEqual(self.sent(), [])
+        self.deactivate()
+        self.assert_refused_before_anything("nomination state is not connected", approval)
         self.refused("intake is inactive", "merge-inputs", self.job_id)
 
 
@@ -302,8 +308,7 @@ class HoldTests(HoldCase):
             "request_attribution": "unknown", "commit": "e" * 40})
         self.assert_refused_before_anything("only merge-nominated records a merge of a nomination job", "merged",
                                             command="advance")
-        self.assert_refused_before_anything("merge read-back does not match the started job", receipt,
-                                            command="record-verified-merge")
+        self.assert_refused_before_anything("attribution unknown", receipt, command="record-verified-merge")
         self.assert_refused_before_anything("nominated PR head, branch or base changed", approval)
 
         self.ok("abandon", self.job_id,
@@ -318,19 +323,37 @@ class HoldTests(HoldCase):
                 self.refused("takes no role for a nomination job", "controller-check", self.job_id, role)
         self.assertEqual(self.ok("controller-check"), "controller check: ok\n")
 
-    @unittest.skip(READ_BACK_BLOCKED)
     def test_a_started_merge_is_not_recorded_by_read_back(self):
+        receipt = self.started_merge_receipt()
+        self.assert_refused_before_anything("attribution unknown", receipt, command="record-verified-merge")
+
+
+class ConnectedJobTests(MergeCase):
+    """STATE.md, execution decision 2026-12-31 and its addition: which jobs are held to the connected intake."""
+
+    def drop(self, key):
         path = self.jobs / self.job_id / "job.json"
         record = self.record_now()
-        record["candidate"].update(merge="started", merge_intent="a" * 64)
+        del record[key]
         path.write_text(json.dumps(record))
-        receipt = self.approval_file("receipt", {
-            "repository": REPOSITORY, "job": self.job_id, "pr": 1, "head": record["candidate"]["head"],
-            "base": "main", "base_sha": record["candidate"]["base"], "branch": record["branch"],
-            "intent": "a" * 64, "method": "merge", "state": "MERGED", "on_base": True,
-            "parents": [record["candidate"]["base"], record["candidate"]["head"]],
-            "request_attribution": "unknown", "commit": "e" * 40})
+
+    def test_a_request_job_that_lost_its_marker_is_not_merged_or_recorded(self):
+        approval = self.second_approval()
+        self.drop("nomination")
+        self.assert_refused_before_anything("no nomination marker", approval)
+        self.assert_refused_before_anything("no nomination marker", self.started_merge_receipt(),
+                                            command="record-verified-merge")
+
+    def test_a_request_job_without_a_context_is_not_recorded_by_read_back(self):
+        receipt = self.started_merge_receipt()
+        self.deactivate()
         self.assert_refused_before_anything("attribution unknown", receipt, command="record-verified-merge")
+
+    def test_a_marked_job_without_a_request_block_is_held_while_a_context_is_connected(self):
+        self.drop("request")
+        self.assert_refused_before_anything("needs a second form", self.merge_approval())
+        self.assert_refused_before_anything("attribution unknown", self.started_merge_receipt(),
+                                            command="record-verified-merge")
 
 
 class EscalatedTests(HoldCase):
