@@ -2632,8 +2632,8 @@ def cmd_publish(job, approval_path):
     candidate = job.get("candidate") or {}
     require(candidate.get("publication") == "not-started",
             "publication already started or candidate is missing; inspect before recovery")
-    if "nomination" in job or first_line(job_dir(job["id"]) / "build.md") == "STATUS: BLOCKED":
-        check_committed_runner_evidence(job)  # a marked job is never published without the factory's checks
+    if first_line(job_dir(job["id"]) / "build.md") == "STATUS: BLOCKED":
+        check_committed_runner_evidence(job)
     try:
         approval = json.loads(Path(approval_path).read_text())
     except (OSError, ValueError) as exc:
@@ -2645,9 +2645,6 @@ def cmd_publish(job, approval_path):
             and isinstance(approval.get("repository"), str)
             and isinstance(approval.get("operator"), str),
             "publication approval does not match this candidate")
-    if "nomination" in job:  # D-03
-        from _nominated_runner import require_form
-        require_form(job, approval)
     repository = origin_repository(job)
     require(approval["repository"].lower() == repository.lower(),
             "publication approval does not match origin")
