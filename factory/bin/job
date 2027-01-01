@@ -250,10 +250,15 @@ def load(job_id):
 
 
 def save(job):
-    # A finished nomination-bound job is saved durably, which settles its store record at once: another checkout
-    # of this account would otherwise still see the job as active.
-    if "admission" in job or "nomination" in job and job.get("stage") in TERMINAL:
+    if "admission" in job:
         return save_durable(job, "admitted job state")
+    # On an activated account a finished nomination-bound job is saved durably, which settles its store record at
+    # once: another checkout of this account would otherwise still see the job as active.
+    if "nomination" in job and job.get("stage") in TERMINAL:
+        from _nominated_runner import active_context
+
+        if active_context() is not None:
+            return save_durable(job, "admitted job state")
     if job.get("pipeline") == "nominated":
         job["updated"] = now()
     path = job_dir(job["id"]) / "job.json"
@@ -1074,10 +1079,13 @@ def advance(job, stage, *, expected_remote=None):
             or (stage == "abandoned" and old not in TERMINAL and isinstance(job.get("abandoned"), dict)),
             f"{job['id']}: {old} → {stage} is not a legal transition")
     if "nomination" in job:  # D-18: a person may have merged it, and ESCALATE keeps the job and its slot
-        require(stage != "merged", "only merge-nominated records a merge of a nomination job; after a merge "
-                                   "by hand, abandon closes the job")
-        require(old != "approve" or stage != "needs-human",
-                "a nomination job stays held in approve; use job hold, or abandon")
+        from _nominated_runner import active_context
+
+        if active_context() is not None:  # activated accounts only (D-15)
+            require(stage != "merged", "only merge-nominated records a merge of a nomination job; after a merge "
+                                       "by hand, abandon closes the job")
+            require(old != "approve" or stage != "needs-human",
+                    "a nomination job stays held in approve; use job hold, or abandon")
     d = job_dir(job["id"])
     decision = header(d / "intake.md").get("DECISION") if (d / "intake.md").exists() else None
     intake_body = lambda: "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
@@ -2559,7 +2567,12 @@ def cmd_runner_check(job, approval_path):
     prior = job.get("runner_check") or {}
     require(prior.get("status") != "started",
             "a runner check was interrupted; inspect before recovery")
-    if "nomination" in job:  # D-04: a bounded number of failed checks, and no READY report
+    connected = False
+    if "nomination" in job:
+        from _nominated_runner import active_context
+
+        connected = active_context() is not None  # the intake's rules hold on activated accounts only (D-15)
+    if connected:  # D-04: a bounded number of failed checks, and no READY report
         from _nominated_runner import require_checks_left
         require_checks_left(job, CONFIG["max_rounds"])
         require_handoff(job)
@@ -2581,7 +2594,7 @@ def cmd_runner_check(job, approval_path):
             and job["issue_url"].lower()
             == f"https://github.com/{repository}/issues/{job['issue']}".lower(),
             "runner check approval does not match the attempt and its exact inputs")
-    if "nomination" in job:  # D-03
+    if connected:  # D-03
         from _nominated_runner import require_form
         require_form(job, approval)
     attempts = job.setdefault("runner_check_attempts", [])
@@ -2692,7 +2705,10 @@ def cmd_candidate(job):
                     and marker.read_text() == FAILURE_MARKER_CONTENT,
                     "sandbox failure marker is unauthorized, altered or unconfirmed")
     if "nomination" in job:  # D-04: READY is refused before anything is committed
-        require_handoff(job)
+        from _nominated_runner import active_context
+
+        if active_context() is not None:  # activated accounts only (D-15)
+            require_handoff(job)
     snapshot = builder_or_runner_snapshot(job)
     base = previous["head"] if previous else git(job, "rev-parse", f"origin/{BASE}").stdout.strip()
     try:
@@ -2838,10 +2854,14 @@ def align_candidate(job):
 
 
 def merge_not_sent(job):
-    """Marked only: a refused check before ready or merge sent nothing, so no started merge value stays."""
+    """Marked job of an activated account only: a refused check before ready or merge sent nothing, so no started
+    merge value stays."""
     if "nomination" in job:
-        job["candidate"].pop("merge", None)
-        save_durable(job, "merge not sent")
+        from _nominated_runner import active_context
+
+        if active_context() is not None:
+            job["candidate"].pop("merge", None)
+            save_durable(job, "merge not sent")
 
 
 def github_read_back(job):
@@ -3697,8 +3717,9 @@ def cmd_controller_check(subject=None, role=None):
             if subject is not None:
                 job = resolve(subject)
                 lease.require_job(job, command="controller-check", role=role)
-                require("nomination" not in job, "controller check takes no role for a nomination job: dispatch "
-                                                 "launches its agents and only job commands write to GitHub")
+                require(lease.record["version"] != 2 or "nomination" not in job,
+                        "controller check takes no role for a nomination job: dispatch launches its agents and "
+                        "only job commands write to GitHub")
                 require_confirmed_outcome(job)
                 require(not unconfirmed_write(job), "a write outcome is unconfirmed; inspect before recovery")
     print("controller check: ok")

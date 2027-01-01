@@ -40,12 +40,22 @@ def guard_role_git(job):
         guard_git(worktree)
 
 
+def connected_job(job):
+    """Whether the connected intake's rules apply to this job: it carries the marker and the command is one of an
+    activated account, the only kind that connects an intake context (D-15)."""
+    if "nomination" not in job:
+        return False
+    from _nominated_runner import active_context
+
+    return active_context() is not None
+
+
 def role_launch_boundary(job, role, approval, stage, *, local_writes=None, session_id=None):
     require_unprotected_effect(REPO, job_id=job["id"], issue=job.get("issue"))
     if job.get("retry_of") is not None:
         require_unprotected_effect(REPO, job_id=job["retry_of"])
     require_unprotected_worktree(REPO, job["id"], job.get("worktree"))
-    if "nomination" in job:  # INTAKE-06, O-13: with or without the Git guard
+    if connected_job(job):  # INTAKE-06, O-13: with or without the Git guard
         from _nominated_runner import check_marked_launch
         check_marked_launch(REPO, job, role, stage, session_id=session_id)
     elif git_guard_active():
@@ -210,7 +220,7 @@ def authorize_model_call(job, model, path, role=None):
     for field in ("intake_write", "spec_write", "build_write", "review_write", "approve_write"):
         if field in approval and type(approval[field]) is not bool:
             raise ValueError(f"{field} authorization must be a boolean")
-    if "nomination" in job:  # D-03: one per-job form covers every model call and role write
+    if connected_job(job):  # D-03: one per-job form covers every model call and role write
         from _nominated_runner import require_form
         require_form(job, approval)
     return approval
@@ -289,9 +299,10 @@ def main():
 
             held.enter_context(intake_context(REPO, lease))
         lease.require_job(job, command="dispatch", role=args.role)
-        if "nomination" in job and args.role == "intake":
+        connected = lease.record["version"] == 2 and "nomination" in job  # the intake's rules (D-15)
+        if connected and args.role == "intake":
             raise ValueError("this job's intake was accepted in the per-job form; no intake agent runs for it")
-        if "nomination" in job and args.role == "builder":  # D-04
+        if connected and args.role == "builder":  # D-04
             from _nominated_runner import require_checks_left
             require_checks_left(job, config["max_rounds"])
         if not shutil.which("copilot"):
@@ -316,7 +327,7 @@ def main():
             argv.insert(argv.index("-p"), role_write_rule(job, args.role))
             if args.role == "builder":
                 argv.insert(argv.index("-p"), worktree_write_rule(job))
-        marked_builder = "nomination" in job and args.role == "builder"
+        marked_builder = connected and args.role == "builder"
         if marked_builder:  # D-04: file view and edit tools only, and no shell
             from _nominated_runner import BUILDER_TOOLS, require_no_shell
             for flag in (f"--available-tools={','.join(BUILDER_TOOLS)}", "--deny-tool=shell"):

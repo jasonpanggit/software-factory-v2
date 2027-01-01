@@ -349,6 +349,56 @@ class FormTests(FinishCase):
         self.assert_each_command_refuses_without_the_form(damage)
 
 
+class NotActivatedTests(FinishCase):
+    """A job that carries the marker on an account that is not activated behaves as before Phase 12: the connected
+    intake's rules (form, launch checkpoint, builder without a shell, handoff, held approval) do not apply."""
+
+    def setUp(self):
+        super().setUp()
+        self.to_spec()
+        record = self.job_json(self.job_id)
+        del record["request"]  # only the connected intake writes it
+        (self.jobs / self.job_id / "job.json").write_text(json.dumps(record))
+        self.deactivate()
+
+    def launch(self, role):
+        result = self.dispatch(role, form_reference=DROP)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def build_with(self, report):
+        self.launch("spec-writer")
+        self.ok("advance", self.job_id, "build")
+        self.set_builder(report=report, tools=None)
+        self.launch("builder")
+        self.assertEqual([args for args in self.role_calls() if "--deny-tool=shell" in args
+                          or any(arg.startswith("--available-tools") for arg in args)], [])
+        self.assertEqual(self.inventories(), [])
+
+    def test_no_form_handoff_or_tool_limit_is_asked_for(self):
+        self.build_with("STATUS: BLOCKED\n\nNo shell here.\n")
+        self.assertEqual(self.runner_check(form_reference=None).returncode, 0)
+        self.ok("candidate", self.job_id)
+
+    def test_a_ready_report_makes_a_candidate(self):
+        self.build_with("STATUS: READY\n")
+        self.ok("candidate", self.job_id)
+
+    def test_the_role_check_and_a_return_from_approve_are_not_refused(self):
+        self.ok("controller-check", self.job_id, "builder")
+        path = self.jobs / self.job_id / "job.json"
+        path.write_text(json.dumps({**self.job_json(self.job_id), "stage": "approve"}))
+        self.ok("advance", self.job_id, "needs-human")
+
+    def test_a_finished_job_is_saved_without_a_settlement(self):
+        path = self.jobs / self.job_id / "job.json"
+        path.write_text(json.dumps({**self.job_json(self.job_id), "stage": "approve", "pr": 1}))
+
+        result = self.job("advance", self.job_id, "merged")
+
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.job_json(self.job_id)["stage"], "merged")
+
+
 class HandoffTests(FinishCase):
     def setUp(self):
         super().setUp()
