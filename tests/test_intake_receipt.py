@@ -402,6 +402,69 @@ class GoneCheckoutTests(TwoCheckoutCase):
         self.assertEqual(self.records(), {5001: "ADMITTED"})
 
 
+class SlotTests(TwoCheckoutCase):
+    """P-05, D-18: a paused job keeps its slot although its stage is a waiting one, and admission counts the
+    account's jobs, also one whose checkout is gone."""
+
+    def setUp(self):
+        super().setUp()
+        issue = {"title": "Add a number", "body": "An offline fixture."}
+        self.set_gh(issues={str(ISSUE): issue, "8": issue})
+        self.admitted()
+
+    def wait(self):
+        path = self.jobs / JOB_ID / "job.json"
+        path.write_text(json.dumps({**self.job_json(JOB_ID), "stage": "needs-human"}))
+
+    def pause(self):
+        """Changed checks: the next command's sweep pauses the job."""
+        with (self.root / "factory" / "checks.sh").open("a") as handle:
+            handle.write("\n# changed\n")
+        self.ok("controller-check")
+
+    def assert_no_slot(self, *, root=None):
+        self.assertEqual(self.said(5002, 60, issue=8, root=root), "QUEUED")
+        offered = self.offer(root=root)
+        self.assertEqual((offered["slot_free"], offered["blocked"]), (False, "no free slot"))
+        self.refused("concurrency 1 reached", "admit", self.approval(offered), root=root)
+        self.assertEqual(self.records(), {5001: "ADMITTED", 5002: "QUEUED"})
+
+    def gone(self):
+        away = self.tools / "checkout-a-away"
+        self.root.rename(away)
+        status = self.ok("controller-status", root=self.other)
+        holder = json.loads(re.search(r"^replaces: (.*)$", status, re.MULTILINE)[1])
+        takeover = self.operator_approval("controller-takeover", replaces=holder, checkout=str(self.root),
+                                          old_session_stopped=True)
+        override = self.operator_approval("claim-override", checkout=str(self.root))
+        output = self.ok("controller-takeover", takeover, override, root=self.other)
+        os.environ["FACTORY_CONTROLLER"] = re.search(r"FACTORY_CONTROLLER=(\S+)", output)[1]
+
+    def test_a_paused_job_that_waits_keeps_its_slot(self):
+        self.wait()
+        self.pause()
+        self.assert_no_slot()
+
+    def test_a_running_job_of_a_gone_checkout_keeps_its_slot_until_abandoned(self):
+        self.gone()
+        self.assert_no_slot(root=self.other)
+
+        self.abandon(root=self.other)
+
+        self.assertTrue(self.offer(root=self.other)["slot_free"])
+
+    def test_a_paused_waiting_job_of_a_gone_checkout_keeps_its_slot(self):
+        self.wait()
+        self.pause()
+        self.gone()
+        self.assert_no_slot(root=self.other)
+
+    def test_a_waiting_job_that_is_not_paused_holds_no_slot(self):
+        self.wait()
+        self.assertEqual(self.said(5002, 60, issue=8), "QUEUED")
+        self.assertTrue(self.offer()["slot_free"])
+
+
 class QueueOrderTests(ReceiptCase):
     """O-08, INTAKE-05 and D-07: oldest first, never overtaken, never aged while waiting."""
 

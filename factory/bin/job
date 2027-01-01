@@ -444,7 +444,9 @@ def capacity_busy(jobs, *, subject):
     return [job["id"] for job in running(jobs) if job["id"] != subject]
 
 
-def require_slot(job_id):
+def require_slot(job_id, *, admitting=None):
+    """`admitting` is the issue of a comment about to be judged: a job another checkout holds for that issue does
+    not refuse here, because the nomination gate then consumes the comment without asking for a slot."""
     if job_id is not None and (not isinstance(job_id, str) or not job_id):
         raise Refused("invalid capacity subject; inspect before recovery")
     jobs = all_jobs()
@@ -452,6 +454,14 @@ def require_slot(job_id):
     busy = capacity_busy(jobs, subject=job_id)
     pending = holds(JOBS, {job["id"]: job for job in jobs})
     busy.extend(job for job in sorted({*protected, *(target["job"] for target in pending)}) if job not in busy)
+    from _nominated_runner import active_context
+
+    context = active_context()  # only on an activated account: a paused job keeps its slot, wherever it is
+    if context is not None:
+        from _nominated_runner import held_slots
+
+        busy.extend(job for job in held_slots(context, jobs, admitting=admitting)
+                    if job != job_id and job not in busy)
     require(len(busy) < CONCURRENCY,
             f"concurrency {CONCURRENCY} reached; running: {', '.join(busy)}")
 
@@ -1606,7 +1616,7 @@ def session_checks(path, nomination, number, issue, policy, retired):
     note = read_intake_note(context.state_root, f"c-{nomination.comment_id}.json")
     require(note is not None and note.get("key") == nomination.key and isinstance(note.get("login"), str),
             "the queued comment's intake note is missing or does not match")
-    require_slot(None)
+    require_slot(None, admitting=nomination.issue)
     return approval, note, context.state_root.parent
 
 
@@ -2422,6 +2432,10 @@ def cmd_queue():
             other_rows.append(("skip", n, j["id"], j["stage"], f"issue is closed or no longer labeled {LABELS['queue']}"))
     # Jobs already in a running stage hold a slot whether or not an agent is on them.
     busy = {job["id"] for job in running(all_current)} | set(protected) | {item["job"] for item in pending}
+    if context is not None:  # activated: paused jobs and other checkouts' stored jobs, as require_slot counts
+        from _nominated_runner import held_slots
+
+        busy |= set(held_slots(context, all_current))
     slots = CONCURRENCY - len(busy)
     rows = list(running_rows)
     rows.extend(("hold", item["issue"], item["job"], "unconfirmed", "reconcile intake publication")

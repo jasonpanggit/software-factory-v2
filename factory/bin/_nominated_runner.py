@@ -1247,6 +1247,53 @@ def _job_status(jobs, name, context, shared):
     return _status_entry("running", since=job.get("started"), **known)
 
 
+def held_slots(context, jobs, *, admitting=None):
+    """Job ids that hold a concurrency slot although their stage does not show it (P-05, D-18). Of `jobs`, this
+    checkout's: each unfinished marked job that is paused, has an unrecorded resume or whose authority cannot be
+    read. Of the account: each job the store still holds that is none of these checkout's jobs, as after a claim
+    override, unless its own checkout's record shows it finished or never made, or it is of the issue
+    `admitting`."""
+    from _nomination_authority import AuthorityError
+    from _nomination_store import (ADMITTED, ADMITTED_UNPUBLISHED, TERMINAL_STAGES, NominationBindingError,
+                                   NominationStoreError)
+
+    held, own = [], []
+    for job in jobs:
+        if "nomination" not in job:
+            continue
+        own.append((job["id"], job["nomination"]))
+        if job["stage"] in TERMINAL_STAGES:
+            continue
+        try:
+            state = context.authority.load(job)
+            if state["paused"] or resume_unrecorded(job, state["active"]):
+                held.append(job["id"])
+        except (AuthorityError, NominationBindingError, NominationStoreError):
+            held.append(job["id"])  # what cannot be read keeps its slot
+    try:
+        records = context.store.entries().values()
+    except NominationStoreError as exc:
+        raise ValidationError(f"nomination state is unavailable: {exc}") from None
+    for record in records:
+        if (record["tombstone"] or record["job_id"] is None or record["terminal_at"] is not None
+                or record["disposition"] not in (ADMITTED, ADMITTED_UNPUBLISHED) or record["issue"] == admitting
+                or (record["job_id"], {"key": record["key"], "digest": record["digest"]}) in own):
+            continue
+        folder = owner_jobs(context.state_root, record)
+        if folder is not None:
+            if record["disposition"] == ADMITTED_UNPUBLISHED and not os.path.lexists(folder / record["job_id"]):
+                continue  # its own checkout made no job; `reconcile` closes it
+            try:
+                with open_directory(folder / record["job_id"]) as directory:
+                    other = json.loads(read_regular(directory, "job.json", MAX_RUN_BYTES))
+                if other["id"] == record["job_id"] and other["stage"] in TERMINAL_STAGES:
+                    continue
+            except (OSError, ValueError, KeyError, TypeError, ValidationError):
+                pass
+        held.append(record["job_id"])
+    return held
+
+
 def read_intake_note(state_root, name):
     """The object in one owner-only note of `<state>/intake/`, or None when there is no readable one."""
     try:

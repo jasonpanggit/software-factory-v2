@@ -547,8 +547,9 @@ read as accepting all of them". It is a receipt, not proof of identity.
   form add no reviewer.
 - A failed required GitHub check on a nomination job leaves only abandon.
 - An issue with two or more finished unmarked jobs cannot be reopened.
-- The concurrency slot is counted per checkout. After a claim override, a gone
-  checkout's unfinished job for another issue does not count.
+- The concurrency slot is counted per checkout. On an activated account a paused
+  job keeps its slot also while it waits, and so does a stored nomination job of
+  another checkout (after a claim override): `job abandon` frees it.
 - A finished job whose record was not settled in its own checkout can keep that
   issue blocked elsewhere until an admission runs there.
 - The version check does not cover the interpreter, `git`, `gh`, `copilot`,
