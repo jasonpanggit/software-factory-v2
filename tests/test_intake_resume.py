@@ -20,8 +20,9 @@ EDITED = "comment edited or deleted"
 UNCONFIRMED = "an effect's outcome unconfirmed"
 SECOND_AUTHOR = 7002
 
-# Runs the checkout's real `job` and kills it at one point no fake can reach: right after the ledger confirmed an
-# effect ("confirmed push"), after a `gh` call returned ("after pr create") or before one ("before pr merge").
+# Runs the checkout's real `job` and kills it at one point no fake can reach: right before or after the ledger
+# confirmed an effect ("confirming pr_create", "confirmed push"), after a `gh` call returned ("after pr create") or
+# before one ("before pr merge").
 CRASH = r"""
 import os, runpy, sys
 script, point = sys.argv[1], sys.argv[2]
@@ -33,6 +34,8 @@ real_checkpoint, real_gh = _effect_checkpoint.effect_checkpoint, values["gh"]
 
 
 def checkpoint(job, effect_class, digest, phase="before"):
+    if when == "confirming" and (effect_class, phase) == (what, "confirm"):
+        os._exit(9)
     result = real_checkpoint(job, effect_class, digest, phase)
     if when == "confirmed" and (effect_class, phase) == (what, "confirm"):
         os._exit(9)
@@ -259,6 +262,74 @@ class ResumeTracerTests(ResumeCase):
         self.resume()
         self.post(502)
         self.assert_not_resumed(f"{self.job_id} is not paused", self.resume_approval(502, form_reference="form-2"))
+
+
+class ResumeRefusalAndSettlingTests(ResumeCase):
+    def setUp(self):
+        super().setUp()
+        self.to_candidate()
+
+    def test_restored_permission_without_a_new_comment_resumes_nothing(self):
+        self.set_gh(people={LOGIN: {"id": 7001, "role": "read"}})
+        self.refused("effect checkpoint refused", "publish", self.job_id, self.publish_approval())
+        self.assertEqual(self.paused(), (True, "eligibility lost"))
+        self.set_gh(people={LOGIN: {"id": 7001, "role": "write"}})
+
+        self.assertNotIn("resume candidate", self.ok("intake", ISSUE))
+
+        self.refused("effect checkpoint refused: paused", "publish", self.job_id, self.publish_approval())
+        self.assertEqual((self.paused(), self.published()), ((True, "eligibility lost"), (0, 0)))
+
+    def test_resume_settles_an_unknown_push_and_publish_continues_without_a_second_push(self):
+        hook = self.bare / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o700)
+        self.refused_at(-900, "", "publish", self.job_id, self.publish_approval())
+        hook.unlink()  # the push did land after all
+        self.git("-C", str(self.worktree), "push", "-q", "origin", f"HEAD:refs/heads/{self.record_now()['branch']}")
+        self.assertEqual(self.paused(), (True, "effect unconfirmed"))
+        self.assertEqual(self.effect_states("push"), ["unknown"])
+        pushed = len(self.pushes())
+        self.comments(self.comment(self.COMMENT), self.comment(501))
+
+        self.resume(pause_reason=UNCONFIRMED)
+
+        self.assertEqual((self.paused(), self.effect_states("push")), ((False, None), ["confirmed"]))
+        self.assertEqual(self.version_reasons(), ["admission", "resume"])
+        self.publish_resumed()
+        self.assertEqual((self.publication()[0], self.published()), ("confirmed", (pushed, 1)))
+
+    def test_resume_settles_an_unknown_pr_create_whose_number_was_saved(self):
+        self.crash("confirming pr_create", "publish", self.job_id, self.publish_approval())
+        self.refused_at(-900, "effect checkpoint refused: unconfirmed effect", "publish", self.job_id,
+                        self.publish_approval())
+        self.assertEqual((self.effect_states("pr_create"), self.record_now()["pr"]), (["unknown"], 1))
+        self.comments(self.comment(self.COMMENT), self.comment(501))
+
+        self.resume(pause_reason=UNCONFIRMED)
+
+        self.assertEqual((self.paused(), self.effect_states("pr_create")), ((False, None), ["confirmed"]))
+        self.ok("reconcile", self.job_id)
+        self.assertEqual((self.publication()[0], self.published()), ("confirmed", (1, 1)))
+
+    def test_a_confirmed_push_continues_only_with_no_pr_and_origin_at_the_head(self):
+        self.pause_after_the_push()
+        self.post()
+        self.resume()
+        branch, base = self.record_now()["branch"], self.record_now()["candidate"]["base"]
+        refusal = "the confirmed push can continue only with origin's branch at its head and no pull request"
+
+        # A pull request somebody opened and closed on this branch.
+        self.set_gh(prs=[{"number": 9, "url": f"https://github.com/{REPOSITORY}/pull/9", "headRefOid": self.head(),
+                          "headRefName": branch, "baseRefName": "main", "isCrossRepository": False,
+                          "isDraft": True, "state": "CLOSED"}])
+        self.refused(refusal, "publish", self.job_id, self.publish_approval(form_reference=RESUMED))
+
+        self.set_gh(prs=[])
+        self.git("-C", str(self.bare), "update-ref", f"refs/heads/{branch}", base)
+        self.refused(refusal, "publish", self.job_id, self.publish_approval(form_reference=RESUMED))
+
+        self.assertEqual((self.publication(), self.published()), (("push-started", True), (1, 0)))
 
 
 class LostSaveTests(ResumeCase):
