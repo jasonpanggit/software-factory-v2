@@ -171,7 +171,8 @@ class ResumeTracerTests(ResumeCase):
         self.assertIn(f"{self.job_id}: resumed under comment 501", output)
         self.assertEqual((self.paused(), self.sent()), ((False, None), (1, 0)))
         [entry] = self.record_now()["resumes"]
-        self.assertEqual((entry["comment_id"], entry["login"], entry["form_reference"]), (501, LOGIN, RESUMED))
+        self.assertEqual((entry["comment_id"], entry["login"], entry["form_reference"], entry["merge_authorized"]),
+                         (501, LOGIN, RESUMED, False))
         self.assertIn("#issuecomment-501", entry["comment_url"])
         note = self.note("c-501.json")
         self.assertEqual((note["form_reference"], note["merge_authorized"]), (RESUMED, False))

@@ -2843,9 +2843,9 @@ def cmd_resume(job, path):
             record_versions(REPO, context.state_root, job["id"], "resume")
         except (AuthorityError, FenceError, GateError, NominationBindingError, NominationStoreError) as exc:
             raise Refused(f"resume refused: {exc}; inspect before recovery") from None
-    job.setdefault("resumes", []).append({"comment_id": comment_id, "comment_url": url,
-                                          "login": context.source.logins.get(nomination.author_id),
-                                          "form_reference": reference, "at": now()})
+    job.setdefault("resumes", []).append({
+        "comment_id": comment_id, "comment_url": url, "login": context.source.logins.get(nomination.author_id),
+        "form_reference": reference, "merge_authorized": approval["merge_authorized"], "at": now()})
     save_durable(job, "resume")
     where = f"; the ledger continues at {points[0]}" if points else ""
     print(f"{job['id']}: resumed under comment {comment_id}{where}")
