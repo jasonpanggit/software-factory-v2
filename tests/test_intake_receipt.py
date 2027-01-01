@@ -135,7 +135,7 @@ class CutoffTests(ReceiptCase):
         for value in ({"version": 1, "rejected_at": "yesterday"}, {"version": 1, "rejected_at": True},
                       {"version": 1, "ended_at": 0}, {"version": 1, "ended_at": 1.5},
                       {"version": 1, "ended_at": None}, {"version": 2, "rejected_at": self.now},
-                      {"version": 1, "rejectd_at": self.now}, {"rejected_at": self.now}):
+                      {"version": 1, "rejectd_at": self.now}, {"rejected_at": self.now}, {"version": 1}):
             with self.subTest(value=value):
                 self.cutoff_note(value)
                 self.refused("an intake cutoff note is invalid", "intake", ISSUE)

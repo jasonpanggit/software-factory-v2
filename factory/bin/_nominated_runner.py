@@ -1375,7 +1375,8 @@ def _cutoff_note(state_root, issue):
         require(not os.path.lexists(Path(state_root) / "intake" / name), "an intake cutoff note cannot be read")
         return {}
     times = {key: value for key, value in note.items() if key != "version"}
-    require(type(note.get("version")) is int and note["version"] == 1 and set(times) <= {"ended_at", "rejected_at"}
+    require(type(note.get("version")) is int and note["version"] == 1 and times
+            and set(times) <= {"ended_at", "rejected_at"}
             and all(type(value) is int and value > 0 for value in times.values()),
             "an intake cutoff note is invalid")
     return times
