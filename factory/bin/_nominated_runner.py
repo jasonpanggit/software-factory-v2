@@ -1308,7 +1308,10 @@ def held_slots(context, jobs, *, admitting=None):
             try:
                 with open_directory(folder / record["job_id"]) as directory:
                     other = json.loads(read_regular(directory, "job.json", MAX_RUN_BYTES))
-                if other["id"] == record["job_id"] and other["stage"] in TERMINAL_STAGES:
+                # Only the record's own job: its issue and its nomination marker, not the id alone.
+                if (other["id"] == record["job_id"] and other["issue"] == record["issue"]
+                        and other["nomination"] == {"key": record["key"], "digest": record["digest"]}
+                        and other["stage"] in TERMINAL_STAGES):
                     continue
             except (OSError, ValueError, KeyError, TypeError, ValidationError):
                 pass

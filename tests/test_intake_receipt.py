@@ -496,6 +496,28 @@ class SlotTests(TwoCheckoutCase):
         self.gone()
         self.assert_no_slot(root=self.other)
 
+    def test_another_job_under_the_same_id_does_not_free_the_slot(self):
+        own = self.job_json(JOB_ID)
+        self.gone()
+        (self.root / "factory" / "bin").mkdir(parents=True)  # a checkout is at the recorded path again
+        (self.root / "factory" / "bin" / "job").write_text("")
+        folder = self.root / "factory" / "jobs" / JOB_ID
+        folder.mkdir(parents=True)
+
+        def put(**changes):
+            (folder / "job.json").write_text(json.dumps({**own, "stage": "merged", **changes}))
+
+        self.assertEqual(self.said(5002, 60, issue=8, root=self.other), "QUEUED")
+        for changes in ({"issue": 8}, {"nomination": {**own["nomination"], "digest": "0" * 64}},
+                        {"nomination": None}):
+            with self.subTest(changes=changes):
+                put(**changes)
+                self.assertFalse(self.offer(root=self.other)["slot_free"])
+
+        put()  # the stored job itself, finished
+
+        self.assertTrue(self.offer(root=self.other)["slot_free"])
+
     def test_a_waiting_job_that_is_not_paused_holds_no_slot(self):
         self.wait()
         self.assertEqual(self.said(5002, 60, issue=8), "QUEUED")
