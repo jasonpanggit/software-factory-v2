@@ -145,6 +145,14 @@ Maintainer decision 2026-12-31, answered on a form: "accept_limits" ("Recommende
 
 Before that answer the maintainer was once unavailable to a form; the orchestrator then applied its recommended option (fix review findings 1, 2 and 4, record the rest).
 
+## Phase 12 push and draft PR (authorized 2027-01-01 by the maintainer)
+
+Maintainer decision: "push_draft_pr" ("Recommended: push, open a draft PR and check CI"). This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** pushing `jasonpanggit-phase-12-context`, opening a draft pull request against `master` and reading its CI result.
+
+**Not permitted:** merging; activation, `state-setup` or a reset against the real HOME; live runs; factory model calls. SAFE-01 stays recorded as unmet.
+
 ## Gate A — Phase 12 (granted 2026-12-31 by the maintainer)
 
 Maintainer decision: "grant gate a", typed after a message that listed the items below and said to reply "grant Gate A" or name the item to change. No item was named, so the grant is read as accepting all of them. This is a receipt of the operator's decision, not proof of identity.
