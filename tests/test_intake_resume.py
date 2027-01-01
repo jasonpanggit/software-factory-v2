@@ -674,6 +674,27 @@ class InterruptedResumeTests(TakeoverCase):
         self.abandon()
 
 
+class ClaimEpochTests(TakeoverCase):
+    def test_a_waiting_job_that_crossed_a_release_needs_a_takeover_before_it_resumes(self):
+        """A known limit: a job that holds no slot lets the session release, and its earlier identities stay
+        unspent until a takeover."""
+        self.to_build()
+        self.build(report="STATUS: BLOCKED\n\nThe builder is stuck.\n")
+        self.ok("advance", self.job_id, "needs-human")
+        self.ok("controller-release")
+        os.environ["FACTORY_CONTROLLER"] = self.ok("controller-claim").split("FACTORY_CONTROLLER=")[1].split()[0]
+        checks = self.root / "factory" / "checks.sh"
+        checks.write_text(checks.read_text() + "\n# changed\n")
+        self.refused_at(-900, "effect checkpoint refused: factory code changed", "sync", self.job_id)
+        self.comments(self.comment(self.COMMENT), self.comment(501))
+
+        self.refused("not resumed: exclusion not established", "resume", self.job_id,
+                     self.resume_approval(pause_reason="factory code changed"))
+        self.take_over()
+
+        self.resume(pause_reason="factory code changed")
+
+
 class UnconfirmedResumeTests(ResumeCase):
     def test_a_launch_left_unknown_cannot_be_resumed_and_abandon_works(self):
         self.to_spec()
