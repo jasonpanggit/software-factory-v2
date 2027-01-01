@@ -81,6 +81,9 @@ def bind_nomination(grant_path, comment_id, allowlist):
 
     Adds nomination, inputs, provider and issue_digest and rewrites the draft once. A refusal writes
     nothing. It creates no run, state, job, receipt or approval."""
+    from _safety_state import activation_state
+
+    require(activation_state() == "inactive", "grant runner is disabled after activation")  # D-15
     category = "provenance unestablished"
     try:
         from _nominated_comment import Source
@@ -1812,6 +1815,13 @@ def _run_action(path, root, run, approval, operation_executor, read_context, obs
     require(isinstance(pending, dict), "no action is pending")
     expected = next_operation(root, run)
     require(pending["operation"] == expected, "pending action no longer matches the cursor")
+    if not expected.startswith("verify-"):  # those only record work already done
+        from _safety_state import activation_state
+
+        # D-15: also grants bound before activation. The preflight probes a model, so nothing else comes first.
+        # A partial or unreadable state is refused by the lease's `confirm` below, as a recorded step and also
+        # before the executor.
+        require(activation_state() != "active", "grant runner is disabled after activation")
     # The command is reentrant; entering again refuses a pause, another checkout or changed code before `begin`.
     with controller_run_lease(root, run.get("repository"), os.environ,
                               verifying=expected.startswith("verify-")) as lease:

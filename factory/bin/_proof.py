@@ -62,6 +62,10 @@ def check_status(runs, head, name=CHECK, app_id=CHECK_APP):
 
 
 def run_proof(jobs, remote, roles, issue_number, scenario, explicit_retry=False):
+    from _safety_state import activation_state
+
+    # First: the model probe and the roles launch models long before publish or merge could refuse.
+    require(activation_state() == "inactive", "the proof harness is disabled after activation")
     require(type(issue_number) is int and issue_number > 0, "supply one positive issue number")
     require(scenario in {"failing-check", "success"} and explicit_retry == (scenario == "success"),
             "start with failing-check; success requires explicit retry")
