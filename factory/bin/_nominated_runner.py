@@ -1063,8 +1063,143 @@ def intake_context(root, lease, claim=True):
                     except Exception:  # the command's own result stands
                         print("factory: warning: the exit sweep did not finish; the next command sweeps again",
                               file=sys.stderr)
+                    write_intake_status(root, context)
     finally:
         _INTAKE = previous
+
+
+# ---- the status view of an activated account (D-13, D-14, DASH-04) ----
+
+STATUS_NAME = "intake-status.json"  # in factory/jobs, read by the dashboard page only
+STATUS_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+WORKING_STAGES = ("intake", "spec", "build", "gate", "review", "approve", "merging")
+WAITING_STAGES = ("needs-human", "needs-info")
+HELD_REASONS = {"merge-decision": "merge decision", "escalated": "approver escalated"}
+
+
+def write_intake_status(root, context):
+    """Replace `factory/jobs/intake-status.json` with what waits and why, as of now. It is a view: no command reads
+    it. A failure warns once, removes the older view (the page then shows UNKNOWN) and changes nothing else."""
+    jobs = Path(root) / "factory" / "jobs"
+    try:
+        value = {"version": 1, "as_of": _status_time(int(time.time())),
+                 "repository": context.record["repository"], "entries": _status_entries(jobs, context)}
+        jobs.mkdir(exist_ok=True)
+        with open_directory(jobs) as directory:
+            write_private(directory, STATUS_NAME, (json.dumps(value, indent=1) + "\n").encode())
+    except Exception:  # the command's own result stands
+        with suppress(OSError):
+            (jobs / STATUS_NAME).unlink()
+        print("factory: warning: the intake status view was not written", file=sys.stderr)
+
+
+def _status_time(value):
+    """The page's time form of an epoch second or of a job record's time; None for anything else."""
+    if type(value) is int:
+        try:
+            return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OverflowError, OSError, ValueError):
+            return None
+    return value if isinstance(value, str) and STATUS_TIME.fullmatch(value) else None
+
+
+def _status_entry(state, *, issue=None, comment_id=None, repository=None, requester_id=None, requester_login=None,
+                  job=None, position=None, reason=None, since=None):
+    """One entry. A value of the wrong type is None, which the page shows as UNKNOWN."""
+    def number(value):
+        return value if type(value) is int and value > 0 else None
+
+    issue, comment_id = number(issue), number(comment_id)
+    url = (f"https://github.com/{repository}/issues/{issue}#issuecomment-{comment_id}"
+           if repository and issue and comment_id else None)
+    return {"issue": issue, "comment_url": url, "requester_id": number(requester_id),
+            "requester_login": requester_login if isinstance(requester_login, str) and requester_login else None,
+            "state": state, "job": job, "position": position, "reason": reason, "since": _status_time(since)}
+
+
+def _status_entries(jobs, context):
+    """The queued nominations, oldest first, then each nominated job of this checkout that is not finished."""
+    from _controller_claim import shared_pause_state
+    from _nomination_store import JOB_ID
+
+    shared = PAUSE_LABELS["shared safety pause"] if shared_pause_state(context.state_root) is not None else None
+    entries = []
+    try:
+        queued = context.store.queued()
+    except Exception:  # an unreadable queue is not an empty one
+        entries.append(_status_entry("UNKNOWN", reason="the queue cannot be read"))
+        queued = []
+    for position, record in enumerate(queued, 1):
+        note = read_intake_note(context.state_root, f"c-{record['comment_id']}.json") or {}
+        entries.append(_status_entry(
+            "queued", issue=record["issue"], comment_id=record["comment_id"],
+            repository=context.record["repository"], requester_id=record["nomination"]["author_id"],
+            requester_login=note.get("login") if note.get("key") == record["key"] else None,
+            position=position, reason=shared, since=record["recorded_at"]))
+    try:
+        names = sorted(os.listdir(jobs))
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        if JOB_ID.fullmatch(name):
+            try:
+                entry = _job_status(jobs, name, context, shared)
+            except Exception:  # not BaseException: an interrupt is never contained
+                entry = _status_entry("UNKNOWN", job=name)
+            if entry is not None:
+                entries.append(entry)
+    return entries
+
+
+def _job_status(jobs, name, context, shared):
+    """The entry of one job, or None for a finished job and for one that is no nominated job."""
+    from _controller_claim import retired_record
+    from _nomination_store import TERMINAL_STAGES
+
+    try:
+        with open_directory(jobs / name) as directory:
+            job = json.loads(read_regular(directory, "job.json", MAX_RUN_BYTES))
+        require(isinstance(job, dict) and job.get("id") == name, "job record is invalid")
+    except (OSError, ValueError, ValidationError):
+        # A retired job was abandoned; any other job that cannot be read is UNKNOWN.
+        return None if retired_record(context.state_root, name) is not None else _status_entry("UNKNOWN", job=name)
+    stage = job.get("stage")
+    if stage in TERMINAL_STAGES or not ("nomination" in job or job.get("pipeline") == "nominated"):
+        return None
+    known = {"job": name, "issue": job.get("issue"), "repository": context.record["repository"]}
+    if "nomination" not in job:  # D-17: it gets no further work
+        return _status_entry("UNKNOWN", reason="no nomination marker", **known)
+    state = context.authority.load(job)
+    active = state["active"]
+    login = (read_intake_note(context.state_root, f"c-{active['comment_id']}.json") or {}).get("login")
+    known.update(comment_id=active["comment_id"], requester_id=active["author_id"], requester_login=login)
+    if name in context.unreadable:
+        return _status_entry("UNKNOWN", reason="the job state cannot be read", **known)
+    if state["paused"]:
+        note = read_intake_note(context.state_root, f"p-{name}.json") or {}
+        if note.get("active", active["key"]) != active["key"]:  # of an earlier pause
+            note = {}
+        return _status_entry("paused", reason=pause_label(state["pause_reason"], note.get("cause")),
+                             since=note.get("paused_at"), **known)
+    if "abandon_only" in job or os.path.lexists(context.state_root / "intake" / f"x-{name}.json"):
+        return _status_entry("UNKNOWN", reason="the job can only be abandoned", **known)
+    if retired_record(context.state_root, name) is not None:
+        return _status_entry("UNKNOWN", reason="an abandon is not finished", **known)
+    candidate, writes = job.get("candidate"), job.get("writes", [])
+    if (candidate is not None and not (candidate.get("publication") in ("not-started", "confirmed")
+                                       and candidate.get("merge") in (None, "confirmed"))
+            or not all(entry.get("state") in ("not-sent", "confirmed") for entry in writes)):
+        return _status_entry("UNKNOWN", reason=PAUSE_LABELS["effect unconfirmed"], **known)
+    if stage in WAITING_STAGES:
+        return _status_entry("waiting", since=job.get("updated"), **known)
+    if stage not in WORKING_STAGES:
+        return _status_entry("UNKNOWN", **known)
+    if shared:
+        return _status_entry("paused", reason=shared, **known)
+    if stage == "approve" and "hold" in job:
+        return _status_entry("held", reason=HELD_REASONS[job["hold"]["reason"]], since=job["hold"].get("at"),
+                             **known)
+    return _status_entry("running", since=job.get("started"), **known)
 
 
 def read_intake_note(state_root, name):

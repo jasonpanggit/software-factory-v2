@@ -381,6 +381,9 @@ def main():
         guard_role_git(job)
         role_launch_boundary(job, args.role, approval, "before-role", local_writes=local_writes,
                              session_id=session)
+        if lease.record["version"] == 2:  # the page shows the job while its role runs (DASH-04)
+            from _nominated_runner import active_context, write_intake_status
+            write_intake_status(REPO, active_context())
         reserve_role_launch(args.role, "role")
         try:
             options = {"env": provider_environment(os.environ)} if git_guard_active() else {}

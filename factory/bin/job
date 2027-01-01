@@ -3752,7 +3752,7 @@ def cmd_controller_takeover(approval=None, override=None):
 
         record, connected = read_record(home=home), nullcontext()
         if record["version"] == 2:  # activated (D-15): the new code records its mismatch now
-            from _nominated_runner import intake_context, sweep_marked
+            from _nominated_runner import intake_context, sweep_marked, write_intake_status
 
             connected = intake_context(REPO, SimpleNamespace(record=record, state_root=state_root), claim=False)
         try:
@@ -3780,6 +3780,7 @@ def cmd_controller_takeover(approval=None, override=None):
                         sweep_marked(REPO, context)
                     except (Refused, ValidationError, OSError):
                         print("job: warning: the sweep did not finish; the next command sweeps", file=sys.stderr)
+                    write_intake_status(REPO, context)  # no exit sweep here, so the view is written after this one
         except NominationStoreError as exc:
             raise Refused(f"nomination state refused: {exc}; inspect before recovery") from None
         except ClaimError as error:

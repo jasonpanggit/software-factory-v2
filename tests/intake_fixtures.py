@@ -522,8 +522,9 @@ class IntakeCase(unittest.TestCase):
         return json.loads(((root or self.root) / "factory" / "jobs" / job_id / "job.json").read_text())
 
     def job_folders(self):
-        """The job folders of the checkout; staging folders are not jobs."""
-        return sorted(path.name for path in self.jobs.iterdir() if not path.name.startswith(".")) \
+        """The job folders of the checkout; staging folders and the status view are not jobs."""
+        return sorted(path.name for path in self.jobs.iterdir()
+                      if not path.name.startswith(".") and path.name != "intake-status.json") \
             if self.jobs.is_dir() else []
 
     def store(self):

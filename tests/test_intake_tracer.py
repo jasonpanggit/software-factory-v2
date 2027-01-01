@@ -50,7 +50,7 @@ class IntakeTracerTests(IntakeCase):
         # The listed comment is only a pointer: it is fetched again before the record.
         self.assertIn(f"repos/{REPOSITORY}/issues/comments/5001", [call[-1] for call in self.gh_calls()])
         self.assert_no_write()
-        self.assertEqual(list(self.jobs.glob("*")), [])
+        self.assertEqual(self.job_folders(), [])
 
     def test_second_intake_of_the_same_comment_creates_nothing(self):
         self.activate()

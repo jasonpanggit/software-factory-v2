@@ -86,7 +86,8 @@ class AdmissionTracerTests(AdmissionCase):
         self.assertTrue((folder / "intake.md").read_text().startswith(
             "DECISION: ACCEPT\nRISK: low\nSURFACES: \n"))
         self.assertIn(BODY, (folder / "issue.md").read_text())
-        self.assertEqual(sorted(path.name for path in self.jobs.iterdir()), [JOB_ID])  # no staging left
+        self.assertEqual(sorted(path.name for path in self.jobs.iterdir()),
+                         [JOB_ID, "intake-status.json"])  # no staging left
         self.assertFalse(approval.exists())  # single use
         self.assert_no_write()
 
