@@ -71,6 +71,31 @@ def load_json(path):
         raise Refused("invalid JSON input") from exc
 
 
+def require_inactive():
+    """The development loop runs only on a clearly inactive account (D-15): on any other activation state,
+    also a partial or unreadable one, it starts no Copilot process."""
+    home = os.environ.get("HOME")
+    require(home and os.path.isabs(home), "HOME is unset or not absolute; activation state is unknown")
+    source = ROOT / "factory" / "bin"
+    if (source / "_safety_state.py").exists():
+        sys.dont_write_bytecode = True  # the phase run needs a clean checkout
+        sys.path.insert(0, str(source))
+        try:
+            from _safety_state import activation_state
+        except ImportError as exc:
+            raise Refused("activation state cannot be read") from exc
+        require(activation_state(home) == "inactive", "the development loop is disabled after activation")
+        return
+    # Without the reader, any trace of safety state refuses: the witness alone would miss a lost witness.
+    for name in (".software-factory-activation.json", ".software-factory-record.json", ".factory-safety-state",
+                 ".factory-nomination-ledger/state.json", ".software-factory-reset"):
+        try:
+            os.lstat(os.path.join(home, name))
+        except FileNotFoundError:
+            continue
+        raise Refused("this account has factory safety state that this checkout cannot read")
+
+
 def cli_discovery():
     try:
         result = subprocess.run(["copilot", "instruction", "list", "--json"], cwd=ROOT,
@@ -447,6 +472,7 @@ def main():
     parser.add_argument("--max-autopilot-continues", type=int, default=15)
     args = parser.parse_args()
     try:
+        require_inactive()  # before anything that starts copilot
         if args.preflight:
             require(args.authorization is None, "preflight does not consume an authorization")
             cli_discovery()
