@@ -2855,11 +2855,17 @@ def cmd_publish(job, approval_path):
     from _effect_checkpoint import bind_digest, effect_checkpoint  # per-effect checkpoint (DR-04)
     require(job.get("pipeline") == "nominated" and job["stage"] == "build",
             "publish requires a nominated job in the build stage")
+    # The continuation after a pause exists only with a connected intake context: `resume` and the ledger
+    # alignment need it.
+    connected = False
     if "nomination" in job:
+        from _nominated_runner import active_context
+
+        connected = active_context() is not None
         align_candidate(job)  # what the ledger confirmed is not sent again
     candidate = job.get("candidate") or {}
     # A marked job whose push is confirmed continues at the pull request, without a second push.
-    pushed = ("nomination" in job and candidate.get("publication") == "push-started"
+    pushed = (connected and candidate.get("publication") == "push-started"
               and candidate.get("push_confirmed") is True)
     require(candidate.get("publication") == "not-started" or pushed,
             "publication already started or candidate is missing; inspect before recovery")
@@ -2934,7 +2940,7 @@ def cmd_publish(job, approval_path):
         require(len(published) == 2 and published[0] == candidate["head"],
                 "pushed candidate head is unconfirmed; inspect before recovery")
         effect_checkpoint(job, "push", push_digest, "confirm")
-        if "nomination" in job:
+        if connected:
             candidate["push_confirmed"] = True
             save_confirmation(job)
     if not previous_head:
@@ -2954,7 +2960,7 @@ def cmd_publish(job, approval_path):
             and prs[0]["baseRefName"] == BASE and prs[0]["isCrossRepository"] is False,
             "PR creation is unconfirmed or the PR head/base differs; inspect before recovery")
     if not previous_head:
-        if "nomination" in job:  # the ledger entry holds no number, so the number is recorded first
+        if connected:  # the ledger entry holds no number, so the number is recorded first
             job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
             save_confirmation(job)
         effect_checkpoint(job, "pr_create", pr_digest, "confirm")
