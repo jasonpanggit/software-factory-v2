@@ -12,15 +12,50 @@ import unittest
 
 from intake_fixtures import AT, ISSUE, LOGIN, REPOSITORY, timestamp, write_owner
 from test_intake_finish import FinishCase
+from test_intake_merge import MergeCase
 
 RESUMED = "form-resume-1"
 EDITED = "comment edited or deleted"
+UNCONFIRMED = "an effect's outcome unconfirmed"
 SECOND_AUTHOR = 7002
 
+# Runs the checkout's real `job` and kills it at one point no fake can reach: right after the ledger confirmed an
+# effect ("confirmed push"), after a `gh` call returned ("after pr create") or before one ("before pr merge").
+CRASH = r"""
+import os, runpy, sys
+script, point = sys.argv[1], sys.argv[2]
+sys.path.insert(0, os.path.dirname(script))
+import _effect_checkpoint
+values = runpy.run_path(script)["main"].__globals__
+when, _, what = point.partition(" ")
+real_checkpoint, real_gh = _effect_checkpoint.effect_checkpoint, values["gh"]
 
-class ResumeCase(FinishCase):
-    """One admitted job. Pauses are made 900 seconds ago, so that a comment posted now is newer than the pause by
-    more than the skew margin."""
+
+def checkpoint(job, effect_class, digest, phase="before"):
+    result = real_checkpoint(job, effect_class, digest, phase)
+    if when == "confirmed" and (effect_class, phase) == (what, "confirm"):
+        os._exit(9)
+    return result
+
+
+def gh(*args):
+    called = list(args[:2]) == what.split()
+    if called and when == "before":
+        os._exit(9)
+    out = real_gh(*args)
+    if called and when == "after":
+        os._exit(9)
+    return out
+
+
+_effect_checkpoint.effect_checkpoint, values["gh"] = checkpoint, gh
+values["main"](sys.argv[3:])
+"""
+
+
+class Resuming:
+    """Pauses, crashes and the resume of one admitted job. Pauses are made 900 seconds ago, so that a comment
+    posted now is newer than the pause by more than the skew margin."""
 
     def refused_at(self, offset, text, *args):
         """`job` as if run `offset` seconds from now; it must refuse with `text`."""
@@ -69,9 +104,44 @@ class ResumeCase(FinishCase):
         candidate = self.record_now()["candidate"]
         return candidate["publication"], candidate.get("push_confirmed")
 
-    def sent(self):
+    def published(self):
         """(pushes that reached origin, pull requests created)."""
         return len(self.pushes()), len(self.created_prs())
+
+    def crash(self, point, *args):
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", CRASH, str(self.root / "factory" / "bin" / "job"), point, *map(str, args)],
+            cwd=self.root, capture_output=True, text=True, check=False, timeout=120, stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+
+    def abandon(self):
+        output = self.ok("abandon", self.job_id,
+                         self.operator_approval("abandon", job=self.job_id, issue=ISSUE, processes_stopped=True))
+        self.assertEqual(self.record_now()["stage"], "abandoned")
+        return output
+
+    def report_shared_pause(self):
+        """An ordinary job whose recorded write GitHub contradicts: reconciling it reports a repository safety
+        failure, which pauses everything."""
+        other = "002-ordinary"
+        folder = self.jobs / other
+        folder.mkdir()
+        (folder / "job.json").write_text(json.dumps({
+            "id": other, "issue": 8, "title": "Ordinary", "pr": None, "pr_url": None, "stage": "intake", "round": 0,
+            "issue_url": f"https://github.com/{REPOSITORY}/issues/8", "branch": f"factory/{other}",
+            "worktree": str(self.root / ".worktrees" / other), "round_limit": 3, "intake": None, "agents": None,
+            "gate": None, "reviews": {}, "cost_usd": None, "started": timestamp(self.now), "ended": None,
+            "writes": [{"id": "a" * 32, "transition": "needs-human-rejected", "kind": "pr-close", "target": 1,
+                        "value": "", "prior": None, "state": "intended"}]}))
+        self.refused("every job is paused", "reconcile", other)
+
+    def effect_states(self, kind):
+        return [status for name, status in self.authority()["ledger"].items() if name.startswith(f"{kind}-")]
+
+
+class ResumeCase(Resuming, FinishCase):
+    def sent(self):
+        return self.published()
 
 
 class ResumeTracerTests(ResumeCase):
@@ -173,19 +243,7 @@ class ResumeTracerTests(ResumeCase):
                                         self.resume_approval())
 
     def test_an_active_shared_pause_refuses_the_resume(self):
-        other = "002-ordinary"
-        folder = self.jobs / other
-        folder.mkdir()
-        # An ordinary job whose recorded write GitHub contradicts: reconciling it reports a repository safety
-        # failure, which pauses everything.
-        (folder / "job.json").write_text(json.dumps({
-            "id": other, "issue": 8, "title": "Ordinary", "pr": None, "pr_url": None, "stage": "intake", "round": 0,
-            "issue_url": f"https://github.com/{REPOSITORY}/issues/8", "branch": f"factory/{other}",
-            "worktree": str(self.root / ".worktrees" / other), "round_limit": 3, "intake": None, "agents": None,
-            "gate": None, "reviews": {}, "cost_usd": None, "started": timestamp(self.now), "ended": None,
-            "writes": [{"id": "a" * 32, "transition": "needs-human-rejected", "kind": "pr-close", "target": 1,
-                        "value": "", "prior": None, "state": "intended"}]}))
-        self.refused("every job is paused", "reconcile", other)
+        self.report_shared_pause()
         self.post()
         self.assert_not_resumed("shared pause", self.resume_approval())
 
@@ -194,6 +252,267 @@ class ResumeTracerTests(ResumeCase):
         self.resume()
         self.post(502)
         self.assert_not_resumed(f"{self.job_id} is not paused", self.resume_approval(502, form_reference="form-2"))
+
+
+class LostSaveTests(ResumeCase):
+    """The ledger is the evidence and job.json a copy: a crash between a ledger confirmation and the job save is
+    repaired from the confirmed entry without sending again."""
+
+    def setUp(self):
+        super().setUp()
+        self.to_candidate()
+
+    def reconcile(self):
+        return self.ok("reconcile", self.job_id)
+
+    def test_a_crash_after_the_push_was_confirmed_creates_the_pr_with_one_push_in_total(self):
+        self.crash("confirmed push", "publish", self.job_id, self.publish_approval())
+        self.assertEqual((self.publication(), self.published()), (("push-started", None), (1, 0)))
+
+        self.assertIn("reconciled", self.reconcile())
+        self.assertEqual(self.publication(), ("push-started", True))
+        self.ok("publish", self.job_id, self.publish_approval())
+
+        self.assertEqual((self.publication()[0], self.published()), ("confirmed", (1, 1)))
+
+    def test_publish_alone_repairs_a_lost_push_confirmation(self):
+        self.crash("confirmed push", "publish", self.job_id, self.publish_approval())
+        self.ok("publish", self.job_id, self.publish_approval())
+        self.assertEqual((self.publication()[0], self.published()), ("confirmed", (1, 1)))
+
+    def test_a_crash_after_the_pr_was_confirmed_records_it_with_one_create(self):
+        self.crash("confirmed pr_create", "publish", self.job_id, self.publish_approval())
+        self.assertEqual((self.publication()[0], self.record_now()["pr"]), ("pr-started", 1))
+
+        self.reconcile()
+
+        self.assertEqual((self.publication()[0], self.record_now()["pr"], self.published()), ("confirmed", 1, (1, 1)))
+        self.refused("publication already started", "publish", self.job_id, self.publish_approval())
+
+    def test_a_later_round_is_confirmed_from_its_confirmed_push(self):
+        self.set_gh(check="success")
+        self.ok("publish", self.job_id, self.publish_approval())
+        self.ok("advance", self.job_id, "gate")
+        self.assertEqual(self.command("gate", self.job_id).returncode, 0)
+        self.ok("advance", self.job_id, "review")
+        self.on_copilot(review="VERDICT: CHANGES\nCOMMIT: {head}\n\nA finding.\n")
+        self.assertEqual(self.dispatch("reviewer-code", review_write=True).returncode, 0)
+        self.ok("advance", self.job_id, "build")
+        self.build(files={"number.txt": "43\n"})
+        self.checked()
+        self.ok("candidate", self.job_id)
+        self.crash("confirmed push", "publish", self.job_id, self.publish_approval())
+        self.assertEqual(self.publication()[0], "push-started")
+
+        self.reconcile()
+
+        self.assertEqual((self.publication()[0], self.published()), ("confirmed", (2, 1)))
+
+    # ---- a create nobody recorded, and a replaced pull request --------------------
+
+    def replace_pr(self, *, keep=True):
+        """PR 1 is closed and another one is opened on the same branch and head."""
+        [first] = self.gh_state()["prs"]
+        closed = [{**first, "state": "CLOSED"}] if keep else []
+        self.set_gh(prs=[*closed, {**first, "number": 2, "url": first["url"][:-1] + "2"}])
+
+    def assert_abandon_is_the_way_out(self, unknown):
+        self.assertNotEqual(self.job("publish", self.job_id, self.publish_approval()).returncode, 0)
+        self.abandon()
+        self.assertIn(unknown, json.dumps(self.record_now()["abandoned"]["unknown_writes"]))
+        self.assertEqual(self.published(), (1, 1))
+
+    def test_a_pr_whose_number_was_never_saved_is_not_adopted(self):
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                if not replaced:
+                    self.crash("after pr create", "publish", self.job_id, self.publish_approval())
+                else:
+                    self.replace_pr(keep=False)
+                self.refused("still UNKNOWN, nothing was sent", "reconcile", self.job_id)
+                self.assertEqual((self.publication()[0], self.record_now()["pr"], self.published()),
+                                 ("pr-started", None, (1, 1)))
+                self.assertEqual(self.effect_states("pr_create"), ["unknown"])
+        self.assert_abandon_is_the_way_out("pr_create-")
+
+    def test_a_replaced_pr_is_not_confirmed_and_the_job_keeps_its_number(self):
+        self.crash("confirmed pr_create", "publish", self.job_id, self.publish_approval())
+        self.replace_pr()
+
+        self.refused("draft creation outcome stays unconfirmed", "reconcile", self.job_id)
+
+        self.assertEqual((self.publication()[0], self.record_now()["pr"]), ("pr-started", 1))
+        self.assert_abandon_is_the_way_out("draft creation")
+
+
+class FailedCallTests(ResumeCase):
+    """A call that failed proves nothing: reconcile confirms only on positive evidence."""
+
+    def setUp(self):
+        super().setUp()
+        self.to_candidate()
+
+    def test_a_failed_push_stays_unknown_until_origin_shows_the_head(self):
+        hook = self.bare / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o700)
+        self.assertNotEqual(self.job("publish", self.job_id, self.publish_approval()).returncode, 0)
+
+        self.refused("still UNKNOWN, nothing was sent", "reconcile", self.job_id)
+        self.assertEqual((self.paused(), self.effect_states("push")), ((True, "effect unconfirmed"), ["unknown"]))
+        self.assertEqual(self.published(), (0, 0))
+
+        hook.unlink()  # the push did land after all
+        self.git("-C", str(self.worktree), "push", "-q", "origin", f"HEAD:refs/heads/{self.record_now()['branch']}")
+        self.ok("reconcile", self.job_id)
+
+        self.assertEqual((self.publication(), self.effect_states("push")), (("push-started", True), ["confirmed"]))
+        self.assertEqual(self.paused(), (True, "effect unconfirmed"))  # only resume takes the pause away
+
+
+class MergeResumeTests(Resuming, MergeCase):
+    """A marked job under the per-job form with auto_merge on."""
+
+    AUTO_MERGE = True
+
+    def resume_approval(self, comment_id=501, **changes):
+        return super().resume_approval(comment_id, merge_authorized=True, **changes)
+
+    def merge_again(self, reference=RESUMED):
+        self.ok("merge-nominated", self.job_id, self.merge_approval(form_reference=reference))
+
+    def merge_state(self):
+        return self.record_now()["candidate"].get("merge")
+
+    def test_a_comment_edited_before_ready_leaves_no_started_state_and_merges_after_a_resume(self):
+        self.set_gh(**self.edited())
+        self.refused_at(-900, "effect checkpoint refused: nomination edited", "merge-nominated", self.job_id,
+                        self.merge_approval())
+        self.assertEqual((self.merge_state(), self.sent()), (None, []))
+        self.post()
+        self.resume()
+
+        self.merge_again()
+
+        self.assert_merged()
+
+    def test_a_comment_edited_before_the_merge_leaves_no_started_state_and_the_ready_is_not_repeated(self):
+        self.set_gh(on_ready=self.edited())
+        self.refused_at(-900, "effect checkpoint refused: nomination edited", "merge-nominated", self.job_id,
+                        self.merge_approval())
+        self.assertEqual((self.merge_state(), self.sent()), (None, ["ready"]))
+        self.post()
+        self.resume()
+
+        self.merge_again()
+
+        self.assert_merged()
+
+    def test_a_crash_after_the_ready_was_confirmed_merges_with_one_ready(self):
+        self.crash("confirmed pr_ready", "merge-nominated", self.job_id, self.merge_approval())
+        self.assertEqual((self.merge_state(), self.sent()), ("ready-started", ["ready"]))
+
+        self.ok("merge-nominated", self.job_id, self.merge_approval())
+
+        self.assert_merged()
+
+    def test_a_crash_after_the_merge_was_confirmed_is_recorded_without_a_second_merge(self):
+        self.crash("confirmed merge", "merge-nominated", self.job_id, self.merge_approval())
+        self.assertEqual((self.merge_state(), self.record_now()["stage"]), ("started", "approve"))
+
+        self.assertIn("run job merge-nominated again", self.ok("reconcile", self.job_id))
+        self.assertEqual(self.merge_state(), "started")
+        self.ok("merge-nominated", self.job_id, self.merge_approval())
+
+        self.assert_merged()
+        self.assertIn("ended", self.record_now())
+
+    def test_a_failed_ready_stays_unknown_until_the_pr_is_no_draft(self):
+        self.set_gh(fail_ready=True)
+        self.assertNotEqual(self.job("merge-nominated", self.job_id, self.merge_approval()).returncode, 0)
+        self.set_gh(fail_ready=False)
+
+        self.refused("still UNKNOWN, nothing was sent", "reconcile", self.job_id)
+        self.assertEqual((self.merge_state(), self.effect_states("pr_ready")), ("ready-started", ["unknown"]))
+
+        self.set_gh(prs=[{**self.gh_state()["prs"][0], "isDraft": False}])
+        self.ok("reconcile", self.job_id)
+
+        self.assertEqual((self.merge_state(), self.effect_states("pr_ready")), (None, ["confirmed"]))
+
+    def test_a_merge_by_hand_is_never_recorded_as_the_factorys(self):
+        self.crash("before pr merge", "merge-nominated", self.job_id, self.merge_approval())
+        self.set_gh(prs=[{**self.gh_state()["prs"][0], "state": "MERGED"}])
+
+        error = self.refused("merge outcome stays unconfirmed", "reconcile", self.job_id)
+
+        self.assertIn("attribution unknown", error)
+        observed = self.record_now()["merge_observed"]
+        self.assertEqual((observed["state"], observed["attribution"]), ("MERGED", "unknown"))
+        self.assertEqual((self.effect_states("merge"), self.merge_state(), self.record_now()["stage"]),
+                         (["unknown"], "started", "approve"))
+        self.refused("effect checkpoint refused", "merge-nominated", self.job_id, self.merge_approval())
+        self.post()
+        self.refused("escaped effect not terminal", "resume", self.job_id,
+                     self.resume_approval(pause_reason=UNCONFIRMED))
+        self.assertEqual((self.record_now()["stage"], self.sent()), ("approve", ["ready"]))
+
+        output = self.abandon()
+
+        [merge] = [name for name in self.authority()["ledger"] if name.startswith("merge-")]
+        self.assertIn(f"UNKNOWN: {merge}", output)
+        self.assertIn({"effect": merge, "state": "unknown"}, self.record_now()["abandoned"]["unknown_writes"])
+
+
+class SecondFormResumeTests(Resuming, MergeCase):
+    """auto_merge is off: a second form that was recorded with a started merge is spent."""
+
+    def test_after_a_lost_merge_the_maintainer_answers_a_new_second_form(self):
+        spent = self.second_approval()
+        self.crash("confirmed pr_ready", "merge-nominated", self.job_id, spent)
+        self.refused("ready transition outcome is unconfirmed", "merge-inputs", self.job_id)
+
+        self.ok("reconcile", self.job_id)
+
+        self.refused("needs a second form", "merge-nominated", self.job_id, spent)
+        self.assertEqual(self.sent(), ["ready"])
+
+        self.ok("merge-nominated", self.job_id, self.second_approval(form_reference="form-merge-2"))
+
+        self.assertEqual([item["reference"] for item in self.record_now()["merge_forms"]],
+                         ["form-merge-1", "form-merge-2"])
+        self.assert_merged()
+
+
+class OperatorExitTests(ResumeCase):
+    """A pause, or an effect of unknown outcome, is not left behind by clear-pause or by a release."""
+
+    def test_clear_pause_refuses_while_a_marked_job_has_an_unknown_effect(self):
+        self.to_spec()
+        self.on_copilot(role={"kill": True})
+        self.assertNotEqual(self.dispatch("spec-writer").returncode, 0)
+        self.report_shared_pause()
+        status = dict(line.split(": ", 1) for line in self.ok("controller-status").splitlines() if ": " in line)
+        generation = json.loads(status["generation"])
+
+        self.refused(f"not confirmed or abandoned: {self.job_id}", "clear-pause",
+                     self.operator_approval("clear-pause", generation=generation))
+
+        self.abandon()
+        self.ok("clear-pause", self.operator_approval("clear-pause", generation=generation))
+
+    def test_release_refuses_while_a_marked_job_that_holds_no_slot_is_paused(self):
+        self.to_build()
+        self.build(report="STATUS: BLOCKED\n\nThe builder is stuck.\n")
+        self.ok("advance", self.job_id, "needs-human")
+        checks = self.root / "factory" / "checks.sh"
+        checks.write_text(checks.read_text() + "\n# changed\n")
+
+        self.refused(f"release refused; paused nomination jobs: {self.job_id}", "controller-release")
+
+        self.assertEqual(self.paused(), (True, "factory code changed"))
+        self.abandon()
+        self.assertEqual(self.ok("controller-release"), "controller released\n")
 
 
 class UnconfirmedResumeTests(ResumeCase):
@@ -206,7 +525,7 @@ class UnconfirmedResumeTests(ResumeCase):
         self.comments(self.comment(self.COMMENT), self.comment(501))
 
         self.refused("escaped effect not terminal", "resume", self.job_id,
-                     self.resume_approval(pause_reason="an effect's outcome unconfirmed"))
+                     self.resume_approval(pause_reason=UNCONFIRMED))
 
         self.assertEqual(self.paused(), (True, "effect unconfirmed"))
         self.assertEqual(self.records(), {self.COMMENT: "ADMITTED"})
