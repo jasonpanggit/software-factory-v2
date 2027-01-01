@@ -693,8 +693,9 @@ def _version_entries(state_root, job_id):
     except (OSError, ValueError) as exc:
         raise ValidationError("the version record of the job cannot be read") from exc
     entries = value.get("entries") if isinstance(value, dict) else None
-    require(isinstance(entries, list) and all(isinstance(entry, dict) and isinstance(entry.get("files"), dict)
-                                              for entry in entries), "the version record of the job is invalid")
+    require(isinstance(entries, list) and type(value.get("version")) is int and value["version"] == 1
+            and all(isinstance(entry, dict) and isinstance(entry.get("files"), dict) for entry in entries),
+            "the version record of the job is invalid")
     return entries
 
 
@@ -737,7 +738,8 @@ def _keep_pause_note(state_root, job_id, state, new):
         return
     active = state["active"]["key"]
     note = read_intake_note(state_root, path.name)
-    if not new and note is not None and type(note.get("paused_at")) is int and note.get("active", active) == active:
+    if (not new and note is not None and type(note.get("paused_at")) is int and note["paused_at"] > 0
+            and note.get("active", active) == active):
         return
     cause = _CAUSE
     if state["pause_reason"] == "eligibility lost":
@@ -934,7 +936,8 @@ def active_form(job):
     except (AuthorityError, NominationBindingError, NominationStoreError):
         raise ValidationError("the per-job form of the job cannot be read") from None
     note = read_intake_note(context.state_root, f"c-{active['comment_id']}.json")
-    require(note is not None and note.get("key") == active["key"]
+    require(note is not None and type(note.get("version")) is int and note["version"] == 1
+            and note.get("key") == active["key"]
             and isinstance(note.get("form_reference"), str) and DECISION_REF.fullmatch(note["form_reference"])
             and type(note.get("merge_authorized")) is bool,
             "no per-job form is recorded for the job's active comment")
@@ -1343,14 +1346,18 @@ def write_intake_note(state_root, name, value):
 
 
 def _cutoff_note(state_root, issue):
-    """The times of `intake/i-<issue>.json`; {} when there is none. One that cannot be read refuses: an unknown
-    cutoff lets no comment through."""
+    """The times of `intake/i-<issue>.json`; {} when there is none. One that cannot be read, or that holds
+    anything else than a whole well-formed note, refuses: an unknown cutoff lets no comment through."""
     name = f"i-{issue}.json"
     note = read_intake_note(state_root, name)
     if note is None:
         require(not os.path.lexists(Path(state_root) / "intake" / name), "an intake cutoff note cannot be read")
         return {}
-    return {key: note[key] for key in ("ended_at", "rejected_at") if type(note.get(key)) is int}
+    times = {key: value for key, value in note.items() if key != "version"}
+    require(type(note.get("version")) is int and note["version"] == 1 and set(times) <= {"ended_at", "rejected_at"}
+            and all(type(value) is int and value > 0 for value in times.values()),
+            "an intake cutoff note is invalid")
+    return times
 
 
 def note_cutoff(state_root, issue, **times):
@@ -1391,7 +1398,8 @@ def issue_cutoff(state_root, store, jobs, issue, job_id=None):
     if job_id is not None:
         paused = read_intake_note(state_root, f"p-{job_id}.json")
         at = None if paused is None else paused.get("paused_at")
-        times.append(at if type(at) is int else int(time.time()))  # no note: paused now, never resumed
+        # No note, or one without a real time: paused now, never resumed.
+        times.append(at if type(at) is int and at > 0 else int(time.time()))
     return max(times)
 
 

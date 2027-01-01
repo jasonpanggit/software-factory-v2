@@ -320,6 +320,15 @@ class VersionRecordTests(SweepCase):
         (self.state / "intake" / f"v-{self.job_id}.json").unlink()
         self.assertFalse(self.matches())
 
+    def test_a_record_of_another_version_refuses(self):
+        path = self.state / "intake" / f"v-{self.job_id}.json"
+        note = json.loads(path.read_text())
+        for version in (2, "1", True, None):
+            with self.subTest(version=version):
+                write_owner(path, {**note, "version": version})
+                with self.assertRaises(ValidationError):
+                    self.matches()
+
     def test_a_symlink_among_the_enforcing_files_refuses(self):
         (self.root / "factory" / "bin" / "linked.py").symlink_to(self.root / "factory" / "checks.sh")
         with self.assertRaises(ValidationError):

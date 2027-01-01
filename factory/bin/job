@@ -4174,7 +4174,11 @@ def note_abandoned(issue):
 
     context = active_context()
     if context is not None:
-        note_cutoff(context.state_root, issue, ended_at=epoch_seconds())
+        try:
+            note_cutoff(context.state_root, issue, ended_at=epoch_seconds())
+        except ValidationError as exc:  # abandon is the way out and must finish; the bad note keeps refusing
+            print(f"job: warning: {exc}; it is left as it is and refuses every comment of issue #{issue}",
+                  file=sys.stderr)
 
 
 def bound_record_owner(context, safety_record, job_id, issue):

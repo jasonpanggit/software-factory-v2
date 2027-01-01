@@ -11,12 +11,13 @@ import shutil
 import subprocess
 import sys
 import unittest
+from types import SimpleNamespace
 
 from intake_fixtures import AUTHOR_ID, ISSUE, LIMITS, LOGIN, REPOSITORY_ID, IntakeCase, timestamp, write_owner
 from test_intake_admission import INTERRUPT
 
 import _nomination_store
-from _nominated_runner import INTAKE_LIMITS
+from _nominated_runner import INTAKE_LIMITS, issue_cutoff
 from _nomination_authority import NominationAuthority
 from _nomination_provenance import Nomination, bound_digest
 from _nomination_store import Limits, NominationStore
@@ -123,6 +124,42 @@ class ReceiptCase(IntakeCase):
 
 
 class CutoffTests(ReceiptCase):
+    def cutoff_note(self, value):
+        path = self.state / "intake" / f"i-{ISSUE}.json"
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        write_owner(path, value)
+        return path
+
+    def test_a_cutoff_note_with_any_malformed_value_refuses_and_is_never_read_as_no_cutoff(self):
+        self.post(5001, 600)
+        for value in ({"version": 1, "rejected_at": "yesterday"}, {"version": 1, "rejected_at": True},
+                      {"version": 1, "ended_at": 0}, {"version": 1, "ended_at": 1.5},
+                      {"version": 1, "ended_at": None}, {"version": 2, "rejected_at": self.now},
+                      {"version": 1, "rejectd_at": self.now}, {"rejected_at": self.now}):
+            with self.subTest(value=value):
+                self.cutoff_note(value)
+                self.refused("an intake cutoff note is invalid", "intake", ISSUE)
+                self.assertEqual(self.records(), {})
+
+    def test_abandon_still_ends_a_job_whose_cutoff_note_is_malformed(self):
+        self.admitted()
+        path = self.cutoff_note({"version": 1, "rejected_at": "yesterday"})
+        before = path.read_bytes()
+
+        self.abandon()
+
+        self.assertEqual((self.job_json(JOB_ID)["stage"], path.read_bytes()), ("abandoned", before))
+        self.assertEqual(self.events("abandon")[-1]["stage"], "done")
+
+    def test_a_pause_note_without_a_real_time_counts_as_paused_now(self):
+        store = SimpleNamespace(entries=dict)
+        path = self.state / "intake" / "p-001-job.json"
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        for paused_at in (0, -5, "5", True, None):
+            with self.subTest(paused_at=paused_at):
+                write_owner(path, {"version": 1, "paused_at": paused_at})
+                self.assertGreaterEqual(issue_cutoff(self.state, store, [], ISSUE, "001-job"), self.now)
+
     def test_a_comment_older_than_seven_days_is_refused_without_a_record(self):
         self.activate(now=self.now - 10 * DAY)
         self.assertEqual(self.said(5001, 8 * DAY), "rejected stale")
