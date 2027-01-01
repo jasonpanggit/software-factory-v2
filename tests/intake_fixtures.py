@@ -55,8 +55,8 @@ def fail(text="gh: Not Found (HTTP 404)"):
     sys.exit(1)
 
 
-if args[:2] == ["issue", "list"]:
-    print("[]")
+if args[:2] == ["issue", "list"]:  # the queue listing of a case that puts "listed" into the state
+    print(json.dumps(state.get("listed", [])))
     sys.exit(0)
 # A case with "prs" in the state can also view, ready and merge a listed pull request (plan 12-07). "fail_ready"
 # makes `pr ready` fail and "on_ready" replaces keys of the state once it was ready. A required check is listed for
@@ -88,7 +88,8 @@ if args == ["pr", "view", "1", "--json", "state"]:  # the one pull request `fini
 if args[:2] == ["issue", "view"] and args[2] in state["issues"]:
     number, issue = args[2], state["issues"][args[2]]
     print(json.dumps({"number": int(number), "title": issue["title"], "body": issue["body"],
-                      "author": {"login": "reporter"}, "labels": [], "comments": [],
+                      "author": {"login": "reporter"}, "comments": [],
+                      "labels": [{"name": name} for name in issue.get("labels", [])],
                       "state": issue.get("state", "OPEN"),
                       "url": "https://github.com/" + state["repository"] + "/issues/" + number}))
     sys.exit(0)
@@ -339,6 +340,28 @@ def activate(home, *, checkout, repository, repository_id, allowlist, now):
         "repository": repository, "activated_at": now, "allowlist": str(allowlist)}))
     body = {key: value for key, value in record.items() if key != "digest"}
     write_owner(home / RECORD_NAME, signed({**body, "version": 2, "activated_at": now}))
+
+
+# Every activation state other than inactive (D-15).
+NOT_INACTIVE = ("active", "witness only", "witness missing", "unreadable record", "unreadable witness")
+
+
+def leave_state(home, name, activate_account):
+    """Put the inactive account of the temporary `home` into the state `name`; `activate_account()` activates
+    it."""
+    record = Path(home) / RECORD_NAME
+    before = record.read_text()
+    activate_account()
+    if name == "witness only":  # activated, then the version 1 record is back
+        write_owner(record, before)
+    elif name == "witness missing":
+        (Path(home) / WITNESS_NAME).unlink()
+    elif name == "unreadable record":
+        write_owner(record, "not a record\n")
+    elif name == "unreadable witness":
+        write_owner(Path(home) / WITNESS_NAME, "not a witness\n")
+    else:
+        assert name == "active", name
 
 
 class IntakeCase(unittest.TestCase):
