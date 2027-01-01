@@ -303,7 +303,8 @@ skill's new instructions.
 - `nominate`, `model-settings`, `doctor` and the validation runner's `init`,
   `status`, `view` and `prepare` are unguarded. So is the validation proof
   harness (`GitHub.publish` in `_proof_cli.py`, run through
-  `tests/live_validation.py`).
+  `tests/live_validation.py`). On an activated account `nominate`, the runner's
+  steps and the harness are refused (see "Connected nomination intake").
 - `doctor` and `CopilotRoles.invoke` (that harness) do not remove the session
   variables from what they start.
 - The session token is in the orchestrator session's transcript and command
@@ -387,9 +388,184 @@ skill's new instructions.
   stays usable while the state it names is unchanged, as does a copy of a
   `replaces: null` reset approval if the record becomes unreadable again.
 - The comment cutoff trusts the local clock.
-- Durable nomination intake (the Phase 8 store and queue) is not connected.
+- Durable nomination intake is connected only on an activated account (see
+  "Connected nomination intake" below).
   Limits of the Phase 8 modules are listed in the
   [Phase 8 open items](.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md).
+
+## Connected nomination intake
+
+A maintainer's `/factory run` comment enters one durable, deduplicated queue on
+the `/factory single` path and is re-checked before protected effects. It was
+built and tested offline against fakes on one macOS host with Python 3.14.
+Fakes prove nothing about GitHub or a GitHub-routed Copilot session. Linux,
+Python 3.10 and CI were not run. No requirement is marked met here.
+
+### Activation
+
+Installing the code changes nothing. Until `job activate` is run, none of the
+protections in this section apply, and tests that never activate are no evidence
+about the activated path.
+
+```bash
+factory/bin/job activate APPROVAL_FILE
+```
+
+The approval is a single-use, owner-only file of action `activate` that names an
+owner-only allowlist of numeric GitHub user ids outside the repository. The
+operator steps are in the [factory skill](.github/skills/factory/SKILL.md).
+
+- It is account-wide and **one-way**. It writes
+  `~/.software-factory-activation.json`, a genesis header in the store and a
+  version 2 existence record, in that order, under the exclusive state lock.
+  There is no deactivation command: undoing it means deleting the witness by
+  hand and resetting safety state. Older code cannot read these records.
+- A partial, missing or unreadable part refuses everything and never falls back
+  to the old behaviour. Running `job activate` again completes an interrupted
+  activation. After a state reset the account reads `partial` until activated
+  again; comments from before are refused.
+- Comments created at or before the activation, plus the skew margin, are
+  refused.
+- The supervised validation runner (also for grants bound earlier), `nominate`,
+  the proof harness, the development loop, `job create --nominated` and `job
+  retry` are refused. Nominated jobs without the intake marker can only be read
+  back or abandoned. Label runs stay for issues the intake does not hold.
+
+### Commands and paths
+
+"checks": can act on the target, launch a model or run branch code, and applies
+the checks first (activation state, controller session and, for a nomination
+job, its comment, author, effects and code version). "refuses": refused, wholly
+or for what the intake holds. "local only": changes local records, nothing on
+GitHub. "read only": changes nothing. `tests/test_intake_activation.py` fails
+when `job` has a command this table's source does not list.
+
+| Command or path | On an activated account |
+|---|---|
+| `intake`, `intake-next`, `admit` | checks |
+| `advance`, `merge`, `candidate`, `runner-check`, `inject-sandbox-failure` | checks; a nomination job is never recorded merged by `advance` |
+| `resume`, `publish`, `merge-nominated` | checks |
+| `feedback`, `reject`, `agents` | checks; `reject` of a nominated job is refused |
+| `queue`, `create`, `retry`, `record-verified-merge`, `controller-check` | refuses (held issues, nominated creation and retry, a nomination job's read-back or role spawn) |
+| `reject-intake`, `hold`, `park-check`, `sync`, `reconcile`, `abandon`, `allow-new`, `clear-pause` | local only |
+| `state-setup`, `activate`, `controller-init`, `controller-claim`, `controller-release`, `controller-takeover` | local only |
+| `runner-inputs`, `merge-inputs`, `summary`, `controller-status` | read only |
+| dispatch, gate | checks |
+| route | local only |
+| nominate, runner steps, proof harness, factory-loop | refuses |
+| runner verify, recover-admission, cancel-admission | local only |
+| doctor | read only |
+| model-settings | local only |
+| the orchestrator's own gh writes and agent spawns; a role process's own tools; checks.sh running branch code; Git and Copilot hooks | neither checks nor refuses (L2) |
+| a label run's own push and pull request | no nomination checks (D-02) |
+
+### Store limits
+
+| Limit | Value | Reason |
+|---|---|---|
+| Comment age at first receipt | 7 days | D-06; not applied to time spent queued |
+| Clock skew margin | 300 s | tolerated clock difference |
+| Record retention | 30 days | at least age plus skew, so a pruned record loses no cutoff |
+| Tombstone ceiling / kept for resumes | 1000 / 100 | every admission reads all records (P-01) |
+| Audit records | 200 | `audit.json` is unreadable above 65536 bytes |
+| Queue pass | 20 entries, 60 s scan, 24 h long wait | bounds one command |
+| Comment listing | 20 pages of 50, 8 MiB per page | a thread over 1000 comments is refused |
+| Failed checks per round | `max_rounds` (3) | then only a person moves the job |
+| Recovery attempts per job | 3 | then abandon |
+| Concurrency | `concurrency` (1) | a paused or held job keeps its slot |
+
+### What the maintainer accepted at Gate A
+
+The record (`.planning/STATE.md`, "Gate A — Phase 12", 2026-12-31): the
+maintainer typed "grant gate a" after a message listing these items, and it "is
+read as accepting all of them". It is a receipt, not proof of identity.
+
+1. **Checks run branch code as you.** `factory/checks.sh` runs the builder's
+   code in the job worktree. Its environment is stripped, but it has your
+   filesystem and network access.
+2. **Builder shell control (D-04).** The marked builder is started with
+   `--available-tools` limited to file view and edit tools, and
+   `--deny-tool=shell`. Before each launch the factory runs the same profile,
+   model and flags against a loopback provider with `COPILOT_OFFLINE=true` and
+   refuses unless every advertised tool is in that list. Observed offline on
+   Copilot CLI 1.0.88: `--deny-tool=shell` alone still advertises the shell; the
+   `--available-tools` list removes it. Assumed, not shown: a GitHub-routed
+   session applies the same filter. It is not OS isolation. The builder also has
+   no search tool with the model ids tried.
+3. **Comment listing assumptions.** GitHub lists issue comments in ascending id
+   order and adds new ones only at the end; the issue's `comments` count equals
+   the listed total; two identical complete reads mean the listing was stable. A
+   404 for a comment in a readable repository means deleted. A thread over 1000
+   comments, or one that keeps changing, is refused.
+4. **Recovery that ends only in abandon:** a model launch whose outcome is
+   UNKNOWN; a crash during the resume authority transition; three counted
+   recovery attempts; a push, PR or ready whose outcome a read-back cannot
+   confirm; any merge the factory's own command did not confirm, also when the
+   PR shows merged, because a person may have merged it; a builder outcome left
+   UNKNOWN by a takeover; a nomination record that could not be read at
+   takeover; a crash after the PR was created and before its number was saved,
+   so a PR that may be the factory's own is not adopted. **When the checkout
+   that admitted a job is gone,** an approved `job abandon` from another
+   checkout records the job and its effects UNKNOWN, never closed or succeeded,
+   and a new job still needs `allow-new` and a new comment. A hand merge in the
+   seconds between the factory's last check and its merge call may be recorded
+   as the factory's.
+5. **Approvals naming a head you have not seen (D-03).** The publish file and,
+   with `auto_merge` true, the merge file name a head you did not see; the
+   factory session writes them after the per-job form.
+6. **D-07 reading.** "Admitted automatically" means offered automatically at
+   session start and when a job finishes, and admitted only when you approve the
+   per-job form. Nothing is admitted without a form.
+7. **Two extra dashboard labels:** "held — your decision" and "waiting for you".
+8. **L1, accepted:** INTAKE-03, SAFE-01 and SAFE-02 hold only for checkouts that
+   contain Phase 12. Phase 10 code stops only its nomination path, older code
+   stops nothing, and a Phase 10 or 11 checkout can still run an approved state
+   reset.
+9. **L2, accepted as an operational risk.** SAFE-01 cannot make these check or
+   refuse: the orchestrator's own `gh` writes and agent spawns; what a role
+   process does with its own tools (spec, approver and reviewer profiles still
+   list `execute`); `checks.sh` running branch code; Git and Copilot hooks on
+   the session path.
+   Accepting L2 does not by itself mark SAFE-01 met.
+   That is decided at verification.
+10. **Builder attestation (D-04).** For a marked job there is no separate
+    attestation that not being able to run checks is the only blocker: the
+    builder's blocked-only marker plus the per-job form replaces it, and the
+    factory runs the checks. Unmarked jobs are unchanged.
+
+### Other limits
+
+- **Label runs (D-02)** apply no nomination checks, and the builder pushes inside
+  its own process.
+- **Effects inside a role (P-04)** are checked before and after the launch and
+  otherwise stay UNKNOWN.
+- **Approvals are by instruction only.** The orchestrator session writes the
+  files; code checks their content, not who wrote them.
+- **The same OS user is unbounded.** That user, or a role process, can edit or
+  remove the witness, the records, the store, the notes and the allowlist.
+- A nominated job is reviewed by the code reviewer only; the surfaces in the
+  form add no reviewer.
+- A failed required GitHub check on a nomination job leaves only abandon.
+- An issue with two or more finished unmarked jobs cannot be reopened.
+- The concurrency slot is counted per checkout. After a claim override, a gone
+  checkout's unfinished job for another issue does not count.
+- A finished job whose record was not settled in its own checkout can keep that
+  issue blocked elsewhere until an admission runs there.
+- The version check does not cover the interpreter, `git`, `gh`, `copilot`,
+  imported modules or subdirectories of `factory/bin`. Changing a covered file,
+  the factory skill included, pauses every unfinished nomination job.
+- A command killed after pausing a job leaves no pause time; the next command
+  notes it, and a comment posted before then is used up.
+- If origin's base moves while a job with a confirmed push is paused, it cannot
+  publish or make a new candidate: abandon it.
+- The proof harness and the development loop hold the state lock while they run,
+  so `activate` and a state reset are refused `busy`. Older checkouts take no
+  such lock (L1).
+- The dashboard's queue and states are a view with an as-of time. A command
+  refused before it opens the intake leaves the older view, and `running` means
+  only that no pause or hold is recorded.
+- On an activated account, run the offline test suite with a temporary `HOME`:
+  the proof-harness tests use the caller's `HOME` and would refuse.
 
 ### Nominated-code validation report
 

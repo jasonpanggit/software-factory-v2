@@ -365,6 +365,15 @@ class InventoryTests(unittest.TestCase):
     def test_every_command_of_job_is_in_the_inventory(self):
         self.assertEqual(main_commands(), set(COMMANDS))
 
+    def test_the_readme_lists_every_row(self):
+        text = (ROOT / "README.md").read_text().split("\n## Connected nomination intake\n")[1]
+        section = text.split("\n## ")[0]
+        for name in COMMANDS:
+            self.assertIn(f"`{name}`", section)
+        for name in OTHER_PATHS:
+            for part in name.removeprefix("runner verify, ").split(", "):
+                self.assertIn(part, section)
+
     def test_every_row_has_a_kind_and_each_acting_one_names_a_test_that_exists(self):
         modules = {}
         for name, (kind, test) in {**COMMANDS, **OTHER_PATHS}.items():
