@@ -157,6 +157,8 @@ Maintainer decision: "grant gate a", typed after a message that listed the items
 
 Addition 2026-12-31, later: 12-07 hit the same conflict for `record-verified-merge` (unchanged `tests/test_nomination_tracer.py`). The reviewer rejected the connected-context rule alone (a marked job on a non-activated account could still be recorded as merged), and then a `request`-based rule that a job losing its marker would slip past. Rule adopted, including the reviewer's condition, for `publish`, `merge-nominated` and `record-verified-merge`, checked before any write: a job with a `request` block (written only by the connected intake) and no `nomination` marker is refused; a marked job that has `request` or a connected context refuses `record-verified-merge` and needs the form at `publish` and `merge-nominated`. This supersedes the predicate in the paragraph above. Limit: a marked job without `request` on a non-activated account (made only by tests or the runner's test paths) keeps the old behaviour. No test edit.
 
+**Execution record 2027-01-01:** plans 12-01 to 12-08 executed. At `9d1912c` the full offline suite ran in parallel (one process and temporary HOME per test class or method, 10 at a time, real-HOME guard reused): 1424 of 1424 tests, 0 failed, 0 skipped, 0 real-home fallbacks, 957 s, macOS. The runner is a session scratch script, not in the repository; this covers the runs 12-08-SUMMARY.md marks NOT RUN for its executor. Linux, Python 3.10 and CI: NOT RUN.
+
 ## Gate A — Phase 11 (granted 2026-12-30 by the maintainer)
 
 Maintainer decision: "grant_new_session" ("Approve: grant Gate A and execute in a new session"), answered on a form that listed the items below. This is a receipt of the operator's decision, not proof of identity.
