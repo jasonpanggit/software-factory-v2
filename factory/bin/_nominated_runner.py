@@ -568,8 +568,9 @@ NOTE_BYTES = 65536  # one note in <state>/intake/
 VERSION_BYTES = 1024 * 1024  # all version records of one job: a full file list each
 # What a paused marked job stays open to, besides abandon.
 PAUSED_COMMANDS = frozenset({"reconcile", "record-verified-merge", "runner-inputs", "resume"})
-# Commands that act on a marked job's candidate without a per-effect checkpoint of their own.
-COMMENT_CHECKED_COMMANDS = frozenset({"candidate", "runner-check", "gate", "inject-sandbox-failure"})
+# Commands that act on a marked job without a per-effect checkpoint of their own: on its candidate, and `advance`,
+# which fetches, creates the worktree and moves the stage.
+COMMENT_CHECKED_COMMANDS = frozenset({"advance", "candidate", "runner-check", "gate", "inject-sandbox-failure"})
 _INTAKE = None
 # Of the open `intake_context`: the category of its last refusal and whether its last allowlist read failed.
 _CAUSE = None

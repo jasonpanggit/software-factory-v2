@@ -427,6 +427,30 @@ class ChokePointTests(SweepCase):
         self.assertEqual(self.job_json(self.job_id)["stage"], "abandoned")
 
 
+class AdvanceTests(SweepCase):
+    """INTAKE-06: `job advance` has no per-effect checkpoint, so the comment is read again before it acts."""
+
+    def setUp(self):
+        super().setUp()
+        result = self.command("route", self.job_id)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def assert_no_worktree(self, text, reason, *args):
+        self.refused(text, "advance", self.job_id, *args)
+        self.assertEqual(self.paused(), (True, reason))
+        self.assertFalse((self.root / ".worktrees" / self.job_id).exists())
+        self.assertEqual(self.git("branch", "--list", "factory/*"), "")
+        self.assertEqual(self.job_json(self.job_id)["stage"], "intake")
+
+    def test_a_lost_permission_stops_the_worktree_and_pauses_the_job(self):
+        self.set_gh(people={"maintainer": {"id": AUTHOR_ID, "role": "read"}})
+        self.assert_no_worktree("effect checkpoint refused: eligibility lost", "eligibility lost", "spec")
+
+    def test_a_deleted_comment_stops_the_worktree_and_pauses_the_job(self):
+        self.comments()
+        self.assert_no_worktree("effect checkpoint refused: nomination deleted", "nomination deleted", "spec")
+
+
 class OrderTests(SweepCase):
     """The pause is on record before a comment is classified, so it never swallows a comment made afterwards."""
 
