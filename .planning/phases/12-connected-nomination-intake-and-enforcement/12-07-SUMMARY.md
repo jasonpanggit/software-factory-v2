@@ -87,7 +87,7 @@ coverage:
 
 duration: "52min (wall clock, including one 31 min full-suite run)"
 completed: 2027-01-01
-status: halted
+status: complete  # was halted; see "Addition 2027-01-01" at the end
 ---
 
 # Phase 12 Plan 07: Finish or Hold a Marked Job Summary
@@ -187,3 +187,20 @@ The merge and hold paths work offline with fakes. The `record-verified-merge` de
 ## Self-Check: PASSED
 
 The four commits of this plan and the two of the 12-06 item are ancestors of HEAD; the new test file and this SUMMARY exist. PASSED covers these facts only, not the stopped item.
+
+## Addition 2027-01-01: the stopped item is closed, status `complete`
+
+The text above is the record as it stood at the halt. Decided since, by consensus of the orchestrator and the reviewer (STATE.md, "Execution decision 2026-12-31" and its addition), and implemented in `e20fb54`. This is neither option A nor option B above. Checked before any write by `publish`, `merge-nominated` and `record-verified-merge`:
+
+- a job with a `request` block and no `nomination` marker is refused;
+- a marked job with a `request` block, or with a connected intake context, refuses `record-verified-merge` and needs the per-job form (and the second form) at `publish` and `merge-nominated`.
+
+This replaces the "only with a connected context" predicate in `publish` and `merge-nominated`, so the key decision about it and known limit 1 above no longer apply to a connected job: without a context, `merge-nominated` of such a job now writes nothing.
+
+**Remaining limit:** a marked job with no `request` block on a non-activated account (made only by tests or the runner's test paths) keeps the old behaviour.
+
+**Deliverable D5** is now covered: `test_intake_merge.py#HoldTests.test_a_started_merge_is_not_recorded_by_read_back` is unskipped and passes, and `ConnectedJobTests` covers the lost marker, the missing context and the connected job without a `request` block.
+
+**Phase 12 tests changed** (no file older than `5e7193c`): two expected refusal texts for a job on a deactivated account (`test_intake_finish`, `test_intake_merge`, now "nomination state is not connected", and no write), and one for `record-verified-merge` of a hand merge. `IntakeCase.deactivate` was added to `intake_fixtures`.
+
+**Observed**, macOS, Python 3.14.7, temporary HOME: `-m unittest -q test_intake_merge test_nomination_tracer test_effect_checkpoint test_effect_callsites test_disposition_integration_offline test_intake_finish`: 213 tests, OK, 659 s. `git diff --exit-code --diff-filter=MDRT --stat 5e7193c -- tests`: exit 0. **NOT RUN** for `e20fb54`: the full suite, Linux, Python 3.10, CI, real GitHub.
