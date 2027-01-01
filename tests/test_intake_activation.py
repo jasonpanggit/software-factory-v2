@@ -53,10 +53,14 @@ class ActivationTracerTests(ActivationCase):
         self.assertGreaterEqual(record["activated_at"], self.now)
         _safety_state.require_state(self.root, REPOSITORY_ID, verify_genesis=verify, home=str(self.home))
         self.assertEqual(_safety_state.unfinished_actions(str(self.home)), [])
+        marker = self.jobs / ".intake-active.json"  # the page's sign of activation before any status view
+        self.assertTrue(marker.exists())
 
         # A comment newer than the activation by more than the skew margin, read by the same session.
+        marker.unlink()
         self.comments(self.comment(500, created=self.now + 600))
         self.assertIn("comment 500: QUEUED", self.job_at(900, "intake", ISSUE))
+        self.assertTrue(marker.exists())  # any command of the activated account leaves it again
         self.assertEqual(self.records(), {500: "QUEUED"})
         self.assert_no_write()
 

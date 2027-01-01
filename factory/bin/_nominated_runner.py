@@ -1049,6 +1049,7 @@ def activate_intake(root, home, *, allowlist, now):
                     root / "factory" / ".creation.lock", root / "factory" / "jobs").stamp_genesis(
         record["genesis_id"])
     upgrade_record(home, now)
+    mark_intake_active(root)
 
 
 @contextmanager
@@ -1130,10 +1131,24 @@ def intake_context(root, lease, claim=True):
 # ---- the status view of an activated account (D-13, D-14, DASH-04) ----
 
 STATUS_NAME = "intake-status.json"  # in factory/jobs, read by the dashboard page only
+ACTIVE_NAME = ".intake-active.json"  # beside it: the page's sign of activation when there is no status view
 STATUS_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 WORKING_STAGES = ("intake", "spec", "build", "gate", "review", "approve", "merging")
 WAITING_STAGES = ("needs-human", "needs-info")
 HELD_REASONS = {"merge-decision": "merge decision", "escalated": "approver escalated"}
+
+
+def mark_intake_active(root):
+    """Leave in this checkout that the account is activated, apart from the status view: without either the page
+    would read it as never activated. Only the page reads it. A failure warns and changes nothing else."""
+    jobs = Path(root) / "factory" / "jobs"
+    try:
+        jobs.mkdir(exist_ok=True)
+        if not os.path.lexists(jobs / ACTIVE_NAME):
+            with open_directory(jobs) as directory:
+                write_private(directory, ACTIVE_NAME, b'{"version": 1}\n')
+    except (OSError, ValidationError):
+        print("factory: warning: the page's activation marker was not written", file=sys.stderr)
 
 
 def write_intake_status(root, context):
@@ -1141,6 +1156,7 @@ def write_intake_status(root, context):
     it. A failure warns once, leaves an unreadable view in place of the older one where it can (the page then shows
     UNKNOWN) and changes nothing else."""
     jobs = Path(root) / "factory" / "jobs"
+    mark_intake_active(root)
     try:
         value = {"version": 1, "as_of": _status_time(int(time.time())),
                  "repository": context.record["repository"], "entries": _status_entries(jobs, context)}

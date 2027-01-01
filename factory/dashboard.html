@@ -439,8 +439,10 @@ function nominator(job) {
 // ---- Nomination status ---------------------------------------------------
 
 // Factory commands of an activated account write jobs/intake-status.json. It is a view, never authority.
-// `intake` is null without the file and {} when the file cannot be read or has another shape.
+// `intake` is null without the file and {} when the file cannot be read or has another shape. They also leave
+// jobs/.intake-active.json, so that a missing view does not read as an account that was never activated.
 let intake = null
+let activated = false
 let lastQueue = ''
 const INTAKE_STATES = {
   running: 'running', queued: 'queued', paused: 'paused', held: 'held — your decision',
@@ -467,13 +469,16 @@ function checkedIntake(data) {
 async function loadIntake() {
   try {
     const res = await fetch('jobs/intake-status.json', { cache: 'no-store' })
-    if (res.status === 404) return null
+    if (res.status === 404) {
+      activated = (await fetch('jobs/.intake-active.json', { cache: 'no-store' })).status !== 404
+      return null
+    }
     return res.ok ? checkedIntake(JSON.parse(await res.text())) : {}
   } catch { return {} }
 }
 
-// The status entry of an unfinished nominated job, UNKNOWN without one; null for every other card. Only a job
-// of the connected intake has `request`, so one shows the account is activated also without the file.
+// The status entry of an unfinished nominated job, UNKNOWN without one; null for every other card. The marker,
+// or a job with `request` (only the connected intake writes it), shows the account is activated without the view.
 function intakeEntry(job) {
   if (scoped || ['merged', 'rejected', 'cancelled', 'abandoned'].includes(job.stage) ||
       !(job.nomination || (intakeExpected() && job.pipeline === 'nominated'))) return null
@@ -484,7 +489,7 @@ function intakeEntry(job) {
 }
 
 function intakeExpected() {
-  return intake !== null || jobs.some((job) => job.request)
+  return intake !== null || activated || jobs.some((job) => job.request)
 }
 
 // The view can be older than the job record: "running" holds only if the record does not say otherwise, and a

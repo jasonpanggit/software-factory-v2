@@ -461,6 +461,17 @@ class PageTests(unittest.TestCase):
         self.assertFalse(page["hidden"])
         self.assert_unknown(cards(page)["002-old"])
 
+    def test_without_the_file_an_activated_account_with_no_admitted_job_still_shows_unavailable(self):
+        files = page_files([page_job("002-old", marked=False)])
+        files["jobs/.intake-active.json"] = '{"version": 1}\n'
+
+        page = run_page(files)
+
+        self.assertIn("Nomination queue: UNKNOWN", page["queue"])
+        self.assertIn("jobs/intake-status.json is missing", page["queue"])
+        self.assertFalse(page["hidden"])
+        self.assert_unknown(cards(page)["002-old"])
+
     def test_an_unreadable_job_record_is_unknown_whatever_the_older_view_says(self):
         rows = [("running", None), ("paused", "shared safety pause"), ("held", "merge decision"), ("waiting", None)]
         jobs = [page_job(f"00{number}-job") for number in range(1, 5)]

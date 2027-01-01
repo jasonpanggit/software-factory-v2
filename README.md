@@ -574,7 +574,10 @@ read as accepting all of them". It is a receipt, not proof of identity.
 - The dashboard's queue and states are a view with an as-of time. A command
   refused before it opens the intake leaves the older view, and `running` means
   only that no pause or hold is recorded. Without the file, the page knows the
-  account is activated only from a job the intake admitted in this checkout.
+  account is activated from `factory/jobs/.intake-active.json`, which `activate`
+  and every later command of the account leave in their checkout, or from a job
+  the intake admitted. A checkout with none of these (no command run there yet,
+  or `factory/jobs/` removed) shows no queue.
 - On an activated account, run the offline test suite with a temporary `HOME`:
   the proof-harness tests use the caller's `HOME` and would refuse.
 
