@@ -1639,6 +1639,16 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
     require_unprotected_effect(REPO, job_id=retry_of, issue=int(number))
     if expected_job_id is not None:
         require_unprotected_effect(REPO, job_id=expected_job_id)
+    from _safety_state import StateError, activation_state
+
+    activation = activation_state()  # "partial" also covers unreadable
+    activated = activation != "inactive"  # D-15
+    if activated and admission is not None:
+        raise PreDispatchRefused("grant runner is disabled after activation" if activation == "active"
+                                 else str(StateError("partial")))
+    if activated and nominated and session is None:  # D-17
+        raise Refused("job create --nominated is disabled after activation; "
+                      "a nominated job is created only by job admit")
     previous = load(retry_of) if retry_of else None
     policy = job_policy(previous) if previous is not None else worker_policy(CONFIG, nominated)
     require(expected_policy is None or policy == expected_policy,
@@ -1678,6 +1688,8 @@ def cmd_create(number, nominated=False, retry_of=None, issue=None, operator_logi
         if waiting:
             unavailable(f"issue #{number} has abandoned job {waiting[0]}; "
                         "a new job needs the maintainer's approval (allow-new)")
+        if activated and nomination is None and int(number) in held_issues(require_intake()):  # a label job (D-02)
+            unavailable(f"issue #{number} is held by the nomination intake; no label job is created")
         reopen = None  # the finished unmarked job a session approval names (D-11)
         if session is not None:
             approval, note, home = session_checks(session, nomination, number, issue, policy, retired)
@@ -2247,6 +2259,21 @@ def cmd_intake(number):
         raise Refused(f"nomination state refused: {exc}; inspect before recovery") from None
 
 
+def held_issues(context):
+    """The issues the nomination intake of an activated account holds (D-02): those with a queued,
+    admitted-unpublished or unfinished admitted record, and those with an unfinished marked job here."""
+    from _nomination_store import ADMITTED, NON_FINAL, NominationStoreError
+
+    try:
+        records = context.store.entries().values()
+    except NominationStoreError as exc:
+        raise Refused(f"nomination state refused: {exc}; inspect before recovery") from None
+    held = {record["issue"] for record in records if not record["tombstone"]
+            and (record["disposition"] in NON_FINAL
+                 or record["disposition"] == ADMITTED and record["terminal_at"] is None)}
+    return held | {job["issue"] for job in all_jobs() if "nomination" in job and job["stage"] not in TERMINAL}
+
+
 def cmd_queue():
     """Rows in the order to start them. `resume` and `new` rows fit in the
     concurrency slots; the rest show as `hold` until a running job finishes."""
@@ -2265,6 +2292,11 @@ def cmd_queue():
     released = {name for name, record in retired.items() if record["allowed"] or record["issue"] is None}
     nominated = {j["issue"] for j in all_current if j.get("pipeline") == "nominated"}
     excluded_issues = nominated | retired_issue_numbers(REPO)
+    from _nominated_runner import active_context
+
+    context = active_context()
+    if context is not None:  # activated: what the intake holds is no label run (D-02)
+        excluded_issues |= held_issues(context)
     # A live job of an issue wins over an abandoned one.
     jobs = {j["issue"]: j for j in sorted(all_current, key=lambda job: job.get("stage") != "abandoned")
             if j["issue"] not in nominated and not (j.get("stage") == "abandoned" and j["id"] in released)}
@@ -3223,6 +3255,10 @@ def cmd_park_check(job):
 
 
 def cmd_retry(job):
+    from _safety_state import activation_state
+
+    if job.get("pipeline") == "nominated" and activation_state() != "inactive":  # D-17: no second attempt
+        raise Refused("job retry is disabled after activation; abandon the job and post a new /factory run comment")
     require_confirmed_outcome(job)
     if job["id"] not in _locks:
         job = load(job["id"])

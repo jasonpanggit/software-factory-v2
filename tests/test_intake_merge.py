@@ -340,7 +340,7 @@ class ConnectedJobTests(MergeCase):
     def test_a_request_job_that_lost_its_marker_is_not_merged_or_recorded(self):
         approval = self.second_approval()
         self.drop("nomination")
-        self.assert_refused_before_anything("no nomination marker", approval)
+        self.assert_refused_before_anything("not admitted through the nomination intake", approval)  # 12-10
         self.assert_refused_before_anything("no nomination marker", self.started_merge_receipt(),
                                             command="record-verified-merge")
 

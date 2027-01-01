@@ -183,6 +183,8 @@ CONTROLLER_TOKEN = "FACTORY_CONTROLLER"
 CONTROLLER_NONCE = "FACTORY_CONTROLLER_COMMAND"
 # The ways out of a shared pause (D-07); every other command is refused while one is recorded.
 PAUSE_EXEMPT = frozenset({"reconcile", "clear-pause", "abandon", "controller-release", "record-verified-merge"})
+# What an unmarked nominated job stays open to on an activated account, besides abandon (D-17).
+UNMARKED_COMMANDS = frozenset({"reconcile", "record-verified-merge", "runner-inputs"})
 _REFUSAL_TEXT = {"not holder": "not the controller", "contended": "controller busy"}
 # The session of the running command, kept here while the token and nonce are out of os.environ.
 _CONTROLLER = None
@@ -294,6 +296,10 @@ class _ControllerLease:
         if self.verify_origin and not abandon and "worktree" in job:
             self._require_worktree_origin(job["worktree"], repository)
         if not abandon and self.record.get("version") == 2:  # activated (D-15)
+            # D-17: a nominated job the intake did not admit gets no further launch or change, and no marker.
+            if job.get("pipeline") == "nominated" and "nomination" not in job and command not in UNMARKED_COMMANDS:
+                raise ControllerRefused("job was not admitted through the nomination intake; "
+                                        "only abandon and reading back its outcomes are left")
             self._require_unpaused(job, command)
 
     def _require_unpaused(self, job, command):
