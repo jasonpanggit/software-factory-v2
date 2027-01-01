@@ -153,6 +153,8 @@ Maintainer decision: "grant gate a", typed after a message that listed the items
 
 **Accepted (items 1 to 10 of `12-01-PLAN.md`):** activation is one-way; (6) D-07 "admitted automatically" means offered automatically at session start and on job completion, admitted only on the per-job form; (8) limit L1: INTAKE-03, SAFE-01 and SAFE-02 hold only for checkouts containing Phase 12; (9) limit L2 as an operational risk that does **not** mark SAFE-01 met; (1) checks run branch code as the maintainer; (2) the builder shell control and its assumption; (3) the comment-listing assumptions; (4) the abandon-only recovery cases and the narrow hand-merge window; (5) approvals naming unseen heads; (7) two extra dashboard labels; (10) the builder's blocked-only marker plus the per-job form replaces the separate attestation for marked jobs.
 
+**Execution decision 2026-12-31 (consensus, under the maintainer's "as long as there is a consensus, proceed"):** plan 12-06 stopped because requiring the per-job form at `publish` unconditionally breaks existing `tests/test_effect_checkpoint.py`. The orchestrator and the rubber-duck reviewer agreed: `publish` and `merge-nominated` require the form whenever the nomination intake context is connected, checked before either command writes anything. With no context the effect checkpoint refuses before any effect on the CLI. Limit: a hand-configured in-process Python call is not covered. No test edit.
+
 ## Gate A — Phase 11 (granted 2026-12-30 by the maintainer)
 
 Maintainer decision: "grant_new_session" ("Approve: grant Gate A and execute in a new session"), answered on a form that listed the items below. This is a receipt of the operator's decision, not proof of identity.
