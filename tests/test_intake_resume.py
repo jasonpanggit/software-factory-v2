@@ -59,7 +59,10 @@ real_save = values["save_durable"]
 def save_durable(job, operation):
     if point == "before resume record" and operation == "resume":
         os._exit(9)
-    return real_save(job, operation)
+    saved = real_save(job, operation)
+    if point == "after resume record" and operation == "resume":
+        os._exit(9)
+    return saved
 
 
 _effect_checkpoint.effect_checkpoint, values["gh"], values["save_durable"] = checkpoint, gh, save_durable
@@ -801,6 +804,31 @@ class InterruptedResumeTests(TakeoverCase):
         self.assertEqual((entry["state"], entry["reason"]), ("UNKNOWN", "the job can only be abandoned"))
 
         self.abandon()
+
+
+    def test_a_resume_recorded_but_not_marked_done_is_settled_by_reconcile_and_by_abandon(self):
+        self.to_candidate()
+        self.pause_after_the_push()
+        self.post()
+        self.crash("after resume record", "resume", self.job_id, self.resume_approval())
+        self.assertEqual([entry["comment_id"] for entry in self.record_now()["resumes"]], [501])
+        [unfinished] = unfinished_actions(str(self.home))
+        self.assertEqual((unfinished["action"], unfinished["subject"]), ("resume", self.job_id))
+
+        for way in ("reconcile", "abandon"):
+            with self.subTest(way=way):
+                if way == "reconcile":
+                    self.ok("reconcile", self.job_id)
+                    self.assertEqual(unfinished_actions(str(self.home)), [])
+                    # The same crash state again, for abandon.
+                    for path in (self.state / "events").iterdir():
+                        event = json.loads(path.read_text())
+                        if (event.get("action"), event.get("stage")) == ("resume", "done"):
+                            path.unlink()
+                    self.assertEqual(len(unfinished_actions(str(self.home))), 1)
+                else:
+                    self.abandon()
+                    self.assertEqual(unfinished_actions(str(self.home)), [])
 
 
 class ClaimEpochTests(TakeoverCase):

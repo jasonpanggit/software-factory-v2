@@ -782,6 +782,8 @@ def cmd_reconcile_marked(job):
     from _nominated_runner import reconcile_marked
 
     context = require_intake()
+    finish_resume_actions(context.state_root.parent, job["id"],
+                          [entry["comment_id"] for entry in job.get("resumes", [])])
     try:
         reconcile_marked(context, job, github_read_back(job), epoch_seconds)
     except FenceError as exc:
@@ -2921,6 +2923,17 @@ def github_read_back(job):
                             view_pr=lambda: view_pr(job, repository), merge_seen=merge_seen)
 
 
+def finish_resume_actions(home, job_id, recorded=None):
+    """A crash after a resume was saved, or an abandon, leaves its action unfinished although nothing is left to
+    run again: mark those done. With `recorded`, only the resumes whose comment is on the job's record."""
+    from _safety_state import finish_action, unfinished_actions
+
+    for item in unfinished_actions(home):
+        if (item["action"], item["subject"]) == ("resume", job_id) and (
+                recorded is None or (item.get("fields") or {}).get("comment_id") in recorded):
+            finish_action(home, item["name"], at=epoch_seconds())
+
+
 def cmd_resume(job, path):
     """D-10, D-12, INTAKE-07: put a paused marked job under a fresh comment on one approval that names the pause
     reason shown. The recovery gate, the only caller of the resume write path, does it only when every effect is
@@ -4174,6 +4187,7 @@ def retire_job(state_root, safety_record, job_id, approval_path, approval, exist
     save_durable(job, "abandon")
     if not foreign:
         note_abandoned(job["issue"])
+    finish_resume_actions(home, job_id)
     finish_action(home, started, at=epoch_seconds())
     detail = job.get("abandoned") or {}
     print(f"{job_id}: abandoned (was {detail.get('from', 'unknown')})")
@@ -4300,6 +4314,7 @@ def retire_unrecorded_job(state_root, safety_record, job_id, approval_path, appr
         except NominationStoreError as exc:
             raise Refused(f"nomination state refused: {exc}; inspect before recovery") from None
     note_abandoned(issue)
+    finish_resume_actions(home, job_id)
     finish_action(home, started, at=epoch_seconds())
     print(f"{job_id}: abandoned; its job record is {kind} here")
     print("pull request, worktree and effects: UNKNOWN")
