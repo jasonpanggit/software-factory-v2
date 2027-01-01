@@ -2411,7 +2411,9 @@ def cmd_runner_check(job, approval_path):
     prior = job.get("runner_check") or {}
     require(prior.get("status") != "started",
             "a runner check was interrupted; inspect before recovery")
-    if "nomination" in job:  # D-04
+    if "nomination" in job:  # D-04: a bounded number of failed checks, and no READY report
+        from _nominated_runner import require_checks_left
+        require_checks_left(job, CONFIG["max_rounds"])
         require_handoff(job)
     inputs = runner_inputs(job)
     try:

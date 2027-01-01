@@ -291,6 +291,9 @@ def main():
         lease.require_job(job, command="dispatch", role=args.role)
         if "nomination" in job and args.role == "intake":
             raise ValueError("this job's intake was accepted in the per-job form; no intake agent runs for it")
+        if "nomination" in job and args.role == "builder":  # D-04
+            from _nominated_runner import require_checks_left
+            require_checks_left(job, config["max_rounds"])
         if not shutil.which("copilot"):
             raise ValueError("Copilot CLI is not installed")
         model = argv[argv.index("--model") + 1]

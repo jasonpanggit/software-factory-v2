@@ -915,6 +915,15 @@ def require_form(job, approval):
             "approval does not carry the reference of the job's per-job form")
 
 
+def require_checks_left(job, limit):
+    """D-04: the factory's checks of a marked job may fail `limit` times in one round. After that neither the
+    builder nor the checks run again; only a human moves the job on."""
+    failed = sum(1 for item in job.get("runner_check_attempts") or []
+                 if item["inputs"]["round"] == job["round"] and item["status"] != "PASS")
+    require(failed < limit, f"the factory's checks failed {failed} times in round {job['round']}; "
+                            f"run job advance {job['id']} needs-human")
+
+
 @contextmanager
 def intake_context(root, lease, claim=True):
     """Connect the Phase 8 store and the per-effect checkpoint to one checked command of an activated account.
