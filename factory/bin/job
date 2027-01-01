@@ -13,6 +13,7 @@ Usage:
   job intake-next                offer the oldest queued comment for the maintainer's per-job form
   job admit <approval>           admit that comment as a job on the maintainer's approval
   job reject-intake <approval>   close that nomination on the maintainer's rejection
+  job reset-cutoff <issue> <approval>  replace an unreadable or invalid cutoff note of an issue, as of now
   job create <issue>             new job for an open `factory` issue; prints the job id
   job create --nominated <issue>  new single-issue job without queue intake
   job candidate <job>            validate and commit a builder's local changes
@@ -2220,6 +2221,40 @@ def cmd_reject_intake(path):
     print(f"comment {comment_id}: rejected; only a newer {COMMAND} comment can ask again")
 
 
+def cmd_reset_cutoff(number, path):
+    """The approved way out of a cutoff note that cannot be read or is invalid, which refuses every comment of its
+    issue. What it held is unknown, so the cutoff becomes now: nothing posted or queued before this starts or
+    resumes work."""
+    from _nominated_runner import cutoff_note_broken, replace_cutoff_note
+    from _nomination_store import NominationStoreError
+    from _safety_state import finish_action, start_action, unfinished_actions, use_approval
+
+    context = require_intake()
+    with controller_refusals():
+        approval = read_operator_approval(path, context.record, "reset-cutoff", "issue")
+        require(type(approval["issue"]) is int and approval["issue"] == number > 0,
+                "reset-cutoff approval names another issue")
+        reconcile_intake(context)  # takes the creation lock
+        home = context.state_root.parent
+        interrupted = any((item["action"], item["subject"]) == ("reset-cutoff", str(number))
+                          for item in unfinished_actions(home))
+        require(interrupted or cutoff_note_broken(context.state_root, number),
+                f"the cutoff note of issue #{number} can be read; there is nothing to recover")
+        require(not (context.state_root / "intake" / f"i-{number}.json").is_dir(),
+                f"the cutoff note of issue #{number} is a directory; inspect before recovery")
+        started = start_action(home, "reset-cutoff", subject=str(number), at=epoch_seconds(), fields=approval)
+        use_approval(path)
+        try:
+            for record in context.store.queued():  # first: until the note is written, everything still refuses
+                if record["issue"] == number:
+                    context.store.mark_invalid(record["key"], creation_lock=_creation_lock)
+        except NominationStoreError as exc:
+            raise Refused(f"nomination state refused: {exc}; inspect before recovery") from None
+        replace_cutoff_note(context.state_root, number, epoch_seconds())
+        finish_action(home, started, at=epoch_seconds())
+    print(f"issue #{number}: cutoff recovered; only a newer /factory run comment can start or resume work")
+
+
 def cmd_intake(number):
     """D-01, D-16: queue the fresh `/factory run` comments of one issue, oldest first. It admits nothing and
     writes nothing to GitHub. The listing is only a pointer: `receive` fetches every candidate again."""
@@ -4177,8 +4212,8 @@ def note_abandoned(issue):
         try:
             note_cutoff(context.state_root, issue, ended_at=epoch_seconds())
         except ValidationError as exc:  # abandon is the way out and must finish; the bad note keeps refusing
-            print(f"job: warning: {exc}; it is left as it is and refuses every comment of issue #{issue}",
-                  file=sys.stderr)
+            print(f"job: warning: {exc}; it is left as it is and refuses every comment of issue #{issue} until an "
+                  f"approved `job reset-cutoff {issue}`", file=sys.stderr)
 
 
 def bound_record_owner(context, safety_record, job_id, issue):
@@ -4442,6 +4477,8 @@ def main(argv):
             cmd_admit(args[0])
         elif cmd == "reject-intake" and len(args) == 1:
             cmd_reject_intake(args[0])
+        elif cmd == "reset-cutoff" and len(args) == 2 and args[0].isdigit():
+            cmd_reset_cutoff(int(args[0]), args[1])
         elif cmd == "create" and len(args) == 1 and args[0].isdigit():
             cmd_create(args[0])
         elif cmd == "create" and len(args) >= 2 and args[0] == "--nominated" and args[1].isdigit():

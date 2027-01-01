@@ -141,6 +141,64 @@ class CutoffTests(ReceiptCase):
                 self.refused("an intake cutoff note is invalid", "intake", ISSUE)
                 self.assertEqual(self.records(), {})
 
+    def test_an_approved_recovery_of_a_bad_cutoff_note_lets_only_newer_comments_start_work(self):
+        self.assertEqual(self.said(5001, 600), "QUEUED")
+        self.cutoff_note({"version": 1, "ended_at": "unknown"})
+        self.post(5002, 300)
+        self.refused("an intake cutoff note is invalid", "intake", ISSUE)
+        other = self.operator_approval("reset-cutoff", issue=8)
+        self.refused("reset-cutoff approval names another issue", "reset-cutoff", ISSUE, other)
+        self.assertTrue(other.exists())
+        approval = self.operator_approval("reset-cutoff", issue=ISSUE)
+
+        self.ok("reset-cutoff", ISSUE, approval)
+
+        self.assertFalse(approval.exists())
+        self.assertGreaterEqual(self.note(f"i-{ISSUE}.json")["rejected_at"], self.now)
+        self.assertEqual(self.record(5001)["disposition"], "INVALID")  # queued before the recovery
+        self.assertEqual([event["stage"] for event in self.events("reset-cutoff")], ["started", "done"])
+        self.assertEqual(self.said(5003, 60), "IGNORED_DUPLICATE")
+        self.post(5004, -400)  # newer than the recovery by more than the skew margin
+        self.assertIn("comment 5004: QUEUED", self.job_at(450, "intake", ISSUE))
+
+    def test_a_cutoff_note_that_can_be_read_is_not_recovered_and_the_approval_is_kept(self):
+        self.cutoff_note({"version": 1, "rejected_at": self.now - 600})
+        approval = self.operator_approval("reset-cutoff", issue=ISSUE)
+
+        self.refused("there is nothing to recover", "reset-cutoff", ISSUE, approval)
+
+        self.assertTrue(approval.exists())
+        self.assertEqual(self.events("reset-cutoff"), [])
+
+    def test_a_cutoff_note_that_cannot_be_read_is_recovered_too(self):
+        path = self.cutoff_note({"version": 1, "rejected_at": self.now})
+        target = self.tools / "elsewhere.json"
+        write_owner(target, {"version": 1, "rejected_at": self.now})
+
+        def link():
+            path.unlink()
+            path.symlink_to(target)
+
+        for comment_id, name, damage in ((5001, "not JSON", lambda: path.write_text("{")),
+                                         (5002, "open to others", lambda: path.chmod(0o644)), (5003, "a link", link)):
+            with self.subTest(damage=name):
+                damage()
+                self.post(comment_id, 600)
+                self.refused("an intake cutoff note cannot be read", "intake", ISSUE)
+                self.ok("reset-cutoff", ISSUE, self.operator_approval("reset-cutoff", issue=ISSUE))
+                self.assertFalse(path.is_symlink())
+                self.assertGreaterEqual(self.note(f"i-{ISSUE}.json")["rejected_at"], self.now)
+        self.assertEqual(json.loads(target.read_text())["rejected_at"], self.now)  # the link's target is left alone
+
+    def test_a_recovery_that_stopped_after_writing_is_completed_by_running_it_again(self):
+        self.cutoff_note({"version": 1})
+        approval = self.operator_approval("reset-cutoff", issue=ISSUE)
+        self.patched("reset-cutoff", ISSUE, approval, crash_at="_nominated_runner.replace_cutoff_note", code=86)
+
+        self.ok("reset-cutoff", ISSUE, self.operator_approval("reset-cutoff", issue=ISSUE))
+
+        self.assertNotIn("reset-cutoff", self.ok("controller-status"))
+
     def test_abandon_still_ends_a_job_whose_cutoff_note_is_malformed(self):
         self.admitted()
         path = self.cutoff_note({"version": 1, "rejected_at": "yesterday"})

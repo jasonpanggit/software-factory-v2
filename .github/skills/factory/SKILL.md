@@ -711,6 +711,10 @@ it: ask for an approved takeover (it flags every job in `build`, D-09).
   reconcile <id>`, or abandon), then clear the pause.
 - An unconfirmed write: `factory/bin/job reconcile <id>` (no approval needed; it
   only reads). If it stays unknown, abandon.
+- An "intake cutoff note" that cannot be read or is invalid: `reset-cutoff` for
+  that issue. The form says that queued comments of the issue are closed and that
+  only a comment posted after this recovery (plus 5 minutes) starts or resumes
+  work.
 - An interrupted operator action listed by `controller-status`: run it again
   with a new approval.
 
@@ -735,6 +739,7 @@ number.
 | `activate` | `allowlist` (its absolute path) | `job activate <file>` |
 | `admit` | `issue`, `comment_id`, `target_job`, `issue_digest`, `model_policy` (all from `intake-next`), `intake_acceptance`, `reopen_job`, `merge_authorized` | `job admit <file>` |
 | `reject-intake` | `issue`, `comment_id` | `job reject-intake <file>` |
+| `reset-cutoff` | `issue` | `job reset-cutoff <issue> <file>` |
 | `resume` | `job`, `issue`, `comment_id`, `pause_reason` (as printed), `form_reference` (new for this job), `merge_authorized` (equal to `auto_merge`) | `job resume <job> <file>` |
 
 For `activate` on an account that reads `partial`, `controller-status` refuses:

@@ -216,6 +216,7 @@ and runs the command. The keys and the form texts are under
 | `controller-status` shows `barrier: mode 0` | `job controller-takeover` with no file first; nothing is taken over. | none |
 | A job will never finish, is missing or unreadable, or is from before the safety state | `job abandon JOB APPROVAL_FILE` | `abandon` |
 | A new job is wanted for an abandoned job's issue | `job allow-new JOB APPROVAL_FILE` | `allow-new` |
+| Every comment of an issue is refused for an unreadable or invalid intake cutoff note (activated accounts) | `job reset-cutoff ISSUE APPROVAL_FILE`. The cutoff becomes now and the issue's queued comments are closed; only a newer comment starts or resumes work. | `reset-cutoff` |
 | A shared pause or barrier | Reconcile or abandon the jobs it names, then `job clear-pause APPROVAL_FILE`. | `clear-pause` |
 | Safety state is lost or unreadable, or the target repository changes | The reset below | `state-reset` |
 | `controller-status` lists an unfinished operator action | Run it again with a new approval. | the same action |
@@ -450,7 +451,7 @@ when `job` has a command this table's source does not list.
 | `resume`, `publish`, `merge-nominated` | checks |
 | `feedback`, `reject`, `agents` | checks; `reject` of a nominated job is refused |
 | `queue`, `create`, `retry`, `record-verified-merge`, `controller-check` | refuses (held issues, nominated creation and retry, a nomination job's read-back or role spawn) |
-| `reject-intake`, `hold`, `park-check`, `sync`, `reconcile`, `abandon`, `allow-new`, `clear-pause` | local only |
+| `reject-intake`, `reset-cutoff`, `hold`, `park-check`, `sync`, `reconcile`, `abandon`, `allow-new`, `clear-pause` | local only |
 | `state-setup`, `activate`, `controller-init`, `controller-claim`, `controller-release`, `controller-takeover` | local only |
 | `runner-inputs`, `merge-inputs`, `summary`, `controller-status` | read only |
 | dispatch, gate | checks |

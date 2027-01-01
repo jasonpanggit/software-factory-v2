@@ -439,6 +439,7 @@ COMMANDS = {
                                     "test_controller_check_takes_no_role_for_a_nomination_job"),
     "controller-release": ("local only", None),
     "controller-takeover": ("local only", None),
+    "reset-cutoff": ("local only", None),
     "reconcile": ("local only", None),
     "clear-pause": ("local only", None),
     "abandon": ("local only", None),

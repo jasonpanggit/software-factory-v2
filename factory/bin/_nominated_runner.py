@@ -1382,6 +1382,31 @@ def _cutoff_note(state_root, issue):
     return times
 
 
+def cutoff_note_broken(state_root, issue):
+    try:
+        _cutoff_note(state_root, issue)
+    except ValidationError:
+        return True
+    return False
+
+
+def replace_cutoff_note(state_root, issue, at):
+    """Write a cutoff of `at` over a note that cannot be used, for the approved `reset-cutoff`. It replaces in one
+    step whatever is at the name, a link or a file open to others too, so there is never a moment without a note."""
+    temporary = f"i-{issue}.json.new"
+    directory = Path(state_root) / "intake"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    content = (json.dumps({"version": 1, "ended_at": at, "rejected_at": at}, sort_keys=True) + "\n").encode()
+    with open_directory(directory) as handle:
+        try:
+            os.unlink(temporary, dir_fd=handle)
+        except FileNotFoundError:
+            pass
+        write_private(handle, temporary, content, replace=False)
+        os.replace(temporary, f"i-{issue}.json", src_dir_fd=handle, dst_dir_fd=handle)
+        os.fsync(handle)
+
+
 def note_cutoff(state_root, issue, **times):
     """Keep the latest `ended_at` and `rejected_at` of one issue."""
     found = _cutoff_note(state_root, issue)
