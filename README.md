@@ -422,8 +422,11 @@ operator steps are in the [factory skill](.github/skills/factory/SKILL.md).
   hand and resetting safety state. Older code cannot read these records.
 - A partial, missing or unreadable part refuses everything and never falls back
   to the old behaviour. Running `job activate` again completes an interrupted
-  activation. After a state reset the account reads `partial` until activated
-  again; comments from before are refused.
+  activation, one whose existence record is still version 1. A completed
+  activation is never repeated: damaged version 2 state is refused, so a lost
+  store is not recreated empty, and only an approved state reset recovers it.
+  After a state reset the account reads `partial` until activated again;
+  comments from before are refused.
 - Comments created at or before the activation, plus the skew margin, are
   refused.
 - The supervised validation runner (also for grants bound earlier), `nominate`,
@@ -560,11 +563,14 @@ read as accepting all of them". It is a receipt, not proof of identity.
 - If origin's base moves while a job with a confirmed push is paused, it cannot
   publish or make a new candidate: abandon it.
 - The proof harness and the development loop hold the state lock while they run,
-  so `activate` and a state reset are refused `busy`. Older checkouts take no
-  such lock (L1).
+  also before any safety state exists (they leave the empty lock file), so
+  `state-setup`, `activate` and a state reset are refused `busy`. Older
+  checkouts take no such lock (L1), and neither does the development loop in a
+  checkout without `factory/bin/_safety_state.py`.
 - The dashboard's queue and states are a view with an as-of time. A command
   refused before it opens the intake leaves the older view, and `running` means
-  only that no pause or hold is recorded.
+  only that no pause or hold is recorded. Without the file, the page knows the
+  account is activated only from a job the intake admitted in this checkout.
 - On an activated account, run the offline test suite with a temporary `HOME`:
   the proof-harness tests use the caller's `HOME` and would refuse.
 
