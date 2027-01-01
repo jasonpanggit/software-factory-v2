@@ -128,6 +128,12 @@ class ActivationRefusalTests(ActivationCase):
         self.ok("activate", approval)
         self.assertEqual(self.state_of(), "active")
 
+    def test_an_unavailable_ledger_is_refused_before_anything_is_consumed(self):
+        (self.home / ".factory-nomination-ledger" / "state.json").unlink()
+        approval = self.approve()
+        self.not_activated("ledger is unavailable", approval)
+        self.assertTrue(approval.exists())
+
     def test_a_checked_command_holding_the_state_lock_refuses_activation(self):
         approval = self.approve()
         with _safety_state.locked(exclusive=False, home=str(self.home)):  # what every checked command holds
