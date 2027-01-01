@@ -368,6 +368,14 @@ class LostSaveTests(ResumeCase):
         self.ok("publish", self.job_id, self.publish_approval())
         self.assertEqual((self.publication()[0], self.published()), ("confirmed", (1, 1)))
 
+    def test_a_wrong_form_is_refused_before_a_lost_push_confirmation_is_repaired(self):
+        self.crash("confirmed push", "publish", self.job_id, self.publish_approval())
+        path = self.jobs / self.job_id / "job.json"
+        before = path.read_bytes()
+        self.refused("does not carry the reference", "publish", self.job_id,
+                     self.publish_approval(form_reference="form-other"))
+        self.assertEqual((path.read_bytes(), self.published()), (before, (1, 0)))
+
     def test_a_crash_after_the_pr_was_confirmed_records_it_with_one_create(self):
         self.crash("confirmed pr_create", "publish", self.job_id, self.publish_approval())
         self.assertEqual((self.publication()[0], self.record_now()["pr"]), ("pr-started", 1))
@@ -515,6 +523,24 @@ class MergeResumeTests(Resuming, MergeCase):
 
         self.assert_merged()
         self.assertIn("ended", self.record_now())
+
+    def assert_wrong_form_changes_nothing(self, approval):
+        path = self.jobs / self.job_id / "job.json"
+        before, sent = path.read_bytes(), self.sent()
+        self.refused("does not carry the reference", "merge-nominated", self.job_id, approval)
+        self.assertEqual((path.read_bytes(), self.sent()), (before, sent))
+
+    def test_a_wrong_form_is_refused_before_a_confirmed_ready_is_aligned(self):
+        self.crash("confirmed pr_ready", "merge-nominated", self.job_id, self.merge_approval())
+        self.assert_wrong_form_changes_nothing(self.merge_approval(form_reference="form-other"))
+        self.assertEqual(self.merge_state(), "ready-started")
+
+    def test_a_wrong_form_is_refused_before_a_confirmed_merge_is_recorded(self):
+        self.crash("confirmed merge", "merge-nominated", self.job_id, self.merge_approval())
+        for reference in ("form-other", None):
+            with self.subTest(reference=reference):
+                self.assert_wrong_form_changes_nothing(self.merge_approval(form_reference=reference))
+        self.assertEqual((self.merge_state(), self.record_now()["stage"]), ("started", "approve"))
 
     def test_a_failed_ready_stays_unknown_until_the_pr_is_no_draft(self):
         self.set_gh(fail_ready=True)

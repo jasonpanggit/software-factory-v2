@@ -2994,6 +2994,19 @@ def cmd_publish(job, approval_path):
     from _effect_checkpoint import bind_digest, effect_checkpoint  # per-effect checkpoint (DR-04)
     require(job.get("pipeline") == "nominated" and job["stage"] == "build",
             "publish requires a nominated job in the build stage")
+    # D-03: the per-job form is checked before anything is written or sent. A marked job without a request block
+    # on an account with no intake context keeps the old behaviour: the push checkpoint below refuses it, before
+    # any effect.
+    approval = None
+    if ("nomination" in job or "request" in job) and connected_nomination(job):
+        from _nominated_runner import require_form
+
+        try:
+            approval = json.loads(Path(approval_path).read_text())
+        except (OSError, ValueError) as exc:
+            raise Refused("publication approval is missing or invalid") from exc
+        require(isinstance(approval, dict), "publication approval does not match this candidate")
+        require_form(job, approval)
     # The continuation after a pause exists only with a connected intake context: `resume` and the ledger
     # alignment need it.
     connected = False
@@ -3010,10 +3023,11 @@ def cmd_publish(job, approval_path):
             "publication already started or candidate is missing; inspect before recovery")
     if first_line(job_dir(job["id"]) / "build.md") == "STATUS: BLOCKED":
         check_committed_runner_evidence(job)
-    try:
-        approval = json.loads(Path(approval_path).read_text())
-    except (OSError, ValueError) as exc:
-        raise Refused("publication approval is missing or invalid") from exc
+    if approval is None:
+        try:
+            approval = json.loads(Path(approval_path).read_text())
+        except (OSError, ValueError) as exc:
+            raise Refused("publication approval is missing or invalid") from exc
     require(isinstance(approval, dict) and approval.get("publish") is True
             and type(approval.get("issue")) is int and approval["issue"] == job["issue"]
             and approval.get("branch") == job["branch"]
@@ -3021,12 +3035,6 @@ def cmd_publish(job, approval_path):
             and isinstance(approval.get("repository"), str)
             and isinstance(approval.get("operator"), str),
             "publication approval does not match this candidate")
-    # D-03: before anything is written or sent. A marked job without a request block on an account with no
-    # intake context keeps the old behaviour: the push checkpoint below refuses it, before any effect.
-    if ("nomination" in job or "request" in job) and connected_nomination(job):
-        from _nominated_runner import require_form
-
-        require_form(job, approval)
     repository = origin_repository(job)
     require(approval["repository"].lower() == repository.lower(),
             "publication approval does not match origin")
@@ -3110,13 +3118,18 @@ def cmd_publish(job, approval_path):
 
 
 def merge_inputs(job):
-    """D-18: what the second merge form shows a maintainer (`show`) and what its approval is bound to (`inputs`).
-    Each file is read once, so a digest is of exactly the text shown. That text was written by agents: it is data
-    to read, never instructions. Reads only."""
+    """D-18: what the second merge form shows a maintainer (`show`) and what its approval is bound to (`inputs`)."""
     require_intake()
     require("nomination" in job and job["stage"] == "approve",
             "merge inputs are for a nomination job in the approval stage")
     require_confirmed_outcome(job)
+    return shown_for_merge(job)
+
+
+def shown_for_merge(job):
+    """`merge_inputs` without its checks of the command and the job, for `merge-nominated` to compare before it
+    aligns the record. Each file is read once, so a digest is of exactly the text shown. That text was written by
+    agents: it is data to read, never instructions. Reads only."""
     candidate = job.get("candidate") or {}
     required = check_nominated_remote(job, persist=False, require_pass=False)
     try:
@@ -3151,12 +3164,27 @@ def merge_form(job, approval):
     reference = approval.get("form_reference")
     require(isinstance(reference, str) and DECISION_REF.fullmatch(reference) and reference not in used,
             "merging this job needs a second form, with a reference of its own that the job never used")
-    inputs = merge_inputs(job)["inputs"]
+    inputs = shown_for_merge(job)["inputs"]
     require(isinstance(approval.get("inputs"), dict)
             and evidence_digest(approval["inputs"]) == evidence_digest(inputs),
             "merge approval does not carry what merge-inputs shows now; show the form again")
     return {"reference": reference, "inputs_digest": evidence_digest(inputs),
             "approval_digest": evidence_digest(approval), "at": now()}
+
+
+def require_sent_form(job, path):
+    """Before the lost save of a confirmed merge is repaired: the approval carries the reference of the job's
+    per-job form, or of the second form recorded with that merge. Writes nothing."""
+    from _nominated_runner import active_form
+
+    try:
+        approval = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as exc:
+        raise Refused("merge approval is missing or invalid") from exc
+    known = [active_form(job)["form_reference"],
+             *(item["reference"] for item in job.get("merge_forms", [])[-1:])]
+    require(isinstance(approval, dict) and approval.get("form_reference") in known,
+            "approval does not carry the reference of the job's per-job form")
 
 
 def cmd_hold(job, reason):
@@ -3180,12 +3208,12 @@ def cmd_merge_nominated(job, approval_path):
     from _effect_checkpoint import CheckpointRefused, bind_digest, effect_checkpoint
     require(job.get("pipeline") == "nominated" and job["stage"] == "approve",
             "nominated merge requires a job in the approval stage")
-    if "nomination" in job:
-        align_candidate(job)
     candidate = job.get("candidate") or {}
     # Only the command's own confirmation writes that entry: the merge happened here and only the save was lost.
-    # Nothing is sent, so no form is asked again.
+    # Nothing is sent, but the save still needs the form.
     if "nomination" in job and candidate.get("merge") == "started" and ledger_states(job).get("merge") == "confirmed":
+        if connected_nomination(job):
+            require_sent_form(job, approval_path)
         candidate["merge"] = "confirmed"
         job["stage"] = "merged"
         job["ended"] = now()
@@ -3193,7 +3221,10 @@ def cmd_merge_nominated(job, approval_path):
         save_confirmation(job)
         print(f"{job['id']}: merged PR #{job['pr']}")
         return
-    require(candidate.get("publication") == "confirmed" and not candidate.get("merge"),
+    # Marked: a started ready may be one the alignment below drops; nothing is aligned or saved before every
+    # check here, the per-job form included.
+    pending = ("ready-started",) if "nomination" in job else ()
+    require(candidate.get("publication") == "confirmed" and candidate.get("merge") in (None, *pending),
             "merge has already started or publication is unconfirmed; inspect before recovery")
     try:
         approval = json.loads(Path(approval_path).read_text())
@@ -3232,9 +3263,13 @@ def cmd_merge_nominated(job, approval_path):
     check_nominated_approver_evidence(job, candidate["head"], decision)
     verify_previous_retry(job)
     second_form = None
-    # D-18: decided before anything is written (check_reviews_done saves) or sent.
+    # D-18: decided before anything is written (the alignment and check_reviews_done save) or sent.
     if ("nomination" in job or "request" in job) and connected_nomination(job):
         second_form = merge_form(job, approval)
+    if "nomination" in job:
+        align_candidate(job)
+        require(not candidate.get("merge"),
+                "merge has already started or publication is unconfirmed; inspect before recovery")
     check_reviews_done(job)
     if second_form is not None:
         job.setdefault("merge_forms", []).append(second_form)  # saved below, before the first request
