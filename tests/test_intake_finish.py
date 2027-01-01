@@ -387,6 +387,7 @@ class NotActivatedTests(FinishCase):
         self.ok("controller-check", self.job_id, "builder")
         path = self.jobs / self.job_id / "job.json"
         path.write_text(json.dumps({**self.job_json(self.job_id), "stage": "approve"}))
+        (path.parent / "decision.md").write_text("ESCALATE\n\nA person decides.\n")
         self.ok("advance", self.job_id, "needs-human")
 
     def test_a_finished_job_is_saved_without_a_settlement(self):
