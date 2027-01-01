@@ -217,6 +217,48 @@ class DamagedStateTests(ActivationCase):
 
 
 class ResetTests(ActivationCase):
+    def reset_approval(self, replaces):
+        path = self.tools / "reset.json"
+        write_owner(path, {"approved": True, "action": "state-reset", "repository_id": REPOSITORY_ID,
+                           "repository": REPOSITORY, "replaces": replaces, "reason": "An offline reset.",
+                           "no_factory_process_running": True})
+        return path
+
+    def genesis(self):
+        return json.loads((self.home / RECORD_NAME).read_text())["genesis_id"]
+
+    def reset(self, approval):
+        self.ok("state-setup", REPOSITORY_ID, REPOSITORY, "--reset", approval)
+        self.assertEqual(self.state_of(), "partial")  # never read as not activated (D-15)
+        del os.environ["FACTORY_CONTROLLER"]
+        self.ok("activate", self.approve())
+        self.assertEqual(self.state_of(), "active")
+
+    def test_after_the_witness_is_lost_a_reset_takes_the_genesis_of_the_record(self):
+        self.ok("activate", self.approve())
+        (self.home / WITNESS_NAME).unlink()
+
+        self.reset(self.reset_approval(self.genesis()))
+
+    def test_after_the_witness_and_the_record_are_lost_a_reset_still_reads_partial(self):
+        self.ok("activate", self.approve())
+        (self.home / WITNESS_NAME).unlink()
+        (self.home / RECORD_NAME).write_text("{")
+
+        self.reset(self.reset_approval(None))
+
+    def test_a_refusal_that_is_known_beforehand_keeps_the_approval(self):
+        self.ok("activate", self.approve())
+        (self.home / WITNESS_NAME).unlink()
+        ledger = self.home / ".factory-nomination-ledger"
+        ledger.chmod(0o750)
+        self.addCleanup(ledger.chmod, 0o700)
+        approval = self.reset_approval(self.genesis())
+
+        self.refused("ledger unavailable", "state-setup", REPOSITORY_ID, REPOSITORY, "--reset", approval)
+
+        self.assertTrue(approval.exists())
+
     def test_after_a_state_reset_the_account_reads_partial_and_older_comments_stay_refused(self):
         self.ok("activate", self.approve())
         genesis = json.loads((self.home / RECORD_NAME).read_text())["genesis_id"]

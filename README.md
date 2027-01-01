@@ -273,7 +273,8 @@ exactly these keys:
 | `no_factory_process_running` | `true` (your statement; nothing checks it) |
 
 A well-formed approval file is deleted when it is used, even if the reset is
-then refused. A reset is refused as `healthy` when the state is healthy for the
+then refused (an unusable ledger, or state inside the checkout, is refused
+first and keeps the file). A reset is refused as `healthy` when the state is healthy for the
 same repository; on healthy state for another repository it is allowed. It is
 refused while a factory command runs. It keeps the ledger entries, retires the
 old state directory (renamed, not deleted) with its claim and shared pause,
@@ -419,15 +420,17 @@ operator steps are in the [factory skill](.github/skills/factory/SKILL.md).
 - It is account-wide and **one-way**. It writes
   `~/.software-factory-activation.json`, a genesis header in the store and a
   version 2 existence record, in that order, under the exclusive state lock.
-  There is no deactivation command: undoing it means deleting the witness by
-  hand and resetting safety state. Older code cannot read these records.
+  There is no deactivation command: undoing it means resetting safety state and
+  then deleting the witness by hand. Older code cannot read these records.
 - A partial, missing or unreadable part refuses everything and never falls back
   to the old behaviour. Running `job activate` again completes an interrupted
   activation, one whose existence record is still version 1. A completed
   activation is never repeated: damaged version 2 state is refused, so a lost
   store is not recreated empty, and only an approved state reset recovers it.
-  After a state reset the account reads `partial` until activated again;
-  comments from before are refused.
+  After a state reset the account reads `partial` until activated again, also
+  when the witness was lost, and comments from before are refused. A reset
+  cannot tell that an account was activated only if the witness, a readable
+  record and the store header are all lost.
 - Comments created at or before the activation, plus the skew margin, are
   refused.
 - The supervised validation runner (also for grants bound earlier), `nominate`,

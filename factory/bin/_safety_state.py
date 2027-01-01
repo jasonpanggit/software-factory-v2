@@ -353,29 +353,31 @@ def read_reset_approval(path, root, repository_id, repository):
 def use_reset_approval(path, root, approval, *, verify_genesis):
     """Delete a valid approval, then refuse unless it may reset the state that is there now.
 
-    The file is gone before anything else happens, so each approval is used at most once."""
+    A ledger or a place that cannot be reset is refused first, with the file kept. It is gone before every other
+    judgement, so each approval is used at most once. The id it replaces is the existence record's, checked on
+    its own: a lost witness must not hide it."""
     path = Path(os.path.abspath(path))
+    home = _home()
+    _require_outside(root, home / STATE_DIRECTORY, home / LEDGER, home / RECORD_NAME)
+    if os.path.lexists(home / LEDGER):
+        _owner_directory(home / LEDGER, "ledger unavailable", "ledger unavailable")
     try:
         os.unlink(path)
         _sync(path.parent)
     except OSError:
         raise StateError("approval invalid") from None
     try:
-        replaced = read_record()["genesis_id"]
+        replaced = _existence_record(home)["genesis_id"]
     except StateError:
         replaced = None
     if approval["replaces"] != replaced:
         raise StateError("approval invalid")
-    home = _home()
-    _require_outside(root, home / STATE_DIRECTORY, home / LEDGER, home / RECORD_NAME)
     try:
         require_state(root, approval["repository_id"], verify_genesis=verify_genesis)
     except StateError:
         pass
     else:
         raise StateError("healthy")
-    if os.path.lexists(home / LEDGER):
-        _owner_directory(home / LEDGER, "ledger unavailable", "ledger unavailable")
 
 
 def read_approval(path, root, *, action, extra_keys):
@@ -493,20 +495,32 @@ def unfinished_actions(home):
     return sorted(found, key=lambda item: (item["sequence"], item["name"]))
 
 
+def _was_activated(home):
+    """A version 2 record or a nomination store header: only an activation makes either."""
+    try:
+        if _existence_record(home)["version"] == 2:
+            return True
+    except StateError:
+        pass
+    return os.path.lexists(home / STATE_DIRECTORY / NOMINATIONS / NOMINATIONS_HEADER)
+
+
 def retire(now):
     """Take the old state out of use, deleting no state directory or ledger entry.
 
     Returns the retired directory's name, or None when there was none. The reset marker comes first and is
-    never removed, so no later plain setup treats this HOME as new."""
+    never removed, so no later plain setup treats this HOME as new. An activated account whose witness is lost
+    gets an empty one in its place, so that the new state reads partial and never as not activated (D-15)."""
     home = _home()
     retired = None
     try:
         with open_directory(home) as directory:
-            try:
-                os.close(os.open(RESET_MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
-                                 dir_fd=directory))
-            except FileExistsError:
-                pass
+            for name in (RESET_MARKER, *((WITNESS_NAME,) if _was_activated(home) else ())):
+                try:
+                    os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                                     dir_fd=directory))
+                except FileExistsError:
+                    pass
         _sync(home)
         (home / RECORD_NAME).unlink(missing_ok=True)
         _sync(home)  # from here on, every interruption reads as partial
