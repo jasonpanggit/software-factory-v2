@@ -324,6 +324,31 @@ class WriterTests(unittest.TestCase):
                          ("GitHub check unavailable or unclear", "1970-01-01T00:00:00Z"))
         self.assertEqual((stale["reason"], stale["since"]), ("author no longer permitted or allowlisted", None))
 
+    def test_a_pause_whose_note_cannot_be_read_has_no_known_cause(self):
+        notes = self.context.state_root / "intake"
+        contents = ("not a note\n", "[]\n", {"version": 1, "paused_at": 5, "cause": 7, "active": "k"})
+        for number, content in enumerate(contents, 1):
+            self.put(f"{number:03}-job", paused=True, reason="eligibility lost")
+            write_owner(notes / f"p-{number:03}-job.json", content)
+
+        self.assertEqual([(item["state"], item["reason"]) for item in self.written()],
+                         [("paused", "UNKNOWN")] * len(contents))
+
+    def test_a_view_that_cannot_be_written_anew_leaves_one_that_reads_as_unknown(self):
+        self.put("001-job")
+        self.written()
+        errors = io.StringIO()
+        with patch.object(runner, "_status_entries", side_effect=OSError("injected")), \
+                contextlib.redirect_stderr(errors):
+            runner.write_intake_status(self.root, self.context)
+
+        self.assertEqual(errors.getvalue(), "factory: warning: the intake status view was not written\n")
+        left = (self.jobs / "intake-status.json").read_text()
+        self.assertEqual(json.loads(left), {})
+        if shutil.which("node"):
+            page = run_page({"jobs/": json.dumps([]), STATUS: left})
+            self.assertIn("Nomination queue: UNKNOWN", page["queue"])
+
     def test_what_is_unconfirmed_restricted_or_unexpected_is_unknown(self):
         self.put("001-push", candidate={"publication": "push-started"})
         self.put("002-merge", stage="approve", hold={"reason": "merge-decision"},
@@ -421,6 +446,33 @@ class PageTests(unittest.TestCase):
         before = cards(run_page(page_files(jobs)))
         for job_id in ("002-done", "003-label"):
             self.assertEqual(cards(page)[job_id], before[job_id])
+
+    def test_without_the_file_an_account_the_intake_admitted_for_shows_unavailable(self):
+        admitted = page_job("001-job", "merged", request={"comment_id": 500})
+        jobs = [admitted, page_job("002-old", marked=False)]
+
+        page = run_page(page_files(jobs))
+
+        self.assertIn("Nomination queue: UNKNOWN", page["queue"])
+        self.assertIn("jobs/intake-status.json is missing", page["queue"])
+        self.assertFalse(page["hidden"])
+        self.assert_unknown(cards(page)["002-old"])
+
+    def test_an_unreadable_job_record_is_unknown_whatever_the_older_view_says(self):
+        rows = [("running", None), ("paused", "shared safety pause"), ("held", "merge decision"), ("waiting", None)]
+        jobs = [page_job(f"00{number}-job") for number in range(1, 5)]
+        files = page_files(jobs, view(*(entry(state, job["id"], reason=reason)
+                                        for job, (state, reason) in zip(jobs, rows))))
+        for job in jobs:
+            files[f"jobs/{job['id']}/job.json"] = "{"
+
+        page = run_page(files)
+
+        for job, (state, _) in zip(jobs, rows):
+            with self.subTest(state=state):
+                card = cards(page)[job["id"]]
+                self.assert_unknown(card)
+                self.assertIn("<strong>UNKNOWN</strong>", card)
 
     def test_without_the_file_the_page_has_no_queue_and_keeps_its_pulse(self):
         page = run_page(page_files([page_job("001-old", marked=False)]))

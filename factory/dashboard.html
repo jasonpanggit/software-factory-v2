@@ -472,18 +472,25 @@ async function loadIntake() {
   } catch { return {} }
 }
 
-// The status entry of an unfinished nominated job, UNKNOWN without one; null for every other card.
+// The status entry of an unfinished nominated job, UNKNOWN without one; null for every other card. Only a job
+// of the connected intake has `request`, so one shows the account is activated also without the file.
 function intakeEntry(job) {
   if (scoped || ['merged', 'rejected', 'cancelled', 'abandoned'].includes(job.stage) ||
-      !(job.nomination || (intake && job.pipeline === 'nominated'))) return null
+      !(job.nomination || (intakeExpected() && job.pipeline === 'nominated'))) return null
   return intake?.entries?.find((e) => e.job === job.id) || {
     state: 'UNKNOWN', issue: null, comment_url: null, requester_id: null, requester_login: null,
     job: job.id, position: null, reason: null, since: null,
   }
 }
 
-// The view can be older than the job record: "running" holds only if the record does not say otherwise.
+function intakeExpected() {
+  return intake !== null || jobs.some((job) => job.request)
+}
+
+// The view can be older than the job record: "running" holds only if the record does not say otherwise, and a
+// record that cannot be read shows no state.
 function intakeState(job, entry, unconfirmed) {
+  if (job.stage === 'unconfirmed') return 'UNKNOWN'
   if (entry.state !== 'running') return entry.state
   if (['needs-human', 'needs-info'].includes(job.stage)) return 'waiting'
   if (job.stage === 'approve' && job.hold) return 'held'
@@ -506,7 +513,9 @@ function intakeLines(entry, state) {
 // Queued nominations have no job folder, so no card: they get a section, as does any other entry without one.
 function renderQueue() {
   let html = ''
-  if (intake && !intake.entries) {
+  if (!intake && !scoped && intakeExpected()) {
+    html = '<h2>Nomination queue: UNKNOWN</h2><div>jobs/intake-status.json is missing.</div>'
+  } else if (intake && !intake.entries) {
     html = '<h2>Nomination queue: UNKNOWN</h2><div>jobs/intake-status.json cannot be read.</div>'
   } else if (intake) {
     const rows = intake.entries.filter((e) => !jobs.some((job) => job.id === e.job)).map((e) =>

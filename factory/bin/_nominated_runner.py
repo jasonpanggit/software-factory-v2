@@ -647,6 +647,17 @@ PAUSE_LABELS = {
 }
 
 
+def noted_cause(state_root, job_id):
+    """The cause in a job's pause note, for `pause_label`; None without a note. A note that is there and cannot be
+    read, or whose cause is no text, says that the cause was not recorded."""
+    name = f"p-{job_id}.json"
+    note = read_intake_note(state_root, name)
+    if note is None:
+        return CAUSE_NOT_RECORDED if os.path.lexists(Path(state_root) / "intake" / name) else None
+    cause = note.get("cause")
+    return cause if cause is None or isinstance(cause, str) else CAUSE_NOT_RECORDED
+
+
 def pause_label(reason, cause=None):
     """The label of a paused authority's reason; UNKNOWN for anything else. `cause` is the refusal category that
     led to the pause: the authority says "eligibility lost" also when the permission was uncertain, when the
@@ -1126,7 +1137,8 @@ HELD_REASONS = {"merge-decision": "merge decision", "escalated": "approver escal
 
 def write_intake_status(root, context):
     """Replace `factory/jobs/intake-status.json` with what waits and why, as of now. It is a view: no command reads
-    it. A failure warns once, removes the older view (the page then shows UNKNOWN) and changes nothing else."""
+    it. A failure warns once, leaves an unreadable view in place of the older one where it can (the page then shows
+    UNKNOWN) and changes nothing else."""
     jobs = Path(root) / "factory" / "jobs"
     try:
         value = {"version": 1, "as_of": _status_time(int(time.time())),
@@ -1135,8 +1147,12 @@ def write_intake_status(root, context):
         with open_directory(jobs) as directory:
             write_private(directory, STATUS_NAME, (json.dumps(value, indent=1) + "\n").encode())
     except Exception:  # the command's own result stands
-        with suppress(OSError):
-            (jobs / STATUS_NAME).unlink()
+        try:  # the page shows a view it cannot read as UNKNOWN, and a missing one as no view at all
+            with open_directory(jobs) as directory:
+                write_private(directory, STATUS_NAME, b"{}\n")
+        except Exception:
+            with suppress(OSError):
+                (jobs / STATUS_NAME).unlink()
         print("factory: warning: the intake status view was not written", file=sys.stderr)
 
 
@@ -1227,8 +1243,10 @@ def _job_status(jobs, name, context, shared):
     if state["paused"]:
         note = read_intake_note(context.state_root, f"p-{name}.json") or {}
         if note.get("active", active["key"]) != active["key"]:  # of an earlier pause
-            note = {}
-        return _status_entry("paused", reason=pause_label(state["pause_reason"], note.get("cause")),
+            note, cause = {}, None
+        else:
+            cause = noted_cause(context.state_root, name)
+        return _status_entry("paused", reason=pause_label(state["pause_reason"], cause),
                              since=note.get("paused_at"), **known)
     if "abandon_only" in job or os.path.lexists(context.state_root / "intake" / f"x-{name}.json"):
         return _status_entry("UNKNOWN", reason="the job can only be abandoned", **known)

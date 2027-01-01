@@ -2224,7 +2224,7 @@ def cmd_intake(number):
     """D-01, D-16: queue the fresh `/factory run` comments of one issue, oldest first. It admits nothing and
     writes nothing to GitHub. The listing is only a pointer: `receive` fetches every candidate again."""
     # Phase 8 imports stay inside functions.
-    from _nominated_runner import issue_cutoff, pause_label, read_intake_note, write_intake_note
+    from _nominated_runner import issue_cutoff, noted_cause, pause_label, read_intake_note, write_intake_note
 
     context = require_intake()
     from _nomination_authority import AuthorityError
@@ -2302,7 +2302,7 @@ def cmd_intake(number):
             return "rejected stale"
         if obsolete(nomination, job):
             return consumed(nomination)
-        cause = (read_intake_note(context.state_root, f"p-{job['id']}.json") or {}).get("cause")
+        cause = noted_cause(context.state_root, job["id"])
         print(f"job: comment {nomination.comment_id}: {job['id']} is paused: "
               f"{pause_label(context.authority.load(job)['pause_reason'], cause)}", file=sys.stderr)
         return "resume candidate"
@@ -2893,7 +2893,7 @@ def cmd_resume(job, path):
     next command continues from the last confirmed step."""
     from _controller_claim import CLAIM_DIRECTORY, TAKEOVER_RUN_NAME, shared_pause_state
     from _effect_fence import AttemptRegistry, FenceError
-    from _nominated_runner import (RECOVERY_ATTEMPTS, UNRECORDED_RESUME, issue_cutoff, pause_label, read_intake_note,
+    from _nominated_runner import (RECOVERY_ATTEMPTS, UNRECORDED_RESUME, issue_cutoff, noted_cause, pause_label,
                                    record_versions, resume_unrecorded, write_intake_note)
     from _nomination_authority import AuthorityError
     from _nomination_provenance import Rejected, validate_event
@@ -2924,7 +2924,7 @@ def cmd_resume(job, path):
             state = context.authority.load(job)
             require(not resume_unrecorded(job, state["active"]), f"{job['id']}: {UNRECORDED_RESUME}")
             require(state["paused"], f"{job['id']} is not paused")
-            cause = (read_intake_note(context.state_root, f"p-{job['id']}.json") or {}).get("cause")
+            cause = noted_cause(context.state_root, job["id"])
             label = pause_label(state["pause_reason"], cause)
             require(approval["pause_reason"] == label,
                     f"resume approval does not name the pause reason shown: {label}")
