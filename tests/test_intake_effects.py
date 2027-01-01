@@ -102,8 +102,12 @@ class PauseLabelTests(unittest.TestCase):
                          ["comment edited or deleted"] * 2)
 
     def test_an_author_no_longer_eligible(self):
-        self.assertEqual(self.labels(("eligibility lost", None), ("eligibility lost", "eligibility lost")),
-                         ["author no longer permitted or allowlisted"] * 2)
+        self.assertEqual(self.labels(("eligibility lost", "eligibility lost")),
+                         ["author no longer permitted or allowlisted"])
+
+    def test_a_missing_or_unrecognised_cause_of_a_lost_eligibility_is_unknown(self):
+        self.assertEqual(self.labels(("eligibility lost", None), ("eligibility lost", "something else"),
+                                     ("eligibility lost", "")), ["UNKNOWN"] * 3)
 
     def test_an_unavailable_or_unclear_github_check(self):
         self.assertEqual(self.labels(("re-fetch unavailable", None), ("re-fetch ambiguous", None),
@@ -126,8 +130,8 @@ class PauseLabelTests(unittest.TestCase):
     def test_every_authority_reason_has_a_label_or_is_the_transition_conflict(self):
         from _nomination_authority import PAUSE_REASONS
 
-        unknown = [reason for reason, label in zip(PAUSE_REASONS, self.labels(*((r, None) for r in PAUSE_REASONS)))
-                   if label == "UNKNOWN"]
+        cases = [(reason, "eligibility lost" if reason == "eligibility lost" else None) for reason in PAUSE_REASONS]
+        unknown = [reason for reason, label in zip(PAUSE_REASONS, self.labels(*cases)) if label == "UNKNOWN"]
         self.assertEqual(unknown, ["transition conflict"])
         self.assertLessEqual({"effect unconfirmed", "shared safety pause", "factory code changed"},
                              set(PAUSE_REASONS))

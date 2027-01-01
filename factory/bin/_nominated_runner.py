@@ -661,12 +661,13 @@ def noted_cause(state_root, job_id):
 def pause_label(reason, cause=None):
     """The label of a paused authority's reason; UNKNOWN for anything else. `cause` is the refusal category that
     led to the pause: the authority says "eligibility lost" also when the permission was uncertain, when the
-    allowlist could not be read and when nobody recorded why, and none of these is a lost eligibility."""
+    allowlist could not be read and when nobody recorded why. The lost eligibility is shown only for a cause that
+    says so; a missing, unreadable or unrecognised one shows UNKNOWN (D-14)."""
     if reason == "eligibility lost":
         if cause == "permission uncertain":
             return "GitHub check unavailable or unclear"
-        if cause in (ALLOWLIST_UNREADABLE, CAUSE_NOT_RECORDED):
-            return "UNKNOWN"  # D-14: anything unreadable
+        if cause != "eligibility lost":
+            return "UNKNOWN"
     return PAUSE_LABELS.get(reason, "UNKNOWN")
 
 

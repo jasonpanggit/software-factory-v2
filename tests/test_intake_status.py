@@ -304,6 +304,9 @@ class WriterTests(unittest.TestCase):
         expected = {**runner.PAUSE_LABELS, "transition conflict": "UNKNOWN", "something else": "UNKNOWN"}
         for number, reason in enumerate(expected, 1):
             self.put(f"{number:03}-job", paused=True, reason=reason)
+            if reason == "eligibility lost":  # shown only when the note says that it was lost
+                write_owner(self.context.state_root / "intake" / f"p-{number:03}-job.json",
+                            {"version": 1, "paused_at": 5, "cause": "eligibility lost", "active": "k"})
 
         found = self.written()
 
@@ -322,7 +325,7 @@ class WriterTests(unittest.TestCase):
 
         self.assertEqual((current["reason"], current["since"]),
                          ("GitHub check unavailable or unclear", "1970-01-01T00:00:00Z"))
-        self.assertEqual((stale["reason"], stale["since"]), ("author no longer permitted or allowlisted", None))
+        self.assertEqual((stale["reason"], stale["since"]), ("UNKNOWN", None))
 
     def test_a_pause_whose_note_cannot_be_read_has_no_known_cause(self):
         notes = self.context.state_root / "intake"
