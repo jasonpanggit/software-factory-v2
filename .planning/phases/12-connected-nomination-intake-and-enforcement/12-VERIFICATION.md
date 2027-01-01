@@ -187,6 +187,13 @@ does not call SAFE-01 met, and does not present fakes as proof. The real-HOME pr
 2. SAFE-02 needs a small fix: refuse directories in `factory/bin` except `__pycache__`.
 3. Plan 12-12 is unfinished: review record, open-item entries, summary.
 
+## Addition 2027-01-01, after this report (written by the orchestrator, not the verifier)
+
+- Gap 2 (directory in `factory/bin`): fixed in `e7cca85` with a test. **Not re-verified or independently reviewed.**
+  Full suite at `e7cca85`: 1531 of 1531, 0 skipped, 0 real-home fallbacks, 727 s, macOS.
+- Gap 3: `12-REVIEW.md`, the "Phase 12 status" open-item section and `12-12-SUMMARY.md` are now written.
+- Gap 1 (SAFE-01) is open and needs the maintainer. The status and score above were not recomputed.
+
 ---
 
 _Verifier: the agent (gsd-verifier)_

@@ -687,3 +687,26 @@ does not carry a retired record it cannot read, so that identity can be used aga
 after an interrupted escalation can post a second comment. Also open, not part of that answer: the call-site scan
 does not see `write_once`, and `tests/real_home_guard.py` does not cover child processes. A queued merge recorded
 as confirmed was fixed in `1eeffa6` (1183 tests OK; not independently reviewed).
+
+## Phase 12 status (recorded 2027-01-01, after plans 12-01 to 12-11 and review)
+
+Offline, against fakes, on one macOS host. Phase 12 is **executed**; verification returned `gaps_found`
+(`../12-connected-nomination-intake-and-enforcement/12-VERIFICATION.md`). Everything below applies only after
+`job activate`, which has run only on temporary HOMEs. No requirement is accepted. The entries above are unchanged.
+
+- **O-08:** the connected store queues a new arrival behind any waiting record.
+- **O-10:** the six D-09 pause reasons are shown, and `UNKNOWN` when the cause is unreadable or unrecorded.
+- **O-11:** a job records the digests of the files directly in `factory/bin`, the nominated profiles, the factory
+  skill, `checks.sh` and the config without model ids; a directory in `factory/bin` counts as a change. Not
+  covered: the interpreter, `git`, `gh`, `copilot` and modules outside `factory/bin`.
+- **O-13:** a nomination job's launch is checked with or without the Git guard.
+- **O-16:** the connected store is built with its genesis check, and resume and takeover build the attempt registry
+  with the genesis id and claim binding.
+- **O-20:** a refused connected admission settles its record; an interrupted one is settled by the next intake.
+- **O-22:** `job abandon` settles the store record, also for a job whose checkout is gone (recorded UNKNOWN). A
+  failed required check on a nomination job still leaves only abandon.
+- **Limit L1** (accepted at Gate A): INTAKE-03, SAFE-01 and SAFE-02 hold only for checkouts containing Phase 12.
+- **Limit L2** (accepted at Gate A as an operational risk): the orchestrator's own GitHub writes and agent spawns,
+  a role's own tools, `checks.sh` and Git or Copilot hooks neither check nor refuse. This does **not** mark SAFE-01
+  met; SAFE-01 is left to the maintainer.
+- **Open for the maintainer:** the `ui` and `security` surfaces confirmed in the per-job form add no reviewer.

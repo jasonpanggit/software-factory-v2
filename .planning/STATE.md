@@ -4,17 +4,17 @@ milestone: v0.4
 milestone_name: Single-Host Intake and Controller Safety
 current_phase: 12
 current_phase_name: Connected Nomination Intake and Enforcement
-status: planning
-stopped_at: Phase 12 Gate A granted; executing
-last_updated: "2026-12-31T12:52:59.000Z"
-last_activity: 2026-12-31
-last_activity_desc: Phase 12 planned and plan-reviewed; no Gate A
-state_head: 3992f18830f305acef74a5d4f658a03fe7984398
+status: verifying
+stopped_at: Phase 12 executed offline, not verified (gaps_found); SAFE-01 open
+last_updated: "2027-01-01T11:00:00.000Z"
+last_activity: 2027-01-01
+last_activity_desc: Phase 12 plans executed, reviewed and verified; nothing activated
+state_head: e7cca85
 progress:
   total_phases: 4
   completed_phases: 1
   total_plans: 25
-  completed_plans: 13
+  completed_plans: 25
   percent: 25
 ---
 
@@ -30,6 +30,8 @@ See: .planning/PROJECT.md (updated 2026-12-30)
 v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 and HOST-02 were carried forward as unmet. Open items are in `.planning/phases/08-offline-intake-controller-safety/08-OPEN-ITEMS.md` (O-24 is rated a blocker before production use). `.planning/phases/` is kept in place, not archived.
 
 ## Current Position
+
+**Update 2027-01-01 (supersedes the Phase 11 lines below):** Phase 12 is EXECUTED OFFLINE, NOT VERIFIED: 12 of 12 plans, on `jasonpanggit-phase-12-context`, local commits only. Verification returned `gaps_found`: SAFE-01 is open (limit L2); a second gap was fixed in `e7cca85`, not re-verified. No requirement is accepted. Nothing is activated. Next action: the maintainer decides SAFE-01 and the reviewer-surfaces point, then push and a draft PR, each needing its own approval.
 
 Phase: 11 (Single-Host Controller Safety and Operator Exits) — EXECUTED OFFLINE, NOT VERIFIED
 Plan: 9 of 9 executed
@@ -529,7 +531,7 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 
 Last offline verification: 2026-12-31 (Phase 11 at `1eeffa6`, 1183 tests OK; phase verification `gaps_found`)
 Last session: 2026-12-31T12:52:58.734Z
-Stopped at: Phase 12 planned (12 plans), awaiting Gate A. Phase 11 is executed, not verified
+Stopped at: Phase 12 executed offline, not verified (gaps_found). Phase 11 is executed, not verified
 Evidence: [Phase 11 verification](phases/11-single-host-controller-safety-and-operator-exits/11-VERIFICATION.md)
 Resume file: .planning/phases/12-connected-nomination-intake-and-enforcement/12-CONTEXT.md
 

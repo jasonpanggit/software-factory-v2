@@ -385,44 +385,44 @@ Plans:
   4. The dashboard shows each nominated job as running, queued, paused with its reason, or UNKNOWN.
   5. Every command that can act on the target is listed and each applies these checks or refuses; a run records the exact version of every enforcing module and refuses if one changed (O-11).
 **Notes**: Before planning, settle how queued admission fits the operator's grant and receipt steps, where the production acceptance record comes from (Phase 8 had a fixture-only one, P8-D1), and how the store's admission window applies to an operator-run command. "Paused with its reason" likely needs O-10 (not in the carried list): the authority records one generic reason today. The allowlist is a maintainer-owned file of numeric GitHub user IDs outside the repository (P-08).
-**Plans**: 12 plans (planned 2026-12-31; plan review history in `12-PLAN-REVIEW.md`, last verdict PASS on the last open finding; O-10 added by D-09; no Gate A)
+**Plans**: 12/12 plans executed offline 2027-01-01, not verified (verification `gaps_found`; plan history in `12-PLAN-REVIEW.md`, code review in `12-REVIEW.md`; O-10 added by D-09)
 
 Plans:
 **Wave 1**
-- [ ] 12-01-PLAN.md — Activated temporary-HOME tracer: one comment to a queued record (inert; Gate A disclosures)
+- [x] 12-01-PLAN.md — Activated temporary-HOME tracer: one comment to a queued record (inert; Gate A disclosures)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 12-02-PLAN.md — Per-job approval to marked job, interrupted and two-checkout admission
+- [x] 12-02-PLAN.md — Per-job approval to marked job, interrupted and two-checkout admission
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 12-03-PLAN.md — Intake rules: cutoffs, queue order, form rejection, reopening, abandon
+- [x] 12-03-PLAN.md — Intake rules: cutoffs, queue order, form rejection, reopening, abandon
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 12-04-PLAN.md — Marked launch check and fixed pause reasons
+- [x] 12-04-PLAN.md — Marked launch check and fixed pause reasons
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 12-05-PLAN.md — Pause before any later action: outstanding effects and changed code
+- [x] 12-05-PLAN.md — Pause before any later action: outstanding effects and changed code
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 12-06-PLAN.md — Build to draft PR: no builder shell, factory checks with a bound
+- [x] 12-06-PLAN.md — Build to draft PR: no builder shell, factory checks with a bound
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 12-07-PLAN.md — Merge approvals and hold state
+- [x] 12-07-PLAN.md — Merge approvals and hold state
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 12-08-PLAN.md — Resume from a fresh comment without replay
+- [x] 12-08-PLAN.md — Resume from a fresh comment without replay
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 12-09-PLAN.md — Status file and dashboard
+- [x] 12-09-PLAN.md — Status file and dashboard
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 12-10-PLAN.md — Refusals on every other command and script
+- [x] 12-10-PLAN.md — Refusals on every other command and script
 
 **Wave 11** *(blocked on Wave 10 completion)*
-- [ ] 12-11-PLAN.md — The activation command, inventory, operator instructions and limits
+- [x] 12-11-PLAN.md — The activation command, inventory, operator instructions and limits
 
 **Wave 12** *(blocked on Wave 11 completion)*
-- [ ] 12-12-PLAN.md — Full suite, CI limit, independent review, open-item records
+- [x] 12-12-PLAN.md — Full suite, CI limit, independent review, open-item records
 
 **UI hint**: yes
 
@@ -457,7 +457,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6. Phases 1–3 a
 | 9. Optional Controlled Live Proof (v0.3) | 0/0 | Run 2026-12-29 (09-RUN.md): attempt 1 BLOCKED by an operator setup error; attempt 2 COMPLETE, PASS for the reduced operator-run path. Refusal cases not exercised live; INTAKE-01 and HOST-02 remain unmet | 2026-12-29 |
 | 10. Durable Safety State and Known Defects (v0.4) | 4/4 | Complete offline (verification passed, one override): 942 tests OK; Gate A used, no Gate B; HOST-06 not accepted until Phase 11 | 2026-12-30 |
 | 11. Single-Host Controller Safety and Operator Exits (v0.4) | 9/9 | Executed offline, not verified (2026-12-31): 1183 tests OK; verification returned gaps_found, three limits then accepted and the queued-merge gap fixed without re-verification; Gate A used, no Gate B; no requirement accepted | - |
-| 12. Connected Nomination Intake and Enforcement (v0.4) | 0/TBD | Not started; no gate granted | - |
+| 12. Connected Nomination Intake and Enforcement (v0.4) | 12/12 | Executed offline, not verified (2027-01-01): 1531 tests OK; verification returned gaps_found, SAFE-01 open; Gate A used, no Gate B; nothing activated | - |
 | 13. Conditional Live Proof (v0.4) | 0/TBD | Not started; needs a separate Gate B | - |
 
 **v0.4 execution order (2026-12-30):** 10 → 11 → 12 → 13. Phases 10–12 each need plan review and an explicit Gate A before implementation; Phase 13 needs a separate Gate B.
