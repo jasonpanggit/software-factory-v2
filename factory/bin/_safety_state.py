@@ -119,24 +119,44 @@ def _owner_directory(path, missing, wrong):
         raise StateError(wrong)
 
 
-@contextmanager
-def locked(exclusive, *, home=None):
-    """The account-wide state lock, never waited for. Its file holds no data."""
+def _flock(fd, exclusive):
     try:
-        with open_directory(_home(home)) as directory:
-            fd = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise StateError("busy") from None
+    except OSError:
+        raise StateError("unreadable") from None
+
+
+@contextmanager
+def _home_directory(home):
+    """HOME opened for reading. A flock on it needs no file, so it also works where nothing can be written."""
+    try:
+        fd = os.open(_home(home), os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
         raise StateError("unreadable") from None
     try:
-        try:
-            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise StateError("busy") from None
-        except OSError:
-            raise StateError("unreadable") from None
-        yield
+        yield fd
     finally:
         os.close(fd)
+
+
+@contextmanager
+def locked(exclusive, *, home=None):
+    """The account-wide state lock, never waited for. Its file holds no data. An exclusive holder also locks
+    HOME itself, which keeps it out of a run under `activation_held_off`."""
+    with _home_directory(home) as directory:
+        if exclusive:
+            _flock(directory, True)
+        try:
+            fd = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        except OSError:
+            raise StateError("unreadable") from None
+        try:
+            _flock(fd, exclusive)
+            yield
+        finally:
+            os.close(fd)
 
 
 def _signed(value, keys):
@@ -210,10 +230,11 @@ def activation_state(home=None):
 def activation_held_off(home=None):
     """`activation_state`, with `job activate`, `state-setup` and a state reset kept out until the block ends: for
     a long run that checks once and runs no controller command, as the proof harness and the development loop do.
-    Also in a HOME without safety state, where the account could otherwise be set up and activated while the run
-    goes on. The lock file this leaves there holds no data and does not count as safety state."""
+    It holds a shared lock on HOME itself and creates nothing, so an inactive account is left as it was, also a
+    HOME that cannot be written or has no safety state yet."""
     home = _home(home)
-    with locked(exclusive=False, home=home):
+    with _home_directory(home) as directory:
+        _flock(directory, False)
         yield activation_state(home)
 
 

@@ -315,7 +315,34 @@ class RunningRunTests(ActivationCase):
              REPOSITORY], cwd=self.root, capture_output=True, text=True, check=False, timeout=120,
             env={**os.environ, "HOME": str(home)})
 
-    def test_the_proof_harness_holds_the_account_lock_before_any_safety_state(self):
+    def read_only_home(self):
+        home = self.unset_home()
+        home.chmod(0o500)
+        self.addCleanup(home.chmod, 0o700)
+        return home
+
+    def test_the_proof_harness_runs_in_a_read_only_home_without_safety_state(self):
+        home, remote = self.read_only_home(), Mock(repository=REPOSITORY)
+        remote.issue.side_effect = Blocked("reached the first read")
+
+        with patch.dict(os.environ, {"HOME": str(home)}), self.assertRaisesRegex(Blocked, "reached the first read"):
+            run_proof(self.tools / "proof-jobs", remote, Mock(), ISSUE, "failing-check")
+        self.assertEqual(os.listdir(home), [])
+
+    def test_the_development_loop_runs_in_a_read_only_home_without_safety_state(self):
+        home = self.read_only_home()
+        (self.root / "scripts").mkdir()
+        shutil.copy2(ROOT / "scripts" / "factory-loop.py", self.root / "scripts" / "factory-loop.py")
+        (self.tools / "fakes" / "copilot").write_text(
+            "#!/bin/sh\necho '[{\"type\":\"repo\",\"sourcePath\":\".github/copilot-instructions.md\","
+            "\"defaultDisabled\":false}]'\n")
+        result = subprocess.run([sys.executable, "-B", str(self.root / "scripts" / "factory-loop.py"),
+                                 "--preflight"], cwd=self.root, capture_output=True, text=True, check=False,
+                                timeout=120, env={**os.environ, "HOME": str(home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.listdir(home), [])
+
+    def test_the_proof_harness_keeps_setup_out_before_any_safety_state(self):
         home, seen = self.unset_home(), []
 
         def issue(number):
@@ -327,11 +354,10 @@ class RunningRunTests(ActivationCase):
         with patch.dict(os.environ, {"HOME": str(home)}), self.assertRaisesRegex(Blocked, "stop here"):
             run_proof(self.tools / "proof-jobs", remote, Mock(), ISSUE, "failing-check")
         self.assertIn("safety state refused: busy", seen[0].stderr)
-        self.assertEqual(os.listdir(home), [".software-factory-state.lock"])  # which is no safety state
-        self.assertEqual(_safety_state.activation_state(str(home)), "inactive")
+        self.assertEqual(os.listdir(home), [])  # the run leaves nothing behind
         self.assertEqual(self.setup_in(home).returncode, 0)  # once the run has ended
 
-    def test_the_development_loop_holds_the_account_lock_before_any_safety_state(self):
+    def test_the_development_loop_keeps_setup_out_before_any_safety_state(self):
         home, log = self.unset_home(), self.tools / "setup.log"
         (self.root / "scripts").mkdir()
         shutil.copy2(ROOT / "scripts" / "factory-loop.py", self.root / "scripts" / "factory-loop.py")
@@ -344,7 +370,7 @@ class RunningRunTests(ActivationCase):
                                 timeout=120, env={**os.environ, "HOME": str(home)})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("safety state refused: busy", log.read_text())
-        self.assertEqual(os.listdir(home), [".software-factory-state.lock"])
+        self.assertEqual(os.listdir(home), [])
 
     def test_a_runner_step_rechecks_activation_inside_its_lease(self):
         @contextlib.contextmanager

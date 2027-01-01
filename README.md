@@ -562,11 +562,11 @@ read as accepting all of them". It is a receipt, not proof of identity.
   notes it, and a comment posted before then is used up.
 - If origin's base moves while a job with a confirmed push is paused, it cannot
   publish or make a new candidate: abandon it.
-- The proof harness and the development loop hold the state lock while they run,
-  also before any safety state exists (they leave the empty lock file), so
-  `state-setup`, `activate` and a state reset are refused `busy`. Older
-  checkouts take no such lock (L1), and neither does the development loop in a
-  checkout without `factory/bin/_safety_state.py`.
+- The proof harness and the development loop lock HOME itself while they run,
+  also before any safety state exists, so `state-setup`, `activate` and a state
+  reset are refused `busy`. The lock creates no file and needs no write access.
+  Older checkouts take no such lock (L1), and neither does the development loop
+  in a checkout without `factory/bin/_safety_state.py`.
 - The dashboard's queue and states are a view with an as-of time. A command
   refused before it opens the intake leaves the older view, and `running` means
   only that no pause or hold is recorded. Without the file, the page knows the
