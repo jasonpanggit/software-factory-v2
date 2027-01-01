@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from _config import non_model_config
 from _dashboard_proof import capture_ui_snapshot, dashboard_asset, observe_checkpoint
 from _effect_checkpoint import (CheckpointRefused, bind_digest, configure as configure_checkpoint, effect_checkpoint,
-                                reset as reset_checkpoint)
+                                effect_name, reset as reset_checkpoint)
 from _intake_admission import (REVISION, accepted_intake, active_action, check_action, identity as intake_identity,
                                staged_run)
 from _nominated_comment import Source
@@ -922,6 +922,51 @@ def require_checks_left(job, limit):
                  if item["inputs"]["round"] == job["round"] and item["status"] != "PASS")
     require(failed < limit, f"the factory's checks failed {failed} times in round {job['round']}; "
                             f"run job advance {job['id']} needs-human")
+
+
+# ---- the way back of a paused job: what GitHub can still show (INTAKE-07) ----
+
+
+def candidate_effects(job, repository, base, method):
+    """Ledger name -> effect class for the effects of the job's current candidate, bound exactly as `publish` and
+    `merge-nominated` bind them. A launch, or an entry of an earlier candidate, is none of these."""
+    head = (job.get("candidate") or {}).get("head")
+    if not isinstance(head, str):
+        return {}
+    publication = {"head": head, "branch": job["branch"], "repository": repository}
+    bound = {"push": publication, "pr_create": {**publication, "base": base}}
+    if job.get("pr"):
+        request = {"pr": job["pr"], "head": head, "repository": repository}
+        bound.update(pr_ready=request, merge={**request, "method": method})
+    return {effect_name(kind, bind_digest(kind, job["id"], values)): kind for kind, values in bound.items()}
+
+
+def recorded_pr_open(job, pr, base):
+    """Whether `pr`, read by the number the job recorded, is still the open pull request of this candidate."""
+    return (pr["state"] == "OPEN" and pr["headRefOid"] == job["candidate"]["head"]
+            and pr["headRefName"] == job["branch"] and pr["baseRefName"] == base and pr["isCrossRepository"] is False)
+
+
+def marked_read_back(job, effects, base, *, origin_head, view_pr, merge_seen):
+    """The read-back of a marked job, for `resume` and `reconcile`: "completed" only on positive evidence that the
+    state exists, otherwise "absent", which stays UNKNOWN. It confirms the state, not who produced it. So a merge
+    is never completed (a person could have merged) and a pull request nobody recorded is never adopted.
+    `origin_head`, `view_pr` (by the recorded number) and `merge_seen` read GitHub and note it; none sends."""
+    def read_back(name):
+        kind = effects.get(name)
+        done = False
+        if kind == "push":
+            done = origin_head() == job["candidate"]["head"]
+        elif kind == "pr_create":
+            done = bool(job.get("pr")) and recorded_pr_open(job, view_pr(), base)
+        elif kind == "pr_ready":
+            pr = view_pr()
+            done = pr["isDraft"] is False and pr["headRefOid"] == job["candidate"]["head"]
+        elif kind == "merge":
+            merge_seen(view_pr())
+        return "completed" if done else "absent"
+
+    return read_back
 
 
 @contextmanager

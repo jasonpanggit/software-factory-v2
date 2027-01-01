@@ -20,6 +20,7 @@ Usage:
   job runner-check <job> <approval>  run separately approved pre-candidate checks
   job inject-sandbox-failure <job> <approval>  add the authorized first-attempt CI marker
   job publish <job> <approval>   publish a nominated candidate with explicit approval
+  job resume <job> <approval>    put a paused nomination job under a new comment on the maintainer's approval
   job merge-inputs <job>           show what a second merge form of a nomination job approves
   job hold <job> <reason>          keep a nomination job in approve: merge-decision or escalated
   job merge-nominated <job> <approval>  merge the approved nominated PR
@@ -405,6 +406,8 @@ def unconfirmed_operation(job):
         return "invalid operation state"
     if merge is not None and (not isinstance(merge, str) or merge not in {"confirmed", *merging}):
         return "invalid operation state"
+    if "nomination" in job and candidate.get("push_confirmed") is True:
+        publication.pop("push-started")  # the push is settled; `publish` continues at the pull request
     return publication.get(pub) or merging.get(merge)
 
 
@@ -2643,12 +2646,178 @@ def connected_nomination(job):
     return "request" in job or active_context() is not None
 
 
+def view_pr(job, repository):
+    """The pull request of the number the job recorded. Reads only."""
+    return gh_json("pr", "view", str(job["pr"]), "--repo", repository, "--json",
+                   "state,headRefOid,headRefName,baseRefName,isCrossRepository,isDraft")
+
+
+def align_candidate(job):
+    """Marked only: save what the effect ledger already confirmed where the save after it was lost, so that the
+    command continues instead of sending again (the ledger is the evidence, job.json a copy). It reads GitHub and
+    never sends. Without an intake context there is no ledger to read and nothing changes."""
+    from _nominated_runner import active_context, candidate_effects, recorded_pr_open
+    from _nomination_authority import CONFIRMED, AuthorityError
+    from _nomination_store import NominationBindingError, NominationStoreError
+
+    context, candidate = active_context(), job.get("candidate") or {}
+    publication, merge = candidate.get("publication"), candidate.get("merge")
+    unsaved = publication in ("push-started", "pr-started")
+    if context is None or not unsaved and merge != "ready-started":
+        return
+    try:
+        ledger = context.authority.load(job)["ledger"]
+    except (AuthorityError, NominationBindingError, NominationStoreError):
+        raise Refused("the effect ledger of the job cannot be read; nothing was changed") from None
+    repository = origin_repository(job)
+    states = {kind: ledger.get(name)
+              for name, kind in candidate_effects(job, repository, BASE, CONFIG["merge_method"]).items()}
+    before = dict(candidate)
+    if publication == "push-started" and states.get("push") == CONFIRMED:
+        candidate["push_confirmed"] = True
+    # A later round has no pull request to create: its confirmed push is what the recorded one shows.
+    created = states.get("pr_create") == CONFIRMED or (
+        candidate.get("previous_head") and states.get("push") == CONFIRMED)
+    if unsaved and created and job.get("pr") and recorded_pr_open(job, view_pr(job, repository), BASE):
+        candidate["publication"] = "confirmed"
+    # Each request is sent only after its entry is started, so no merge entry means no merge was sent.
+    if merge == "ready-started" and states.get("merge") is None and states.get("pr_ready") in (None, CONFIRMED):
+        del candidate["merge"]
+    if candidate != before:
+        save_durable(job, "ledger alignment")
+
+
+def github_read_back(job):
+    """The read-back of a marked job for `resume` and `reconcile`. It reads GitHub and sends nothing."""
+    from _nominated_runner import candidate_effects, marked_read_back
+
+    repository = origin_repository(job) if job.get("candidate") else None
+    effects = candidate_effects(job, repository, BASE, CONFIG["merge_method"])
+
+    def origin_head():
+        found = git(job, "ls-remote", "--heads", "origin", f"refs/heads/{job['branch']}").stdout.split()
+        return found[0] if len(found) == 2 else None
+
+    def merge_seen(pr):
+        job["merge_observed"] = {"state": pr["state"], "head": pr["headRefOid"], "at": now(),
+                                 "attribution": "unknown"}
+        save_durable(job, "merge observation")
+        print(f"job: {job['id']}: PR #{job['pr']} is {pr['state']}, attribution unknown: a read-back never confirms "
+              "a merge. It stays UNKNOWN, and approved `job abandon` is the way out", file=sys.stderr)
+
+    return marked_read_back(job, effects, BASE, origin_head=origin_head,
+                            view_pr=lambda: view_pr(job, repository), merge_seen=merge_seen)
+
+
+def cmd_resume(job, path):
+    """D-10, D-12, INTAKE-07: put a paused marked job under a fresh comment on one approval that names the pause
+    reason shown. The recovery gate, the only caller of the resume write path, does it only when every effect is
+    confirmed by a read-back or refused. The job keeps its slot, nothing is queued, admitted or sent, and the
+    next command continues from the last confirmed step."""
+    from _controller_claim import CLAIM_DIRECTORY, TAKEOVER_RUN_NAME, shared_pause_state
+    from _effect_fence import AttemptRegistry, FenceError
+    from _nominated_runner import (RECOVERY_ATTEMPTS, issue_cutoff, pause_label, read_intake_note,
+                                   record_versions, write_intake_note)
+    from _nomination_authority import AuthorityError
+    from _nomination_provenance import Rejected, validate_event
+    from _nomination_store import NominationBindingError, NominationStoreError
+    from _recovery_gate import GateError, RecoveryGate
+    from _safety_state import finish_action, require_newer, start_action, use_approval
+    from _validation_state import DECISION_REF
+
+    context = require_intake()
+    state_root, record = operator_command()
+    with controller_refusals():
+        approval = read_operator_approval(path, record, "resume", "job", "issue", "comment_id", "pause_reason",
+                                          "form_reference", "merge_authorized")
+        require(approval["job"] == job["id"], "resume approval names another job")
+        require("nomination" in job and job["stage"] not in TERMINAL, "resume is for an unfinished nomination job")
+        issue, comment_id = approval["issue"], approval["comment_id"]
+        require(type(issue) is int and issue == job["issue"] and type(comment_id) is int and comment_id > 0,
+                "resume approval names another issue or no comment")
+        require(approval["merge_authorized"] is CONFIG["auto_merge"],
+                "resume approval's merge_authorized does not equal auto_merge")
+        reference = approval["form_reference"]
+        used = [(job.get("request") or {}).get("form_reference")]
+        used += [item["form_reference"] for item in job.get("resumes", [])]
+        used += [item["reference"] for item in job.get("merge_forms", [])]
+        require(isinstance(reference, str) and DECISION_REF.fullmatch(reference) and reference not in used,
+                "resume needs a form reference of its own that the job never used")
+        try:
+            state = context.authority.load(job)
+            require(state["paused"], f"{job['id']} is not paused")
+            cause = (read_intake_note(context.state_root, f"p-{job['id']}.json") or {}).get("cause")
+            label = pause_label(state["pause_reason"], cause)
+            require(approval["pause_reason"] == label,
+                    f"resume approval does not name the pause reason shown: {label}")
+            require(shared_pause_state(state_root) is None, "resume refused: shared safety pause")
+            key = f"{record['repository_id']}:{issue}:{comment_id}"
+            require(context.store.read_record(key) is None,
+                    f"comment {comment_id} has already been used; post a new one")
+            try:
+                comment = context.source.get_comment(record["repository_id"], comment_id)
+            except (ValidationError, LookupError):
+                raise Refused(f"comment {comment_id} cannot be read") from None
+            event = {"event": "issue_comment", "action": "created", "comment_id": comment_id,
+                     "repository_id": record["repository_id"], "issue_number": issue,
+                     "actor_id": comment["author_id"], "is_pull_request": None}
+            try:
+                nomination = validate_event(event, context.source, context.source, context.allowlist_check,
+                                            {"repository_id": record["repository_id"], "issue_number": issue})
+            except Rejected as rejected:
+                raise Refused(f"resume refused: {rejected.category}") from None
+            require_newer(record, nomination.created_at)
+            skew = context.store.limits.skew_margin_seconds
+            cutoff = issue_cutoff(context.state_root, context.store, all_jobs(), issue, job["id"])
+            require(nomination.created_at > max(record["activated_at"], cutoff) + skew,
+                    f"comment {comment_id} is not newer than the pause; post a new one")
+            require(epoch_seconds() - nomination.created_at <= context.store.limits.window_seconds,
+                    f"comment {comment_id} is too old; post a new one")
+
+            home = state_root.parent
+            started = start_action(home, "resume", subject=job["id"], at=epoch_seconds(), fields=approval)
+            use_approval(path)
+            url = f"https://github.com/{record['repository']}/issues/{issue}#issuecomment-{comment_id}"
+            # Before the transition: the new active comment must never be without its per-job form.
+            write_intake_note(context.state_root, f"c-{comment_id}.json", {
+                "version": 1, "key": nomination.key, "issue": issue, "comment_url": url,
+                "author_id": nomination.author_id, "login": context.source.login, "received_at": epoch_seconds(),
+                "form_reference": reference, "merge_authorized": approval["merge_authorized"]})
+            registry = AttemptRegistry(state_root, genesis_id=context.store.verified_genesis_id(),
+                                       claim_binding=context.store.verify_claim_binding)
+            target = {name: record[name] for name in ("repository_id", "repository")}
+            gate = RecoveryGate(state_root, target, context.authority, registry, epoch_seconds,
+                                attempt_limit=RECOVERY_ATTEMPTS)
+            points = []  # the executor only records where the ledger says to continue; nothing is dispatched
+            decision = gate.resume(job, event, state_root / CLAIM_DIRECTORY / TAKEOVER_RUN_NAME,
+                                   creation_lock=_creation_lock, executor=points.append,
+                                   read_back=github_read_back(job))
+            finish_action(home, started, at=epoch_seconds())
+            require(decision.allowed, f"{job['id']}: not resumed: {decision.blocker}")
+            (context.state_root / "intake" / f"p-{job['id']}.json").unlink(missing_ok=True)
+            # In this command, or the exit sweep pauses the job again for changed code (D-12).
+            record_versions(REPO, context.state_root, job["id"], "resume")
+        except (AuthorityError, FenceError, GateError, NominationBindingError, NominationStoreError) as exc:
+            raise Refused(f"resume refused: {exc}; inspect before recovery") from None
+    job.setdefault("resumes", []).append({"comment_id": comment_id, "comment_url": url,
+                                          "login": context.source.logins.get(nomination.author_id),
+                                          "form_reference": reference, "at": now()})
+    save_durable(job, "resume")
+    where = f"; the ledger continues at {points[0]}" if points else ""
+    print(f"{job['id']}: resumed under comment {comment_id}{where}")
+
+
 def cmd_publish(job, approval_path):
     from _effect_checkpoint import bind_digest, effect_checkpoint  # per-effect checkpoint (DR-04)
     require(job.get("pipeline") == "nominated" and job["stage"] == "build",
             "publish requires a nominated job in the build stage")
+    if "nomination" in job:
+        align_candidate(job)  # what the ledger confirmed is not sent again
     candidate = job.get("candidate") or {}
-    require(candidate.get("publication") == "not-started",
+    # A marked job whose push is confirmed continues at the pull request, without a second push.
+    pushed = ("nomination" in job and candidate.get("publication") == "push-started"
+              and candidate.get("push_confirmed") is True)
+    require(candidate.get("publication") == "not-started" or pushed,
             "publication already started or candidate is missing; inspect before recovery")
     if first_line(job_dir(job["id"]) / "build.md") == "STATUS: BLOCKED":
         check_committed_runner_evidence(job)
@@ -2689,9 +2858,15 @@ def cmd_publish(job, approval_path):
             "origin's base changed after candidate creation")
     previous_head = candidate.get("previous_head")
     existing = gh_json("pr", "list", "--repo", repository, "--head", job["branch"],
-                       "--state", "open", "--json", "number,headRefOid,baseRefName,isCrossRepository")
+                       "--state", "all" if pushed else "open",
+                       "--json", "number,headRefOid,baseRefName,isCrossRepository")
     remote_branch = git(job, "ls-remote", "--heads", "origin", job["branch"]).stdout.split()
-    if previous_head:
+    if pushed:
+        require(not previous_head and not existing
+                and len(remote_branch) == 2 and remote_branch[0] == candidate["head"],
+                "the confirmed push can continue only with origin's branch at its head and no pull request; "
+                "inspect before recovery")
+    elif previous_head:
         require(len(existing) == 1 and existing[0]["number"] == job.get("pr")
                 and existing[0]["headRefOid"] == previous_head and existing[0]["baseRefName"] == BASE
                 and existing[0]["isCrossRepository"] is False
@@ -2702,15 +2877,25 @@ def cmd_publish(job, approval_path):
         require(not remote_branch, "the branch already exists on origin; inspect it before proceeding")
     push_digest = bind_digest("push", job["id"], {"head": candidate["head"], "branch": job["branch"],
                                                    "repository": repository})
-    effect_checkpoint(job, "push", push_digest, "before")
-    candidate["publication"] = "push-started"
-    save_intent(job)
-    git(job, "push", "origin", f"{candidate['head']}:refs/heads/{job['branch']}")
-    published = git(job, "ls-remote", "--heads", "origin",
-                    f"refs/heads/{job['branch']}").stdout.split()
-    require(len(published) == 2 and published[0] == candidate["head"],
-            "pushed candidate head is unconfirmed; inspect before recovery")
-    effect_checkpoint(job, "push", push_digest, "confirm")
+    if pushed:  # only the ledger's own confirmation counts
+        from _effect_checkpoint import effect_name
+
+        ledger = require_intake().authority.load(job)["ledger"]
+        require(ledger.get(effect_name("push", push_digest)) == "confirmed",
+                "the effect ledger does not show the push of this head confirmed; inspect before recovery")
+    else:
+        effect_checkpoint(job, "push", push_digest, "before")
+        candidate["publication"] = "push-started"
+        save_intent(job)
+        git(job, "push", "origin", f"{candidate['head']}:refs/heads/{job['branch']}")
+        published = git(job, "ls-remote", "--heads", "origin",
+                        f"refs/heads/{job['branch']}").stdout.split()
+        require(len(published) == 2 and published[0] == candidate["head"],
+                "pushed candidate head is unconfirmed; inspect before recovery")
+        effect_checkpoint(job, "push", push_digest, "confirm")
+        if "nomination" in job:
+            candidate["push_confirmed"] = True
+            save_confirmation(job)
     if not previous_head:
         body = job_dir(job["id"]) / "publication-body.md"
         body.write_text(f"Closes #{job['issue']}\n\nSee the factory build report for details.\n")
@@ -2728,6 +2913,9 @@ def cmd_publish(job, approval_path):
             and prs[0]["baseRefName"] == BASE and prs[0]["isCrossRepository"] is False,
             "PR creation is unconfirmed or the PR head/base differs; inspect before recovery")
     if not previous_head:
+        if "nomination" in job:  # the ledger entry holds no number, so the number is recorded first
+            job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
+            save_confirmation(job)
         effect_checkpoint(job, "pr_create", pr_digest, "confirm")
     job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
     candidate["publication"] = "confirmed"
@@ -3634,6 +3822,8 @@ def retire_job(state_root, safety_record, job_id, approval_path, approval, exist
         unknown = unknown_outcomes(job)
         if context is not None and job_id in context.unreadable and "nomination" in job:
             unknown.append({"nomination": "authority unreadable or pending"})
+        elif context is not None and "nomination" in job:
+            unknown.extend(unknown_ledger_effects(context, job))
         job["abandoned"] = {"at": now(), "reason": approval["reason"], "from": job["stage"],
                             "unknown_writes": unknown}
         job = advance(job, "abandoned")
@@ -3650,7 +3840,23 @@ def retire_job(state_root, safety_record, job_id, approval_path, approval, exist
     print(labels)
     if detail.get("unknown_writes"):
         print("unconfirmed effects stay UNKNOWN and could still land late")
+        for item in detail["unknown_writes"]:
+            if isinstance(item, dict) and "effect" in item:  # a marked job's ledger entries, a merge above all
+                print(f"UNKNOWN: {item['effect']}")
     print(ATTESTED_STOPPED)
+
+
+def unknown_ledger_effects(context, job):
+    """The effects of a readable marked job that its authority still holds as started or unknown."""
+    from _nomination_authority import STARTED, UNKNOWN, AuthorityError
+    from _nomination_store import NominationBindingError, NominationStoreError
+
+    try:
+        ledger = context.authority.load(job)["ledger"]
+    except (AuthorityError, NominationBindingError, NominationStoreError):
+        return [{"nomination": "authority unreadable or pending"}]
+    return [{"effect": name, "state": status} for name, status in sorted(ledger.items())
+            if status in (STARTED, UNKNOWN)]
 
 
 def note_abandoned(issue):
@@ -3940,6 +4146,10 @@ def main(argv):
             cmd_runner_check(effect(), args[1])
         elif cmd == "inject-sandbox-failure" and len(args) == 2:
             cmd_inject_sandbox_failure(effect(), args[1])
+        elif cmd == "resume" and len(args) == 2:
+            require_intake()
+            acquire_creation_lock()  # before `load` takes the job's own lock
+            cmd_resume(effect(), args[1])
         elif cmd == "publish" and len(args) == 2:
             cmd_publish(effect(), args[1])
         elif cmd == "merge-inputs" and len(args) == 1:

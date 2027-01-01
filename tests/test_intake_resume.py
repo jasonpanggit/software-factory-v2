@@ -10,7 +10,7 @@ import subprocess
 import sys
 import unittest
 
-from intake_fixtures import AT, ISSUE, LOGIN, write_owner
+from intake_fixtures import AT, ISSUE, LOGIN, REPOSITORY, timestamp, write_owner
 from test_intake_finish import FinishCase
 
 RESUMED = "form-resume-1"
@@ -171,6 +171,23 @@ class ResumeTracerTests(ResumeCase):
                 self.set_gh(people={LOGIN: {"id": 7001, "role": people}})
                 self.assert_not_resumed(text if label != "unauthorized" else "resume refused",
                                         self.resume_approval())
+
+    def test_an_active_shared_pause_refuses_the_resume(self):
+        other = "002-ordinary"
+        folder = self.jobs / other
+        folder.mkdir()
+        # An ordinary job whose recorded write GitHub contradicts: reconciling it reports a repository safety
+        # failure, which pauses everything.
+        (folder / "job.json").write_text(json.dumps({
+            "id": other, "issue": 8, "title": "Ordinary", "pr": None, "pr_url": None, "stage": "intake", "round": 0,
+            "issue_url": f"https://github.com/{REPOSITORY}/issues/8", "branch": f"factory/{other}",
+            "worktree": str(self.root / ".worktrees" / other), "round_limit": 3, "intake": None, "agents": None,
+            "gate": None, "reviews": {}, "cost_usd": None, "started": timestamp(self.now), "ended": None,
+            "writes": [{"id": "a" * 32, "transition": "needs-human-rejected", "kind": "pr-close", "target": 1,
+                        "value": "", "prior": None, "state": "intended"}]}))
+        self.refused("every job is paused", "reconcile", other)
+        self.post()
+        self.assert_not_resumed("shared pause", self.resume_approval())
 
     def test_a_job_that_is_not_paused_is_refused(self):
         self.post()
