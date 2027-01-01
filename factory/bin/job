@@ -21,6 +21,7 @@ Usage:
   job inject-sandbox-failure <job> <approval>  add the authorized first-attempt CI marker
   job publish <job> <approval>   publish a nominated candidate with explicit approval
   job merge-inputs <job>           show what a second merge form of a nomination job approves
+  job hold <job> <reason>          keep a nomination job in approve: merge-decision or escalated
   job merge-nominated <job> <approval>  merge the approved nominated PR
   job record-verified-merge <job> <receipt>  record a scoped controller's verified merge
   job park-check <job>           park a nominated job whose GitHub check failed
@@ -1032,6 +1033,11 @@ def advance(job, stage, *, expected_remote=None):
     require(stage in TRANSITIONS.get(old, set()) or (stage == "merged" and old not in TERMINAL)
             or (stage == "abandoned" and old not in TERMINAL and isinstance(job.get("abandoned"), dict)),
             f"{job['id']}: {old} → {stage} is not a legal transition")
+    if "nomination" in job:  # D-18: a person may have merged it, and ESCALATE keeps the job and its slot
+        require(stage != "merged", "only merge-nominated records a merge of a nomination job; after a merge "
+                                   "by hand, abandon closes the job")
+        require(old != "approve" or stage != "needs-human",
+                "a nomination job stays held in approve; use job hold, or abandon")
     d = job_dir(job["id"])
     decision = header(d / "intake.md").get("DECISION") if (d / "intake.md").exists() else None
     intake_body = lambda: "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
@@ -2767,6 +2773,22 @@ def merge_form(job, approval):
             "approval_digest": evidence_digest(approval), "at": now()}
 
 
+def cmd_hold(job, reason):
+    """D-18: keep a nomination job that is not merged in the approval stage, with its slot, and record why.
+    No stage changes and nothing is sent."""
+    require_intake()
+    require("nomination" in job and job["stage"] == "approve",
+            "hold is for a nomination job in the approval stage")
+    require(reason in ("merge-decision", "escalated"), "the hold reason is merge-decision or escalated")
+    require_confirmed_outcome(job)
+    want = "APPROVE" if reason == "merge-decision" else "ESCALATE"
+    line = first_line(job_dir(job["id"]) / "decision.md")
+    require(line == want, f"decision.md starts with {line!r}, not {want}")
+    job["hold"] = {"reason": reason, "at": now()}
+    save(job)
+    print(f"{job['id']}: held: {reason}")
+
+
 def cmd_merge_nominated(job, approval_path):
     from _effect_checkpoint import bind_digest, effect_checkpoint  # per-effect checkpoint (DR-04)
     require(job.get("pipeline") == "nominated" and job["stage"] == "approve",
@@ -3283,6 +3305,8 @@ def cmd_controller_check(subject=None, role=None):
             if subject is not None:
                 job = resolve(subject)
                 lease.require_job(job, command="controller-check", role=role)
+                require("nomination" not in job, "controller check takes no role for a nomination job: dispatch "
+                                                 "launches its agents and only job commands write to GitHub")
                 require_confirmed_outcome(job)
                 require(not unconfirmed_write(job), "a write outcome is unconfirmed; inspect before recovery")
     print("controller check: ok")
@@ -3907,6 +3931,8 @@ def main(argv):
             cmd_publish(effect(), args[1])
         elif cmd == "merge-inputs" and len(args) == 1:
             print(json.dumps(merge_inputs(effect()), indent=2))
+        elif cmd == "hold" and len(args) == 2:
+            cmd_hold(effect(), args[1])
         elif cmd == "merge-nominated" and len(args) == 2:
             cmd_merge_nominated(effect(), args[1])
         elif cmd == "record-verified-merge" and len(args) == 2:

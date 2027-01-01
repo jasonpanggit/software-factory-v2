@@ -233,7 +233,8 @@ class SharedPauseTests(SweepCase):
         self.refused("effect checkpoint refused: paused", "sync", self.job_id)  # its own pause stays
 
     def test_check_and_release_of_an_activated_account_still_succeed(self):
-        self.assertEqual(self.ok("controller-check", self.job_id, "spec-writer"), "controller check: ok\n")
+        self.assertEqual(self.ok("controller-check"), "controller check: ok\n")
+        self.refused("takes no role for a nomination job", "controller-check", self.job_id, "spec-writer")
         self.ok("abandon", self.job_id,
                 self.operator_approval("abandon", job=self.job_id, issue=ISSUE, processes_stopped=True))
         self.assertEqual(self.ok("controller-release"), "controller released\n")

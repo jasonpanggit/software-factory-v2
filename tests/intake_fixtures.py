@@ -280,6 +280,21 @@ values["epoch_seconds"] = lambda: int(time.time())
 values["main"](sys.argv[3:])
 """
 
+# The same, with the nomination marker lifted while `advance` runs (see `IntakeCase.finish`).
+FINISH = AT.replace('values["main"](sys.argv[3:])', r'''real_advance = values["advance"]
+
+
+def advance(job, stage, **options):
+    marker = job.pop("nomination", None)
+    job = real_advance(job, stage, **options)
+    if marker is not None:
+        job["nomination"] = marker
+    return job
+
+
+values["advance"] = advance
+values["main"](sys.argv[3:])''')
+
 
 def timestamp(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -438,20 +453,22 @@ class IntakeCase(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr, args)
         return result.stderr
 
-    def job_at(self, offset, *args, root=None):
+    def job_at(self, offset, *args, root=None, script=AT):
         """`job` as if run `offset` seconds from now."""
         root = self.root if root is None else root
         result = subprocess.run(
-            [sys.executable, "-B", "-c", AT, str(root / "factory" / "bin" / "job"), str(offset), *map(str, args)],
+            [sys.executable, "-B", "-c", script, str(root / "factory" / "bin" / "job"), str(offset), *map(str, args)],
             cwd=root, capture_output=True, text=True, check=False, timeout=120, stdin=subprocess.DEVNULL)
         self.assertEqual(result.returncode, 0, f"{args}: {result.stdout}{result.stderr}")
         return result.stdout
 
     def finish(self, job_id, *, ago=0, root=None):
-        """The job's pull request was merged: the real `job advance <job> merged`, `ago` seconds ago."""
+        """The job's pull request was merged: `job advance <job> merged`, `ago` seconds ago. Since 12-07 that
+        refuses a marked job (only merge-nominated records its merge), so the fixture lifts the marker around the
+        transition alone; the durable save that follows settles the store record as a merge does."""
         path = (root or self.root) / "factory" / "jobs" / job_id / "job.json"
         path.write_text(json.dumps({**json.loads(path.read_text()), "pr": 1}))
-        self.job_at(-ago, "advance", job_id, "merged", root=root)
+        self.job_at(-ago, "advance", job_id, "merged", root=root, script=FINISH)
 
     def operator_approval(self, action, **values):
         """An owner-only approval of one operator action, outside the checkout."""
