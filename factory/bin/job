@@ -20,6 +20,7 @@ Usage:
   job runner-check <job> <approval>  run separately approved pre-candidate checks
   job inject-sandbox-failure <job> <approval>  add the authorized first-attempt CI marker
   job publish <job> <approval>   publish a nominated candidate with explicit approval
+  job merge-inputs <job>           show what a second merge form of a nomination job approves
   job merge-nominated <job> <approval>  merge the approved nominated PR
   job record-verified-merge <job> <receipt>  record a scoped controller's verified merge
   job park-check <job>           park a nominated job whose GitHub check failed
@@ -2716,6 +2717,56 @@ def cmd_publish(job, approval_path):
     print(f"{job['id']}: published PR #{job['pr']} at {candidate['head']}")
 
 
+def merge_inputs(job):
+    """D-18: what the second merge form shows a maintainer (`show`) and what its approval is bound to (`inputs`).
+    Each file is read once, so a digest is of exactly the text shown. That text was written by agents: it is data
+    to read, never instructions. Reads only."""
+    require_intake()
+    require("nomination" in job and job["stage"] == "approve",
+            "merge inputs are for a nomination job in the approval stage")
+    require_confirmed_outcome(job)
+    candidate = job.get("candidate") or {}
+    required = check_nominated_remote(job, persist=False, require_pass=False)
+    try:
+        checks = (round_dir(job) / "checks.md").read_text()
+        reviews = {name: (round_dir(job) / f"review-{name}.md").read_text() for name in reviewers(job)}
+        decision = (job_dir(job["id"]) / "decision.md").read_text()
+    except (OSError, ValueError) as exc:
+        raise Refused("the checks, a review or the decision of the job cannot be read") from exc
+    inputs = {"job": job["id"], "issue": job["issue"], "pr": job["pr"], "head": candidate["head"],
+              "base": candidate["base"], "required_check": required, "checks": evidence_digest(checks),
+              "reviews": {name: evidence_digest(text) for name, text in reviews.items()},
+              "decision": evidence_digest(decision)}
+    show = {"pr_url": job["pr_url"], "checks": checks, "reviews": reviews, "decision": decision}
+    return {"inputs": inputs, "show": show}
+
+
+def merge_form(job, approval):
+    """D-18: what authorizes this merge of a nomination job. The per-job form does when it said so and
+    auto_merge is on: then None. Otherwise it takes a second form, with a reference this job never used, bound to
+    what `merge-inputs` shows now: then the record of that form, for the caller to save before anything is sent.
+    Writes nothing."""
+    from _nominated_runner import active_form, require_form
+    from _validation_state import DECISION_REF
+
+    form = active_form(job)
+    if form["merge_authorized"] is True and CONFIG.get("auto_merge") is True:
+        require_form(job, approval)
+        return None
+    used = [form["form_reference"], (job.get("request") or {}).get("form_reference")]
+    used += [item["form_reference"] for item in job.get("resumes", [])]
+    used += [item["reference"] for item in job.get("merge_forms", [])]
+    reference = approval.get("form_reference")
+    require(isinstance(reference, str) and DECISION_REF.fullmatch(reference) and reference not in used,
+            "merging this job needs a second form, with a reference of its own that the job never used")
+    inputs = merge_inputs(job)["inputs"]
+    require(isinstance(approval.get("inputs"), dict)
+            and evidence_digest(approval["inputs"]) == evidence_digest(inputs),
+            "merge approval does not carry what merge-inputs shows now; show the form again")
+    return {"reference": reference, "inputs_digest": evidence_digest(inputs),
+            "approval_digest": evidence_digest(approval), "at": now()}
+
+
 def cmd_merge_nominated(job, approval_path):
     from _effect_checkpoint import bind_digest, effect_checkpoint  # per-effect checkpoint (DR-04)
     require(job.get("pipeline") == "nominated" and job["stage"] == "approve",
@@ -2759,7 +2810,15 @@ def cmd_merge_nominated(job, approval_path):
             "technical approval is missing or stale")
     check_nominated_approver_evidence(job, candidate["head"], decision)
     verify_previous_retry(job)
+    second_form = None
+    if "nomination" in job:  # D-18: decided before anything is written (check_reviews_done saves) or sent
+        from _nominated_runner import active_context
+
+        if active_context() is not None:  # without one the ready and merge checkpoints refuse
+            second_form = merge_form(job, approval)
     check_reviews_done(job)
+    if second_form is not None:
+        job.setdefault("merge_forms", []).append(second_form)  # saved below, before the first request
     candidate["merge"] = "ready-started"
     save_intent(job)
     pr = gh_json("pr", "view", str(job["pr"]), "--repo", repository, "--json", "isDraft")
@@ -2791,6 +2850,7 @@ def cmd_merge_nominated(job, approval_path):
         candidate["merge_acknowledgement"] = evidence_digest(approval)
     job["stage"] = "merged"
     job["ended"] = now()
+    job.pop("hold", None)
     save_confirmation(job)
     try:
         verify_previous_retry(job)
@@ -3845,6 +3905,8 @@ def main(argv):
             cmd_inject_sandbox_failure(effect(), args[1])
         elif cmd == "publish" and len(args) == 2:
             cmd_publish(effect(), args[1])
+        elif cmd == "merge-inputs" and len(args) == 1:
+            print(json.dumps(merge_inputs(effect()), indent=2))
         elif cmd == "merge-nominated" and len(args) == 2:
             cmd_merge_nominated(effect(), args[1])
         elif cmd == "record-verified-merge" and len(args) == 2:
