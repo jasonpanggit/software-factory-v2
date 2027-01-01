@@ -14,16 +14,12 @@ import time
 import unittest
 import uuid
 
-from intake_fixtures import (DROP, FAKE_COPILOT, ISSUE, LOGIN, REPOSITORY, IntakeCase, LaunchCase, write_owner)
+from intake_fixtures import (DROP, FAKE_COPILOT, ISSUE, LOGIN, RECORD_NAME, REPOSITORY, WITNESS_NAME, IntakeCase,
+                             LaunchCase, signed, write_owner)
 
 HANDOFF = "STATUS: BLOCKED\nHANDOFF: checks-only/v1\n\nNo shell here; the factory runs the checks.\n"
 FORM = "form-admit-1"
 SHELL_FLAGS = ["--available-tools=view,grep,glob,create,edit,str_replace_editor,apply_patch", "--deny-tool=shell"]
-
-
-PUBLISH_FORM_BLOCKED = ("12-06 blocked: requiring the form reference in cmd_publish breaks the existing "
-                        "tests/test_effect_checkpoint.py, which publishes a marked job without one; the maintainer "
-                        "has to decide")
 
 
 class FinishCase(LaunchCase):
@@ -287,19 +283,54 @@ class FormTests(FinishCase):
                                     "does not carry the reference of the job's per-job form")
         self.assertNotIn("runner_check", self.record_now())
 
-    @unittest.skip(PUBLISH_FORM_BLOCKED)
-    def test_a_publish_approval_without_or_with_another_reference_is_refused(self):
+    def to_publish(self):
         self.build()
         self.checked()
         self.ok("candidate", self.job_id)
+
+    def publication_state(self):
+        """Everything a publish can write or send."""
+        folder = self.jobs / self.job_id
+        return ((folder / "job.json").read_text(), (folder / "publication-body.md").exists(),
+                self.authority()["ledger"], self.pushes(), self.created_prs())
+
+    def assert_publish_sends_and_writes_nothing(self, text, **approval):
+        before = self.publication_state()
+        self.refused(text, "publish", self.job_id, self.publish_approval(**approval))
+        self.assertEqual(self.publication_state(), before)
+
+    def test_a_publish_approval_without_or_with_another_reference_is_refused(self):
+        self.to_publish()
         for reference in (None, "form-other"):
             with self.subTest(reference=repr(reference)):
-                self.refused("does not carry the reference of the job's per-job form", "publish", self.job_id,
-                             self.publish_approval(form_reference=reference))
-        self.assertEqual((self.pushes(), self.created_prs()), ([], []))
+                self.assert_publish_sends_and_writes_nothing(
+                    "does not carry the reference of the job's per-job form", form_reference=reference)
+        self.assertEqual(self.publication_state()[1:], (False, self.authority()["ledger"], [], []))
+        self.ok("publish", self.job_id, self.publish_approval())
+
+    def test_a_removed_or_null_comment_note_refuses_publish(self):
+        self.to_publish()
+        intact = self.note_file().read_text()
+        for label, damage in (("removed", self.note_file().unlink),
+                              ("null", lambda: write_owner(self.note_file(),
+                                                           {**json.loads(intact), "form_reference": None}))):
+            with self.subTest(label):
+                damage()
+                self.assert_publish_sends_and_writes_nothing("no per-job form is recorded")
+                write_owner(self.note_file(), intact)
+
+    def test_publish_without_an_intake_context_is_refused_before_anything_is_sent_or_written(self):
+        """A marked job on an account whose activation is gone: no command opens a context."""
+        self.to_publish()
+        (self.home / WITNESS_NAME).unlink()
+        record = json.loads((self.home / RECORD_NAME).read_text())
+        write_owner(self.home / RECORD_NAME, signed(
+            {**{key: value for key, value in record.items() if key not in ("digest", "activated_at")},
+             "version": 1}))
+        self.assert_publish_sends_and_writes_nothing("effect checkpoint refused: claim not held")
 
     def assert_each_command_refuses_without_the_form(self, damage):
-        """`publish` is the third command; see PUBLISH_FORM_BLOCKED."""
+        """`publish` has its own cases above: it comes after a passed check, which needs the form."""
         self.build()
         intact = self.note_file().read_text()
         damage()

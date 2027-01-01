@@ -2645,6 +2645,11 @@ def cmd_publish(job, approval_path):
             and isinstance(approval.get("repository"), str)
             and isinstance(approval.get("operator"), str),
             "publication approval does not match this candidate")
+    if "nomination" in job:  # D-03: before anything is written or sent
+        from _nominated_runner import active_context, require_form
+
+        if active_context() is not None:  # without one the push checkpoint below refuses, before any effect
+            require_form(job, approval)
     repository = origin_repository(job)
     require(approval["repository"].lower() == repository.lower(),
             "publication approval does not match origin")
@@ -2676,8 +2681,6 @@ def cmd_publish(job, approval_path):
     else:
         require(not existing, "an open PR already exists for the branch; inspect it before proceeding")
         require(not remote_branch, "the branch already exists on origin; inspect it before proceeding")
-    body = job_dir(job["id"]) / "publication-body.md"
-    body.write_text(f"Closes #{job['issue']}\n\nSee the factory build report for details.\n")
     push_digest = bind_digest("push", job["id"], {"head": candidate["head"], "branch": job["branch"],
                                                    "repository": repository})
     effect_checkpoint(job, "push", push_digest, "before")
@@ -2690,6 +2693,8 @@ def cmd_publish(job, approval_path):
             "pushed candidate head is unconfirmed; inspect before recovery")
     effect_checkpoint(job, "push", push_digest, "confirm")
     if not previous_head:
+        body = job_dir(job["id"]) / "publication-body.md"
+        body.write_text(f"Closes #{job['issue']}\n\nSee the factory build report for details.\n")
         pr_digest = bind_digest("pr_create", job["id"], {"head": candidate["head"], "branch": job["branch"],
                                                           "base": BASE, "repository": repository})
         effect_checkpoint(job, "pr_create", pr_digest, "before")
