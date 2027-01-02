@@ -45,7 +45,8 @@ EFFECT = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 NOT_STARTED, STARTED, CONFIRMED, REFUSED, UNKNOWN = "not-started", "started", "confirmed", "refused", "unknown"
 EFFECT_STATES = (NOT_STARTED, STARTED, CONFIRMED, REFUSED, UNKNOWN)
 PAUSE_REASONS = ("nomination edited", "nomination deleted", "re-fetch unavailable", "re-fetch ambiguous",
-                 "eligibility lost", "transition conflict")
+                 "eligibility lost", "transition conflict", "effect unconfirmed", "shared safety pause",
+                 "factory code changed")
 # Fixed categories an AuthorityError can carry (nothing else, never free text).
 CATEGORIES = ("inactive", "authority unreadable", "authority mismatch", "transition pending", "stale revision",
               "paused", "not paused", "in-flight unconfirmed", "invalid resume nomination", "consumed identity",

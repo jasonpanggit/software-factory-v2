@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v0.4
 milestone_name: Single-Host Intake and Controller Safety
-current_phase: 11
-current_phase_name: Single-Host Controller Safety and Operator Exits
+current_phase: 12
+current_phase_name: Connected Nomination Intake and Enforcement
 status: verifying
-stopped_at: Phase 11 executed offline, not verified; three limits accepted
-last_updated: "2026-12-31T07:00:00.000Z"
-last_activity: 2026-12-31
-last_activity_desc: Phase 11 plans executed; verification gaps_found, limits accepted
-state_head: 1eeffa6
+stopped_at: Phase 12 executed offline, not verified (gaps_found); SAFE-01 open
+last_updated: "2027-01-01T11:00:00.000Z"
+last_activity: 2027-01-01
+last_activity_desc: Phase 12 plans executed, reviewed and verified; nothing activated
+state_head: e7cca85
 progress:
   total_phases: 4
   completed_phases: 1
-  total_plans: 13
-  completed_plans: 13
+  total_plans: 25
+  completed_plans: 25
   percent: 25
 ---
 
@@ -31,16 +31,36 @@ v0.3 was closed on 2026-12-30 by the maintainer, not fully verified. INTAKE-01 a
 
 ## Current Position
 
+**Update 2027-01-01 (supersedes the Phase 11 lines below):** Phase 12 is EXECUTED OFFLINE, NOT VERIFIED: 12 of 12 plans, on `jasonpanggit-phase-12-context`, local commits only. Verification returned `gaps_found`: SAFE-01 is open (limit L2); a second gap was fixed in `e7cca85`, not re-verified. No requirement is accepted. Nothing is activated. Next action: the maintainer decides SAFE-01 and the reviewer-surfaces point, then push and a draft PR, each needing its own approval.
+
 Phase: 11 (Single-Host Controller Safety and Operator Exits) — EXECUTED OFFLINE, NOT VERIFIED
 Plan: 9 of 9 executed
 Status: Verification returned `gaps_found`; three limits accepted, one gap fixed and not re-verified (record below). No requirement is accepted.
 Last activity: 2026-12-31 — Phase 11 executed, reviewed and verified
-Next action: maintainer decision on pushing `jasonpanggit-phase-11-execution` (local, not pushed; Gate A does not cover it). CI may time out: the suite took 1135 to 1216 s on macOS and `offline-tests.yml` allows 1200 s. Separately pending: `state-setup` has not been run against the real HOME; every state-changing run of this code refuses until that is approved.
+Next action: plan Phase 12 (Connected Nomination Intake and Enforcement), starting with its context. Phase 11 is merged into `master` (record below). Separately pending: `state-setup` has not been run against the real HOME; every state-changing run of this code refuses until that is approved.
 
 Addition 2026-12-30, later: the maintainer chose to fix the four remaining findings and check only those. Fixed in `9478970`; the targeted check returned REVISE (one resolved; two partly open: the older unwired clear path and lock failure in a report, and a worktree without `.git`; one wording error). Those three were then edited in plan text and **not independently checked**.
 
 Addition 2026-12-30: a Rubber Duck frontier review of the plans returned REVISE (7 blocking findings). The plans were revised (`78f9f3f`) and re-checked once: **REVISE**. Takeover race, barrier conversion and the token statement are resolved. Still open and blocking: (1) a clear can remove the shared pause while a failure report is still pausing jobs; (2) the target check looks at the checkout, not at the job worktree that writes are made from. Also open, not blocking: init, claim and takeover can create the account lock file in a HOME without state; an interrupted state reset can lose its reason.
 
+
+## Phase 12 context (authorized 2026-12-31 by the maintainer)
+
+Maintainer decision: "start_phase_12" ("Recommended: start Phase 12 context in a new session"). It was answered in the Phase 11 execution session and relayed to the context session, not repeated there. This is a receipt, not proof of identity.
+
+**Permitted:** planning records and local commits for Phase 12 context.
+
+**Not permitted:** product code; push; merge; live use. No Gate A or Gate B is open for Phase 12. `state-setup` against the real HOME still needs its own approval.
+
+Addition 2026-12-31: context gathered on `jasonpanggit-phase-12-context` (`93c0c98` plus a merge of `origin/master` at `4e0f73b`). The maintainer's form answers are D-01 to D-14 in `phases/12-connected-nomination-intake-and-enforcement/12-CONTEXT.md`. They add O-10 to Phase 12 (D-09). **Not decided:** Q-1 (the sandbox grant runner; the maintainer was unavailable to the form) and Q-2 to Q-4 (not asked). No test was run; no existing test change is approved. This supersedes "Next action" under Current Position: the next action is to settle Q-1 to Q-4, then plan Phase 12.
+
+Addition 2026-12-31, later: maintainer instruction "recommend and use rubber-duck review agent to review to decide for me". An independent rubber-duck review returned CHANGE on the four drafts; its rules are recorded as D-15 to D-18 in `12-CONTEXT.md`. This supersedes "Not decided" and "settle Q-1 to Q-4" above: the next action is to plan Phase 12, which has not been authorized. No Gate A or Gate B; no test change approved.
+
+## Phase 12 planning (2026-12-31)
+
+Maintainer instruction: "as long as there is a consensus, proceed", answering a message whose next step was to plan Phase 12. This is a receipt, not proof of identity. **Read as:** research, plans, independent plan review and local commits. **Not permitted:** product code; push; merge; live use; `state-setup` or activation against the real HOME; any existing-test edit. This is NOT Gate A.
+
+Result: 12 plans, `12-01-PLAN.md` to `12-12-PLAN.md`, with `12-RESEARCH.md`, `12-PATTERNS.md` and `12-PLAN-REVIEW.md`. The reviewer's last pass returned PASS with no remaining blocker known; no test was run. The plans need no existing-test edit according to research, which has not been proven by implementation. Items the maintainer decides at Gate A are items 1 to 10 in `12-01-PLAN.md`. Next action: Gate A for Phase 12.
 
 ## Phase 10 push and draft PR (authorized 2026-12-30 by the maintainer)
 
@@ -90,6 +110,8 @@ Result: draft PR #8, CI run 52952674683 on head `73da64f` (runner image 20261214
 
 Maintainer decision 2026-12-31, later: "merge_fix" ("Recommended: push the record and merge once CI passes"). Permitted: pushing this record, marking PR #8 ready, merging it into `master` once CI passes on its latest head, and reading CI on `master`. Not permitted: any use of the real HOME; live factory runs.
 
+Result: PR #8 merged into `master` as `4e0f73b` at 2026-12-31T11:20:17Z, after CI on head `e79bfac` passed (run 52953946008, first Chrome start 7.98 s). CI on `master` (run 52955319817) passed: 1185 tests OK, first Chrome start 1.14 s. Phase 11 is merged, executed and **not verified**; no requirement is accepted.
+
 ## Phase 11 merge (authorized 2026-12-31 by the maintainer)
 
 Maintainer decisions: "review_then_merge" ("Recommended: review the two fixes, then merge if nothing blocks and CI passes"), then, told that the re-check returned REVISE and that the last one-line fix (`14d6e92`) had no independent check, "push_and_merge" ("Recommended: push, then merge once CI passes"). These are receipts of the operator's decisions, not proof of identity.
@@ -122,6 +144,32 @@ Plans 11-01 to 11-09 executed offline under the Gate A below, on branch `jasonpa
 Maintainer decision 2026-12-31, answered on a form: "accept_limits" ("Recommended: accept items 1, 2 and 3 as named limits"). This is a receipt of the operator's decision, not proof of identity. Accepted: (1) the second of two jobs with the same id and different issues cannot be abandoned; (2) a reset does not carry a retired record it cannot read; (3) rerunning `job merge` after an interrupted escalation can post a second comment. **Not permitted by it:** push, PR, merge, real-HOME use; no requirement is ticked. OPER-02 is not accepted before Phase 12.
 
 Before that answer the maintainer was once unavailable to a form; the orchestrator then applied its recommended option (fix review findings 1, 2 and 4, record the rest).
+
+## Phase 12 push and draft PR (authorized 2027-01-01 by the maintainer)
+
+Maintainer decision: "push_draft_pr" ("Recommended: push, open a draft PR and check CI"). This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** pushing `jasonpanggit-phase-12-context`, opening a draft pull request against `master` and reading its CI result.
+
+**Not permitted:** merging; activation, `state-setup` or a reset against the real HOME; live runs; factory model calls. SAFE-01 stays recorded as unmet.
+
+Result 2027-01-01: draft PR #11 opened. CI run 53183742168 on head `c9f03d4` (`ubuntu-latest`) **failed**: `Ran 1531 tests in 1475.690s`, 1 failure, `test_dashboard_proof...test_ordinary_checkpoint_renders_only_its_exact_outcome`, reason `browser-timeout`; the other 1530 passed (first Chrome start 8.75 s). The same test and reason failed on CI before this phase (runs 52554990082, 52928872138). The test's page path runs in snapshot mode, which does not call the new intake loading, and `_dashboard_proof.py` is unchanged. Inference, not proven: the same intermittent timeout.
+
+## Gate A — Phase 12 (granted 2026-12-31 by the maintainer)
+
+Maintainer decision: "grant gate a", typed after a message that listed the items below and said to reply "grant Gate A" or name the item to change. No item was named, so the grant is read as accepting all of them. This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** running plans 12-01 to 12-12 offline: code, documentation, new tests and local commits, and raising the CI job limit from 30 to 45 minutes if 12-12's measurement calls for it. Executed in the Phase 12 session on `jasonpanggit-phase-12-context` (repository session rule), not in the new session the form recommended.
+
+**Not permitted:** push; PR; merge; model calls by the factory; GitHub or sandbox use; activation, `state-setup`, a reset or the lock check against the real HOME; **any existing-test edit**. This is NOT Gate B.
+
+**Accepted (items 1 to 10 of `12-01-PLAN.md`):** activation is one-way; (6) D-07 "admitted automatically" means offered automatically at session start and on job completion, admitted only on the per-job form; (8) limit L1: INTAKE-03, SAFE-01 and SAFE-02 hold only for checkouts containing Phase 12; (9) limit L2 as an operational risk that does **not** mark SAFE-01 met; (1) checks run branch code as the maintainer; (2) the builder shell control and its assumption; (3) the comment-listing assumptions; (4) the abandon-only recovery cases and the narrow hand-merge window; (5) approvals naming unseen heads; (7) two extra dashboard labels; (10) the builder's blocked-only marker plus the per-job form replaces the separate attestation for marked jobs.
+
+**Execution decision 2026-12-31 (consensus, under the maintainer's "as long as there is a consensus, proceed"):** plan 12-06 stopped because requiring the per-job form at `publish` unconditionally breaks existing `tests/test_effect_checkpoint.py`. The orchestrator and the rubber-duck reviewer agreed: `publish` and `merge-nominated` require the form whenever the nomination intake context is connected, checked before either command writes anything. With no context the effect checkpoint refuses before any effect on the CLI. Limit: a hand-configured in-process Python call is not covered. No test edit.
+
+Addition 2026-12-31, later: 12-07 hit the same conflict for `record-verified-merge` (unchanged `tests/test_nomination_tracer.py`). The reviewer rejected the connected-context rule alone (a marked job on a non-activated account could still be recorded as merged), and then a `request`-based rule that a job losing its marker would slip past. Rule adopted, including the reviewer's condition, for `publish`, `merge-nominated` and `record-verified-merge`, checked before any write: a job with a `request` block (written only by the connected intake) and no `nomination` marker is refused; a marked job that has `request` or a connected context refuses `record-verified-merge` and needs the form at `publish` and `merge-nominated`. This supersedes the predicate in the paragraph above. Limit: a marked job without `request` on a non-activated account (made only by tests or the runner's test paths) keeps the old behaviour. No test edit.
+
+**Execution record 2027-01-01:** plans 12-01 to 12-08 executed. At `9d1912c` the full offline suite ran in parallel (one process and temporary HOME per test class or method, 10 at a time, real-HOME guard reused): 1424 of 1424 tests, 0 failed, 0 skipped, 0 real-home fallbacks, 957 s, macOS. The runner is a session scratch script, not in the repository; this covers the runs 12-08-SUMMARY.md marks NOT RUN for its executor. Linux, Python 3.10 and CI: NOT RUN.
 
 ## Gate A — Phase 11 (granted 2026-12-30 by the maintainer)
 
@@ -492,10 +540,10 @@ Maintainer decision: "Approve: commit the plans AND grant Gate A for Phase 8 off
 ## Session Continuity
 
 Last offline verification: 2026-12-31 (Phase 11 at `1eeffa6`, 1183 tests OK; phase verification `gaps_found`)
-Last session: 2026-12-31
-Stopped at: Phase 11 executed offline, not verified; three limits accepted
+Last session: 2026-12-31T12:52:58.734Z
+Stopped at: Phase 12 executed offline, not verified (gaps_found). Phase 11 is executed, not verified
 Evidence: [Phase 11 verification](phases/11-single-host-controller-safety-and-operator-exits/11-VERIFICATION.md)
-Resume file: .planning/phases/11-single-host-controller-safety-and-operator-exits/11-VERIFICATION.md
+Resume file: .planning/phases/12-connected-nomination-intake-and-enforcement/12-CONTEXT.md
 
 The frontier plan review flagged GSD's default commit behavior and a
 confirmation-before-presentation ordering risk. The maintainer's

@@ -2,6 +2,7 @@
 """Run approved phase plans in fresh CLI sessions with an outer check."""
 
 import argparse
+import contextlib
 import decimal
 import fnmatch
 import hashlib
@@ -69,6 +70,39 @@ def load_json(path):
         return json.loads(read_file(path), object_pairs_hook=unique_pairs, parse_float=decimal.Decimal)
     except (ValueError, UnicodeDecodeError) as exc:
         raise Refused("invalid JSON input") from exc
+
+
+@contextlib.contextmanager
+def inactive_account():
+    """The development loop runs only on a clearly inactive account (D-15): on any other activation state,
+    also a partial or unreadable one, it starts no Copilot process. Until the run ends, `job activate` is
+    kept out."""
+    home = os.environ.get("HOME")
+    require(home and os.path.isabs(home), "HOME is unset or not absolute; activation state is unknown")
+    source = ROOT / "factory" / "bin"
+    if (source / "_safety_state.py").exists():
+        sys.dont_write_bytecode = True  # the phase run needs a clean checkout
+        sys.path.insert(0, str(source))
+        try:
+            from _safety_state import StateError, activation_held_off
+        except ImportError as exc:
+            raise Refused("activation state cannot be read") from exc
+        try:
+            with activation_held_off(home) as state:
+                require(state == "inactive", "the development loop is disabled after activation")
+                yield
+        except StateError as exc:
+            raise Refused(str(exc)) from exc
+        return
+    # Without the reader, any trace of safety state refuses: the witness alone would miss a lost witness.
+    for name in (".software-factory-activation.json", ".software-factory-record.json", ".factory-safety-state",
+                 ".factory-nomination-ledger/state.json", ".software-factory-reset"):
+        try:
+            os.lstat(os.path.join(home, name))
+        except FileNotFoundError:
+            continue
+        raise Refused("this account has factory safety state that this checkout cannot read")
+    yield
 
 
 def cli_discovery():
@@ -447,18 +481,19 @@ def main():
     parser.add_argument("--max-autopilot-continues", type=int, default=15)
     args = parser.parse_args()
     try:
-        if args.preflight:
-            require(args.authorization is None, "preflight does not consume an authorization")
-            cli_discovery()
-            print("CLI discovers repository instructions; phase profiles exist without personal shadows.")
-            print("Actual agent resolution, App-side resolution and model use remain unverified.")
+        with inactive_account():  # before anything that starts copilot, and for the whole run
+            if args.preflight:
+                require(args.authorization is None, "preflight does not consume an authorization")
+                cli_discovery()
+                print("CLI discovers repository instructions; phase profiles exist without personal shadows.")
+                print("Actual agent resolution, App-side resolution and model use remain unverified.")
+                return 0
+            require(args.authorization is not None, "an authorization receipt is required")
+            require(args.max_ai_credits is not None and args.max_ai_credits.is_finite()
+                    and args.max_ai_credits > 0 and 0 < args.max_autopilot_continues <= 15,
+                    "positive credit and continuation limits are required")
+            run(args.authorization, args.max_ai_credits, args.max_autopilot_continues)
             return 0
-        require(args.authorization is not None, "an authorization receipt is required")
-        require(args.max_ai_credits is not None and args.max_ai_credits.is_finite()
-                and args.max_ai_credits > 0 and 0 < args.max_autopilot_continues <= 15,
-                "positive credit and continuation limits are required")
-        run(args.authorization, args.max_ai_credits, args.max_autopilot_continues)
-        return 0
     except (Refused, OSError, UnicodeDecodeError, TypeError, ValueError):
         exc = sys.exc_info()[1]
         print(f"factory-loop: {exc if isinstance(exc, Refused) else 'input or I/O error'}", file=sys.stderr)

@@ -88,7 +88,7 @@ def gate(job_id, merge):
     except (OSError, ValueError, ValidationError):
         die("admitted job checks require a confirmed active controller action")
     from contextlib import ExitStack
-    from _nominated_runner import ControllerRefused, controller_command
+    from _nominated_runner import CheckpointRefused, controller_command, intake_context, note_refusal
 
     with ExitStack() as held:  # D-05: held for the whole gate
         try:
@@ -100,8 +100,12 @@ def gate(job_id, merge):
                 current = None
             if current != job:
                 die("job changed while gate was starting; run gate again")
+            if lease.record["version"] == 2:  # activated (D-15); any other account behaves as before
+                held.enter_context(intake_context(REPO, lease))
             lease.require_job(job, command="gate")
-        except ControllerRefused as exc:
+        except ValidationError as exc:  # the controller check, or a paused marked job
+            if isinstance(exc, CheckpointRefused):
+                note_refusal(exc.category)
             die(str(exc))
         check_job(job_id, job, merge)
 

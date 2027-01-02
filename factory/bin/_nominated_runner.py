@@ -1,24 +1,34 @@
 """Persistence boundary for a supervised nominated-validation action."""
 
+import functools
 import hashlib
 import json
 import os
 import re
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from http.client import HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
+from _config import non_model_config
 from _dashboard_proof import capture_ui_snapshot, dashboard_asset, observe_checkpoint
-from _effect_checkpoint import effect_checkpoint
+from _effect_checkpoint import (CheckpointRefused, bind_digest, configure as configure_checkpoint, effect_checkpoint,
+                                effect_name, reset as reset_checkpoint)
 from _intake_admission import (REVISION, accepted_intake, active_action, check_action, identity as intake_identity,
                                staged_run)
+from _nominated_comment import Source
 from _nominated_evidence import ConfirmedMismatch
-from _nominated_git_guard import action_binding, scope as git_guard_scope
+from _nominated_git_guard import action_binding, provider_environment, scope as git_guard_scope
 from _nominated_grant import (NOMINATION_REFERENCE, PROTECTED, STEPS, capabilities, check_candidate, check_context,
                               check_role_budget, check_preflight, check_slot, checks_only, covers,
                               fresh_create_scope, nomination_provenance, pinned_inputs, provider_context, read_scope,
@@ -30,10 +40,11 @@ from _nominated_validation import (ORDINARY_APPROVALS, ORDINARY_LOCAL, ORDINARY_
                                    ROLES, child_approval, context, current_job, execute_command, next_operation, ordinary_steps,
                                    ordinary_decisions, validate_authorization)
 from _proof import evidence_digest
+from _proof_cli import TOKEN_NAMES
 from _validation_report import (checkpoint_action, checkpoint_verdict, checkpoints_for, expected_cards,
                                 persist_screenshot, refresh_report, verdicts)
-from _validation_state import (ACCEPTED_HOOKS, DECISION_REF, HOOK_MODES, ORDINARY, RUN_ID, PreDispatchRefused,
-                               ValidationError, begin, finish,
+from _validation_state import (ACCEPTED_HOOKS, DECISION_REF, HOOK_MODES, MAX_RUN_BYTES, ORDINARY, RUN_ID,
+                               PreDispatchRefused, ValidationError, begin, finish,
                                locked_run, matching_model_binding, new_run, open_directory, protected_checkout,
                                propose, read_run, read_regular, require, require_unprotected_run, save_run,
                                write_private)
@@ -70,6 +81,9 @@ def bind_nomination(grant_path, comment_id, allowlist):
 
     Adds nomination, inputs, provider and issue_digest and rewrites the draft once. A refusal writes
     nothing. It creates no run, state, job, receipt or approval."""
+    from _safety_state import activation_state
+
+    require(activation_state() == "inactive", "grant runner is disabled after activation")  # D-15
     category = "provenance unestablished"
     try:
         from _nominated_comment import Source
@@ -169,6 +183,8 @@ CONTROLLER_TOKEN = "FACTORY_CONTROLLER"
 CONTROLLER_NONCE = "FACTORY_CONTROLLER_COMMAND"
 # The ways out of a shared pause (D-07); every other command is refused while one is recorded.
 PAUSE_EXEMPT = frozenset({"reconcile", "clear-pause", "abandon", "controller-release", "record-verified-merge"})
+# What an unmarked nominated job stays open to on an activated account, besides abandon (D-17).
+UNMARKED_COMMANDS = frozenset({"reconcile", "record-verified-merge", "runner-inputs"})
 _REFUSAL_TEXT = {"not holder": "not the controller", "contended": "controller busy"}
 # The session of the running command, kept here while the token and nonce are out of os.environ.
 _CONTROLLER = None
@@ -274,10 +290,54 @@ class _ControllerLease:
             raise ControllerRefused("job is abandoned")
         if not abandon:
             self._require_not_retired(job)
+            self._require_not_restricted(job)
         if role == "builder" and "resume_check" in job:
             raise ControllerRefused("builder is refused while the job has an open resume check")
         if self.verify_origin and not abandon and "worktree" in job:
             self._require_worktree_origin(job["worktree"], repository)
+        if not abandon and self.record.get("version") == 2:  # activated (D-15)
+            # D-17: a nominated job the intake did not admit gets no further launch or change, and no marker.
+            if job.get("pipeline") == "nominated" and "nomination" not in job and command not in UNMARKED_COMMANDS:
+                raise ControllerRefused("job was not admitted through the nomination intake; "
+                                        "only abandon and reading back its outcomes are left")
+            self._require_unpaused(job, command)
+
+    def _require_unpaused(self, job, command):
+        """A job whose state the sweep could not read is open to abandon only. A marked job whose authority is
+        paused or whose enforcing files changed is open only to the commands that settle or resume it, and before
+        a command that acts on its candidate the comment is read again (INTAKE-06, SAFE-02)."""
+        from _nomination_authority import AuthorityError
+        from _nomination_store import NominationBindingError, NominationStoreError
+
+        unreadable = "the state of this job cannot be read or a transition is pending; it can only be abandoned"
+        context = active_context()
+        if context is not None and job.get("id") in context.unreadable:
+            raise ControllerRefused(unreadable)
+        if "nomination" not in job or command in PAUSED_COMMANDS:
+            return
+        if context is None:
+            raise ControllerRefused("nomination state is not connected")
+        try:
+            state = context.authority.load(job)
+            if resume_unrecorded(job, state["active"]):
+                raise ControllerRefused(UNRECORDED_RESUME)
+            if state["paused"]:  # named for the two causes a sweep finds; else only that it is paused
+                raise CheckpointRefused({"effect unconfirmed": "unconfirmed effect",
+                                         "factory code changed": "factory code changed"}.get(
+                                             state["pause_reason"], "paused"))
+            if not versions_match(context.root, context.state_root, job["id"]):
+                context.authority.pause(job, "factory code changed", revision=state["revision"])
+                raise CheckpointRefused("factory code changed")
+        except (AuthorityError, NominationBindingError, NominationStoreError):
+            raise ControllerRefused(unreadable) from None
+        if command in COMMENT_CHECKED_COMMANDS:
+            _check_comment(context, job)
+
+    def _require_not_restricted(self, job):
+        """A job that could not be read at a takeover kept the earlier claim's attempt identities unspent, so only
+        abandon is left, also once it reads again. Either record of that is enough."""
+        if "abandon_only" in job or os.path.lexists(self.state_root / "intake" / f"x-{job.get('id')}.json"):
+            raise ControllerRefused("job could not be read at a takeover; it can only be abandoned")
 
     def _require_not_retired(self, job):
         """An interrupted abandon has retired the job before its record says so; only abandon goes on."""
@@ -492,6 +552,925 @@ def _session_values_kept_back(environment):
     finally:
         _CONTROLLER = previous
         os.environ.update(removed)
+
+
+# ---- connected nomination intake, on activated accounts only (D-15) ----
+
+# The declared store limits; concurrency comes from the config. window_seconds: a comment older than 7 days at
+# first receipt is refused (D-06). skew_margin_seconds: tolerated clock difference. retention_seconds: at least
+# window plus skew, so a pruned record cannot lose a cutoff. Every admission reads all records, hence the
+# ceiling; a tenth is kept for resumes (P-01). audit.json is unreadable above 65536 bytes.
+INTAKE_LIMITS = dict(window_seconds=604800, skew_margin_seconds=300, retention_seconds=2592000,
+                     tombstone_ceiling=1000, resume_headroom=100, audit_retention=200)
+PASS_LIMITS = dict(pass_size=20, scan_deadline_seconds=60, long_wait_seconds=86400)  # PassConfig(**PASS_LIMITS)
+RECOVERY_ATTEMPTS = 3
+NOTE_BYTES = 65536  # one note in <state>/intake/
+VERSION_BYTES = 1024 * 1024  # all version records of one job: a full file list each
+# What a paused marked job stays open to, besides abandon.
+PAUSED_COMMANDS = frozenset({"reconcile", "record-verified-merge", "runner-inputs", "resume"})
+# Commands that act on a marked job without a per-effect checkpoint of their own: on its candidate, and `advance`,
+# which fetches, creates the worktree and moves the stage.
+COMMENT_CHECKED_COMMANDS = frozenset({"advance", "candidate", "runner-check", "gate", "inject-sandbox-failure"})
+_INTAKE = None
+# Of the open `intake_context`: the category of its last refusal and whether its last allowlist read failed.
+_CAUSE = None
+_ALLOWLIST_FAILED = False
+
+
+UNRECORDED_RESUME = "a resume of this job was interrupted before it was recorded; it can only be abandoned"
+
+
+def resume_unrecorded(job, active):
+    """Whether the job's authority runs under a comment that the job's own record does not name, neither as its
+    admission nor as its last resume: a resume that ended between the authority transition and its record."""
+    resumes = job.get("resumes", [])
+    if not isinstance(resumes, list):
+        return True
+    named = [item["comment_id"] for item in resumes if isinstance(item, dict) and "comment_id" in item]
+    return named[-1] != active["comment_id"] if named else active["key"] != job["nomination"]["key"]
+
+
+def active_context():
+    """What the open `intake_context` yields, or None: on an account that is not activated there is none."""
+    return _INTAKE
+
+
+class RecordedSource(Source):
+    """The source of an activated account. The per-effect checkpoint asks an author's permission before it
+    re-fetches the comment, and that read goes by login, so the login is the one last fetched in this command or
+    else the one recorded at receipt. `permission` still requires the answer to name the same numeric id, so a
+    renamed or reused login fails closed."""
+
+    def __init__(self, repository, state_root):
+        super().__init__(repository)
+        self.state_root = Path(state_root)
+        self.logins = {}
+
+    def get_comment(self, repository_id, comment_id):
+        comment = super().get_comment(repository_id, comment_id)
+        if type(comment["author_id"]) is int:
+            self.logins[comment["author_id"]] = self.login
+        return comment
+
+    def permission(self, repository_id, actor_id):
+        self.login = self.logins.get(actor_id) or _recorded_login(self.state_root, actor_id)
+        return super().permission(repository_id, actor_id)
+
+
+def _recorded_login(state_root, author_id):
+    """The login in the newest readable receipt note of this author, or None."""
+    try:
+        names = os.listdir(Path(state_root) / "intake")
+    except OSError:
+        return None
+    found = []
+    for name in names:
+        if name.startswith("c-") and name.endswith(".json"):
+            note = read_intake_note(state_root, name)
+            if note is not None and note.get("author_id") == author_id and type(note.get("received_at")) is int:
+                found.append((note["received_at"], name, note.get("login")))
+    return max(found)[2] if found else None
+
+
+LAUNCH_STAGES = ("before-acp", "after-acp", "before-role", "after-role")
+
+# D-09: the six labels a pause shows. "transition conflict" is not one of them.
+PAUSE_LABELS = {
+    "nomination edited": "comment edited or deleted",
+    "nomination deleted": "comment edited or deleted",
+    "eligibility lost": "author no longer permitted or allowlisted",
+    "re-fetch unavailable": "GitHub check unavailable or unclear",
+    "re-fetch ambiguous": "GitHub check unavailable or unclear",
+    "effect unconfirmed": "an effect's outcome unconfirmed",
+    "shared safety pause": "shared safety pause",
+    "factory code changed": "factory code changed",
+}
+
+
+def noted_cause(state_root, job_id):
+    """The cause in a job's pause note, for `pause_label`; None without a note. A note that is there and cannot be
+    read, or whose cause is no text, says that the cause was not recorded."""
+    name = f"p-{job_id}.json"
+    note = read_intake_note(state_root, name)
+    if note is None:
+        return CAUSE_NOT_RECORDED if os.path.lexists(Path(state_root) / "intake" / name) else None
+    cause = note.get("cause")
+    return cause if cause is None or isinstance(cause, str) else CAUSE_NOT_RECORDED
+
+
+def pause_label(reason, cause=None):
+    """The label of a paused authority's reason; UNKNOWN for anything else. `cause` is the refusal category that
+    led to the pause: the authority says "eligibility lost" also when the permission was uncertain, when the
+    allowlist could not be read and when nobody recorded why. The lost eligibility is shown only for a cause that
+    says so; a missing, unreadable or unrecognised one shows UNKNOWN (D-14)."""
+    if reason == "eligibility lost":
+        if cause == "permission uncertain":
+            return "GitHub check unavailable or unclear"
+        if cause != "eligibility lost":
+            return "UNKNOWN"
+    return PAUSE_LABELS.get(reason, "UNKNOWN")
+
+
+def _enforcing_files(root):
+    """Relative path -> sha256 of every file that enforces a marked job's rules: the files directly in
+    factory/bin, the checks, the nominated profiles, the factory skill and the config without its model ids.
+    A directory in factory/bin, which an import would prefer to a module of its name, is listed as such.
+    A symlink or a file that cannot be read refuses. The interpreter, git, gh, copilot and modules already
+    imported are not covered."""
+    root = Path(root)
+    config = root / "factory" / "config.json"
+    try:
+        paths, directories = [], []
+        for path in (root / "factory" / "bin").iterdir():
+            if path.name.startswith(".") or path.name == "__pycache__":  # a dot name is never imported or run
+                continue
+            (directories if stat.S_ISDIR(os.lstat(path).st_mode) else paths).append(path)
+        paths += (root / ".github" / "agents").glob("factory-nominated-*.agent.md")
+        paths += [root / "factory" / "checks.sh", root / ".github" / "skills" / "factory" / "SKILL.md", config]
+        files = {f"{path.relative_to(root).as_posix()}/": "directory" for path in directories}
+        for path in paths:
+            with open_directory(path.parent) as directory:
+                content = read_regular(directory, path.name, MAX_RUN_BYTES)
+            files[path.relative_to(root).as_posix()] = (
+                evidence_digest(non_model_config(json.loads(content))) if path == config
+                else hashlib.sha256(content).hexdigest())
+    except (OSError, ValueError) as exc:
+        raise ValidationError("a file that enforces the job's rules cannot be read") from exc
+    return files
+
+
+def _version_entries(state_root, job_id):
+    """The version records of one job, oldest first; [] when there is none."""
+    try:
+        with open_directory(Path(state_root) / "intake") as directory:
+            value = json.loads(read_regular(directory, f"v-{job_id}.json", VERSION_BYTES, private=True))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        raise ValidationError("the version record of the job cannot be read") from exc
+    entries = value.get("entries") if isinstance(value, dict) else None
+    require(isinstance(entries, list) and type(value.get("version")) is int and value["version"] == 1
+            and all(isinstance(entry, dict) and isinstance(entry.get("files"), dict) for entry in entries),
+            "the version record of the job is invalid")
+    return entries
+
+
+def record_versions(root, state_root, job_id, reason):
+    """Append what the job runs under from now on to `intake/v-<job>.json`; `reason` is "admission" or "resume"
+    (D-12: earlier records stay). The git HEAD is information only."""
+    require(reason in ("admission", "resume"), "unknown version record reason")
+    entries, files = _version_entries(state_root, job_id), _enforcing_files(root)
+    require("directory" not in files.values(),
+            "factory/bin holds a directory, which could replace an enforcing module; remove it")
+    try:
+        head = text(git(root, "rev-parse", "HEAD"))
+    except (OSError, ValueError, WorktreeError, ValidationError):
+        head = None
+    entries.append({"recorded_at": int(time.time()), "reason": reason, "head": head, "files": files})
+    write_intake_note(state_root, f"v-{job_id}.json", {"version": 1, "entries": entries})
+
+
+def versions_match(root, state_root, job_id):
+    """Whether the enforcing files are those of the job's last version record. A missing record is a mismatch; a
+    record or a file that cannot be read raises."""
+    entries = _version_entries(state_root, job_id)
+    return bool(entries) and entries[-1]["files"] == _enforcing_files(root)
+
+
+ALLOWLIST_UNREADABLE, CAUSE_NOT_RECORDED = "allowlist unreadable", "cause not recorded"
+
+
+def note_refusal(category):
+    """The category of a CheckpointRefused of this command: the cause written with a pause it made."""
+    global _CAUSE
+    _CAUSE = category
+
+
+def _keep_pause_note(state_root, job_id, state, new):
+    """`intake/p-<job>.json` says when the current pause of a job was first seen and why. It is written once per
+    pause and removed when the job is not paused. A pause lasts until a resume replaces the active nomination, so
+    a note naming another one belongs to an earlier pause."""
+    path = Path(state_root) / "intake" / f"p-{job_id}.json"
+    if not state["paused"]:
+        path.unlink(missing_ok=True)
+        return
+    active = state["active"]["key"]
+    note = read_intake_note(state_root, path.name)
+    if (not new and note is not None and type(note.get("paused_at")) is int and note["paused_at"] > 0
+            and note.get("active", active) == active):
+        return
+    cause = _CAUSE
+    if state["pause_reason"] == "eligibility lost":
+        if _ALLOWLIST_FAILED:
+            cause = ALLOWLIST_UNREADABLE
+        elif cause not in ("eligibility lost", "permission uncertain"):
+            cause = CAUSE_NOT_RECORDED
+    try:
+        write_intake_note(state_root, path.name, {"version": 1, "paused_at": int(time.time()), "cause": cause,
+                                                  "active": active})
+    except (OSError, ValidationError):
+        with suppress(OSError):  # no note counts as paused now; an older one would not
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _sweep_job(root, context, job):
+    """Sweep one unfinished marked job; True when this paused it."""
+    from _nomination_authority import STARTED, UNKNOWN
+
+    authority = context.authority
+    state = authority.load(job)
+    matched = versions_match(root, context.state_root, job["id"])  # raises before anything is changed
+    for name, status in list(state["ledger"].items()):
+        if status == STARTED:  # nothing else is running, so it was left behind
+            state = authority.mark_unknown(job, name, revision=state["revision"])
+    reason = ("effect unconfirmed" if UNKNOWN in state["ledger"].values() else
+              None if matched else "factory code changed")
+    new = reason is not None and not state["paused"]
+    if new:
+        state = authority.pause(job, reason, revision=state["revision"])
+    _keep_pause_note(context.state_root, job["id"], state, new)
+    if new:
+        print(f"factory: {job['id']} was paused: {pause_label(state['pause_reason'], _CAUSE)}", file=sys.stderr)
+    return new
+
+
+def sweep_marked(root, context):
+    """Pause, before anything acts on it, each unfinished marked job of this checkout that has an effect of
+    unknown outcome or changed code, and keep its pause note. Only for the owner of the command lock. Returns the
+    ids it newly paused. A job it cannot read or settle goes into `context.unreadable` and does not stop the
+    others."""
+    from _nomination_store import JOB_ID, TERMINAL_STAGES
+
+    jobs = Path(root) / "factory" / "jobs"
+    try:
+        names = sorted(os.listdir(jobs))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise ControllerRefused("job state cannot be listed") from None
+    paused = []
+    for name in names:
+        if not JOB_ID.fullmatch(name):
+            continue
+        try:
+            with open_directory(jobs / name) as directory:
+                job = json.loads(read_regular(directory, "job.json", MAX_RUN_BYTES))
+            require(isinstance(job, dict) and job.get("id") == name, "job record is invalid")
+            if "nomination" in job and job.get("stage") not in TERMINAL_STAGES and _sweep_job(root, context, job):
+                paused.append(name)
+        except Exception:  # not BaseException: an interrupt is never contained
+            context.unreadable.add(name)
+    return paused
+
+
+def check_marked_launch(root, job, role, stage, *, session_id):
+    """The launch check of a nomination-bound job, with or without the Git guard (INTAKE-06, O-13).
+
+    Around the model probe the active comment and its author's eligibility are read again; no effect is
+    recorded. Around the role run the shared per-effect checkpoint records the launch, bound to this session id,
+    so another launch of the same round is a new effect. A loss pauses the job and nothing more is sent."""
+    require(stage in LAUNCH_STAGES, "unknown launch boundary")
+    context = active_context()
+    if context is None:
+        raise CheckpointRefused("unconfigured")
+    if not session_id:
+        raise CheckpointRefused("unbound effect")
+    if stage.endswith("-role"):
+        digest = bind_digest("launch", job["id"], {
+            "role": role, "round": job["round"], "session": session_id,
+            "head": (job.get("candidate") or {}).get("head")})
+        effect_checkpoint(job, "launch", digest, stage.removesuffix("-role"))
+        return
+    _check_comment(context, job)
+
+
+def _check_comment(context, job):
+    """Read the active comment and its author's eligibility again; a loss pauses the job and refuses. No effect
+    is recorded."""
+    from _nomination_authority import AuthorityError
+    from _nomination_provenance import Rejected, _eligibility
+    from _nomination_store import NominationBindingError, NominationStoreError
+
+    try:
+        state = context.authority.load(job)
+        context.authority.revalidate(job, revision=state["revision"])  # pauses on a loss
+        try:
+            _eligibility(context.source, context.allowlist_check, state["active"]["repository_id"],
+                         state["active"]["author_id"])
+        except Rejected as rejected:
+            context.authority.pause(job, "eligibility lost", revision=state["revision"])
+            raise CheckpointRefused("permission uncertain" if rejected.category == "permission uncertain"
+                                    else "eligibility lost") from None
+    except (AuthorityError, NominationBindingError, NominationStoreError) as error:
+        raise CheckpointRefused(getattr(error, "category", "authority unreadable")) from None
+
+
+# ---- the builder without a shell, and the per-job form (D-03, D-04) ----
+
+# The file view and edit tools Copilot names for its models. Every other name, a shell above all, refuses.
+BUILDER_TOOLS = ("view", "grep", "glob", "create", "edit", "str_replace_editor", "apply_patch")
+PROBE_SECONDS = 60
+PROBE_BYTES = 16 * 1024 * 1024  # one request of the inventory run
+
+
+def _tool_name(tool):
+    """The name of one advertised tool, in any of the provider formats, or None."""
+    if isinstance(tool, dict):
+        for holder in (tool.get("function"), tool.get("custom"), tool):
+            if isinstance(holder, dict) and isinstance(holder.get("name"), str):
+                return holder["name"]
+    return None
+
+
+def require_no_shell(argv, root):
+    """D-04: show, before a marked builder is launched, which tools Copilot advertises for this profile, model and
+    flags. The launch's own arguments run with a fixed prompt, a new session and a temporary usage file against a
+    provider in this process that notes each request's tool names and answers 400, so no model and no GitHub is
+    asked and nothing is executed. Only at least one tool, with every name in BUILDER_TOOLS, passes. That a
+    session routed through GitHub advertises the same tools is assumed, not shown."""
+    seen = []  # the names of all requests; None for what could not be read
+
+    class Provider(BaseHTTPRequestHandler):
+        timeout = 30
+
+        def do_POST(self):
+            try:
+                length = int(self.headers["Content-Length"])
+                require(0 <= length <= PROBE_BYTES, "inventory request is too large")
+                tools = json.loads(self.rfile.read(length)).get("tools", [])
+                require(isinstance(tools, list), "inventory request is invalid")
+                seen.extend(_tool_name(tool) for tool in tools)
+            except Exception:  # what cannot be read may name anything
+                seen.append(None)
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    environment = {key: value for key, value in provider_environment(os.environ).items()
+                   if key not in TOKEN_NAMES and not key.startswith("COPILOT_PROVIDER")}
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        server.block_on_close = False  # a connection left open never holds the launch
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="factory-inventory-") as scratch:
+                probe = ["copilot", *argv[1:]]
+                for flag, value in (("--session-id", str(uuid.uuid4())),
+                                    ("--usage-output-file", str(Path(scratch) / "usage.json")), ("-p", "Reply OK.")):
+                    probe[probe.index(flag) + 1] = value
+                environment.update(COPILOT_OFFLINE="true",
+                                   COPILOT_PROVIDER_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1")
+                process = subprocess.Popen(probe, cwd=root, env=environment, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           start_new_session=True)
+                try:
+                    process.wait(timeout=PROBE_SECONDS)  # it fails: the provider refuses every request
+                finally:
+                    if process.poll() is None:  # with whatever it started
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait()
+        finally:
+            server.shutdown()
+            server.server_close()
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise ValidationError("builder shell control not shown") from None
+    require(seen and all(name in BUILDER_TOOLS for name in seen), "builder shell control not shown")
+
+
+def active_form(job):
+    """D-03: the per-job form under which a marked job acts now, as admission noted it for the authority's active
+    comment: its reference and whether it authorizes the merge. Anything missing or unreadable refuses."""
+    from _nomination_authority import AuthorityError
+    from _nomination_store import NominationBindingError, NominationStoreError
+
+    context = active_context()
+    require(context is not None, "nomination state is not connected")
+    try:
+        active = context.authority.load(job)["active"]
+    except (AuthorityError, NominationBindingError, NominationStoreError):
+        raise ValidationError("the per-job form of the job cannot be read") from None
+    note = read_intake_note(context.state_root, f"c-{active['comment_id']}.json")
+    require(note is not None and type(note.get("version")) is int and note["version"] == 1
+            and note.get("key") == active["key"]
+            and isinstance(note.get("form_reference"), str) and DECISION_REF.fullmatch(note["form_reference"])
+            and type(note.get("merge_authorized")) is bool,
+            "no per-job form is recorded for the job's active comment")
+    return {key: note[key] for key in ("form_reference", "merge_authorized")}
+
+
+def require_form(job, approval):
+    """Refuse an approval of a marked job that does not carry the reference of its per-job form."""
+    require(approval.get("form_reference") == active_form(job)["form_reference"],
+            "approval does not carry the reference of the job's per-job form")
+
+
+def require_checks_left(job, limit):
+    """D-04: the factory's checks of a marked job may fail `limit` times in one round. After that neither the
+    builder nor the checks run again; only a human moves the job on."""
+    failed = sum(1 for item in job.get("runner_check_attempts") or []
+                 if item["inputs"]["round"] == job["round"] and item["status"] != "PASS")
+    require(failed < limit, f"the factory's checks failed {failed} times in round {job['round']}; "
+                            f"run job advance {job['id']} needs-human")
+
+
+# ---- the way back of a paused job: what GitHub can still show (INTAKE-07) ----
+
+
+def candidate_effects(job, repository, base, method):
+    """Ledger name -> effect class for the effects of the job's current candidate, bound exactly as `publish` and
+    `merge-nominated` bind them. A launch, or an entry of an earlier candidate, is none of these."""
+    head = (job.get("candidate") or {}).get("head")
+    if not isinstance(head, str):
+        return {}
+    publication = {"head": head, "branch": job["branch"], "repository": repository}
+    bound = {"push": publication, "pr_create": {**publication, "base": base}}
+    if job.get("pr"):
+        request = {"pr": job["pr"], "head": head, "repository": repository}
+        bound.update(pr_ready=request, merge={**request, "method": method})
+    return {effect_name(kind, bind_digest(kind, job["id"], values)): kind for kind, values in bound.items()}
+
+
+def recorded_pr_open(job, pr, base):
+    """Whether `pr`, read by the number the job recorded, is still the open pull request of this candidate."""
+    return (pr["state"] == "OPEN" and pr["headRefOid"] == job["candidate"]["head"]
+            and pr["headRefName"] == job["branch"] and pr["baseRefName"] == base and pr["isCrossRepository"] is False)
+
+
+def marked_read_back(job, effects, base, *, origin_head, view_pr, merge_seen):
+    """The read-back of a marked job, for `resume` and `reconcile`: "completed" only on positive evidence that the
+    state exists, otherwise "absent", which stays UNKNOWN. It confirms the state, not who produced it. So a merge
+    is never completed (a person could have merged) and a pull request nobody recorded is never adopted.
+    `origin_head`, `view_pr` (by the recorded number) and `merge_seen` read GitHub and note it; none sends."""
+    def read_back(name):
+        kind = effects.get(name)
+        done = False
+        if kind == "push":
+            done = origin_head() == job["candidate"]["head"]
+        elif kind == "pr_create":
+            done = bool(job.get("pr")) and recorded_pr_open(job, view_pr(), base)
+        elif kind == "pr_ready":
+            pr = view_pr()
+            done = pr["isDraft"] is False and pr["headRefOid"] == job["candidate"]["head"]
+        elif kind == "merge":
+            merge_seen(view_pr())
+        return "completed" if done else "absent"
+
+    return read_back
+
+
+def reconcile_marked(context, job, read_back, clock):
+    """Read back every started or unknown entry of a marked job's ledger and record the outcome. A launch has no
+    read-back and is left alone."""
+    from _effect_fence import reconcile
+    from _nomination_authority import STARTED, UNKNOWN, AuthorityError
+    from _nomination_store import NominationBindingError, NominationStoreError
+
+    try:
+        ledger = context.authority.load(job)["ledger"]
+    except (AuthorityError, NominationBindingError, NominationStoreError):
+        raise ValidationError("the effect ledger of the job cannot be read") from None
+    for name, status in sorted(ledger.items()):
+        if status in (STARTED, UNKNOWN) and not name.startswith("launch-"):
+            reconcile(context.authority, job, name, read_back, clock=clock)
+
+
+def activate_intake(root, home, *, allowlist, now):
+    """D-15: switch connected intake on for the account, as of `now`: the witness, then the store's genesis
+    header, then the version 2 record. Until the record is written the account reads "partial" and refuses, and
+    running this again completes it; it also replaces the witness a state reset left behind. The caller
+    (`job activate`) holds the state lock exclusively and has made every check."""
+    from _config import load_config
+    from _nomination_store import Limits, NominationStore
+    from _safety_state import read_record_for_activation, state_directory, upgrade_record, write_witness
+
+    root, record = Path(root), read_record_for_activation(home=home)
+    write_witness(home, {**{key: record[key] for key in ("genesis_id", "repository_id", "repository")},
+                         "activated_at": now, "allowlist": allowlist})
+    limits = Limits(**INTAKE_LIMITS, concurrency=load_config(root / "factory")["concurrency"])
+    NominationStore(state_directory(home=home) / "nominations", limits, lambda: now,
+                    root / "factory" / ".creation.lock", root / "factory" / "jobs").stamp_genesis(
+        record["genesis_id"])
+    upgrade_record(home, now)
+    mark_intake_active(root)
+
+
+@contextmanager
+def intake_context(root, lease, claim=True):
+    """Connect the Phase 8 store and the per-effect checkpoint to one checked command of an activated account.
+
+    Only `lease.record` and `lease.state_root` are read. With `claim`, the command that owns the command lock
+    also holds the controller claim until it ends and sweeps the marked jobs before and after its body; a factory
+    child never does either."""
+    global _INTAKE, _CAUSE, _ALLOWLIST_FAILED
+    from _config import load_config
+    from _controller_claim import ClaimError, command_claim, owns_command_lock, require_held
+    from _nominated_comment import allowlisted
+    from _nomination_authority import NominationAuthority
+    from _nomination_store import Limits, NominationStore, NominationStoreError, configure_gate, reset_gate
+    from _safety_state import StateError, read_witness
+    from _state_genesis import verify
+
+    root, state_root, record = Path(root), Path(lease.state_root), lease.record
+    target = {"repository_id": record["repository_id"], "repository": record["repository"]}
+    previous = _INTAKE
+    try:
+        with ExitStack() as held:
+            try:
+                concurrency = load_config(root / "factory")["concurrency"]
+                allowlist = read_witness(home=state_root.parent)["allowlist"]
+                store = NominationStore(
+                    state_root / "nominations", Limits(**INTAKE_LIMITS, concurrency=concurrency),
+                    lambda: int(time.time()), root / "factory" / ".creation.lock", root / "factory" / "jobs",
+                    claim_check=require_held, configured_concurrency=concurrency,
+                    genesis_check=lambda: verify(state_root, target)["genesis_id"], claim_target=target,
+                    owner_jobs=functools.partial(owner_jobs, state_root), queue_behind_waiting=True)
+                if claim and owns_command_lock(state_root):
+                    held.enter_context(command_claim(state_root, target))
+            except (ClaimError, StateError) as error:
+                raise _refusal(error) from None
+            except NominationStoreError:
+                raise ControllerRefused("nomination state is unavailable") from None
+            source = RecordedSource(record["repository"], state_root)
+
+            def allowlist_check(user_id):
+                global _ALLOWLIST_FAILED
+                try:
+                    listed = allowlisted(allowlist, root, user_id)
+                except Exception:
+                    _ALLOWLIST_FAILED = True
+                    raise
+                _ALLOWLIST_FAILED = False
+                return listed
+
+            configure_gate(store)
+            held.callback(reset_gate)
+            configure_checkpoint(store, source, source, allowlist_check,
+                                 pin_check=lambda job: versions_match(root, state_root, job["id"]))
+            held.callback(reset_checkpoint)
+            _CAUSE, _ALLOWLIST_FAILED = None, False
+            context = _INTAKE = SimpleNamespace(
+                store=store, source=source, allowlist_check=allowlist_check, state_root=state_root,
+                authority=NominationAuthority(store, source, source, allowlist_check), record=record, root=root,
+                unreadable=set(), newly_paused=set())
+            # No other command can be running beside the lock owner, so what is started now was left behind.
+            sweeping = claim and owns_command_lock(state_root)
+            if sweeping:
+                context.newly_paused.update(sweep_marked(root, context))
+            try:
+                yield context
+            finally:
+                if sweeping:
+                    try:
+                        sweep_marked(root, context)
+                    except Exception:  # the command's own result stands
+                        print("factory: warning: the exit sweep did not finish; the next command sweeps again",
+                              file=sys.stderr)
+                    write_intake_status(root, context)
+    finally:
+        _INTAKE = previous
+
+
+# ---- the status view of an activated account (D-13, D-14, DASH-04) ----
+
+STATUS_NAME = "intake-status.json"  # in factory/jobs, read by the dashboard page only
+ACTIVE_NAME = ".intake-active.json"  # beside it: the page's sign of activation when there is no status view
+STATUS_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+WORKING_STAGES = ("intake", "spec", "build", "gate", "review", "approve", "merging")
+WAITING_STAGES = ("needs-human", "needs-info")
+HELD_REASONS = {"merge-decision": "merge decision", "escalated": "approver escalated"}
+
+
+def mark_intake_active(root):
+    """Leave in this checkout that the account is activated, apart from the status view: without either the page
+    would read it as never activated. Only the page reads it. A failure warns and changes nothing else."""
+    jobs = Path(root) / "factory" / "jobs"
+    try:
+        jobs.mkdir(exist_ok=True)
+        if not os.path.lexists(jobs / ACTIVE_NAME):
+            with open_directory(jobs) as directory:
+                write_private(directory, ACTIVE_NAME, b'{"version": 1}\n')
+    except (OSError, ValidationError):
+        print("factory: warning: the page's activation marker was not written", file=sys.stderr)
+
+
+def write_intake_status(root, context):
+    """Replace `factory/jobs/intake-status.json` with what waits and why, as of now. It is a view: no command reads
+    it. A failure warns once, leaves an unreadable view in place of the older one where it can (the page then shows
+    UNKNOWN) and changes nothing else."""
+    jobs = Path(root) / "factory" / "jobs"
+    mark_intake_active(root)
+    try:
+        value = {"version": 1, "as_of": _status_time(int(time.time())),
+                 "repository": context.record["repository"], "entries": _status_entries(jobs, context)}
+        jobs.mkdir(exist_ok=True)
+        with open_directory(jobs) as directory:
+            write_private(directory, STATUS_NAME, (json.dumps(value, indent=1) + "\n").encode())
+    except Exception:  # the command's own result stands
+        try:  # the page shows a view it cannot read as UNKNOWN, and a missing one as no view at all
+            with open_directory(jobs) as directory:
+                write_private(directory, STATUS_NAME, b"{}\n")
+        except Exception:
+            with suppress(OSError):
+                (jobs / STATUS_NAME).unlink()
+        print("factory: warning: the intake status view was not written", file=sys.stderr)
+
+
+def _status_time(value):
+    """The page's time form of an epoch second or of a job record's time; None for anything else."""
+    if type(value) is int:
+        try:
+            return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OverflowError, OSError, ValueError):
+            return None
+    return value if isinstance(value, str) and STATUS_TIME.fullmatch(value) else None
+
+
+def _status_entry(state, *, issue=None, comment_id=None, repository=None, requester_id=None, requester_login=None,
+                  job=None, position=None, reason=None, since=None):
+    """One entry. A value of the wrong type is None, which the page shows as UNKNOWN."""
+    def number(value):
+        return value if type(value) is int and value > 0 else None
+
+    issue, comment_id = number(issue), number(comment_id)
+    url = (f"https://github.com/{repository}/issues/{issue}#issuecomment-{comment_id}"
+           if repository and issue and comment_id else None)
+    return {"issue": issue, "comment_url": url, "requester_id": number(requester_id),
+            "requester_login": requester_login if isinstance(requester_login, str) and requester_login else None,
+            "state": state, "job": job, "position": position, "reason": reason, "since": _status_time(since)}
+
+
+def _status_entries(jobs, context):
+    """The queued nominations, oldest first, then each nominated job of this checkout that is not finished."""
+    from _controller_claim import shared_pause_state
+    from _nomination_store import JOB_ID
+
+    shared = PAUSE_LABELS["shared safety pause"] if shared_pause_state(context.state_root) is not None else None
+    entries = []
+    try:
+        queued = context.store.queued()
+    except Exception:  # an unreadable queue is not an empty one
+        entries.append(_status_entry("UNKNOWN", reason="the queue cannot be read"))
+        queued = []
+    for position, record in enumerate(queued, 1):
+        note = read_intake_note(context.state_root, f"c-{record['comment_id']}.json") or {}
+        entries.append(_status_entry(
+            "queued", issue=record["issue"], comment_id=record["comment_id"],
+            repository=context.record["repository"], requester_id=record["nomination"]["author_id"],
+            requester_login=note.get("login") if note.get("key") == record["key"] else None,
+            position=position, reason=shared, since=record["recorded_at"]))
+    try:
+        names = sorted(os.listdir(jobs))
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        if JOB_ID.fullmatch(name):
+            try:
+                entry = _job_status(jobs, name, context, shared)
+            except Exception:  # not BaseException: an interrupt is never contained
+                entry = _status_entry("UNKNOWN", job=name)
+            if entry is not None:
+                entries.append(entry)
+    return entries
+
+
+def _job_status(jobs, name, context, shared):
+    """The entry of one job, or None for a finished job and for one that is no nominated job."""
+    from _controller_claim import retired_record
+    from _nomination_store import TERMINAL_STAGES
+
+    try:
+        with open_directory(jobs / name) as directory:
+            job = json.loads(read_regular(directory, "job.json", MAX_RUN_BYTES))
+        require(isinstance(job, dict) and job.get("id") == name, "job record is invalid")
+    except (OSError, ValueError, ValidationError):
+        # A retired job was abandoned; any other job that cannot be read is UNKNOWN.
+        return None if retired_record(context.state_root, name) is not None else _status_entry("UNKNOWN", job=name)
+    stage = job.get("stage")
+    if stage in TERMINAL_STAGES or not ("nomination" in job or job.get("pipeline") == "nominated"):
+        return None
+    known = {"job": name, "issue": job.get("issue"), "repository": context.record["repository"]}
+    if "nomination" not in job:  # D-17: it gets no further work
+        return _status_entry("UNKNOWN", reason="no nomination marker", **known)
+    state = context.authority.load(job)
+    active = state["active"]
+    login = (read_intake_note(context.state_root, f"c-{active['comment_id']}.json") or {}).get("login")
+    known.update(comment_id=active["comment_id"], requester_id=active["author_id"], requester_login=login)
+    if name in context.unreadable:
+        return _status_entry("UNKNOWN", reason="the job state cannot be read", **known)
+    if resume_unrecorded(job, active):
+        return _status_entry("UNKNOWN", reason="the job can only be abandoned", **known)
+    if state["paused"]:
+        note = read_intake_note(context.state_root, f"p-{name}.json") or {}
+        if note.get("active", active["key"]) != active["key"]:  # of an earlier pause
+            note, cause = {}, None
+        else:
+            cause = noted_cause(context.state_root, name)
+        return _status_entry("paused", reason=pause_label(state["pause_reason"], cause),
+                             since=note.get("paused_at"), **known)
+    if "abandon_only" in job or os.path.lexists(context.state_root / "intake" / f"x-{name}.json"):
+        return _status_entry("UNKNOWN", reason="the job can only be abandoned", **known)
+    if retired_record(context.state_root, name) is not None:
+        return _status_entry("UNKNOWN", reason="an abandon is not finished", **known)
+    candidate, writes = job.get("candidate"), job.get("writes", [])
+    if (candidate is not None and not (candidate.get("publication") in ("not-started", "confirmed")
+                                       and candidate.get("merge") in (None, "confirmed"))
+            or not all(entry.get("state") in ("not-sent", "confirmed") for entry in writes)):
+        return _status_entry("UNKNOWN", reason=PAUSE_LABELS["effect unconfirmed"], **known)
+    if stage in WAITING_STAGES:
+        return _status_entry("waiting", since=job.get("updated"), **known)
+    if stage not in WORKING_STAGES:
+        return _status_entry("UNKNOWN", **known)
+    if shared:
+        return _status_entry("paused", reason=shared, **known)
+    if stage == "approve" and "hold" in job:
+        return _status_entry("held", reason=HELD_REASONS[job["hold"]["reason"]], since=job["hold"].get("at"),
+                             **known)
+    return _status_entry("running", since=job.get("started"), **known)
+
+
+def held_slots(context, jobs, *, admitting=None):
+    """Job ids that hold a concurrency slot although their stage does not show it (P-05, D-18). Of `jobs`, this
+    checkout's: each unfinished marked job that is paused, has an unrecorded resume or whose authority cannot be
+    read. Of the account: each job the store still holds that is none of these checkout's jobs, as after a claim
+    override, unless its own checkout's record shows it finished or never made, or it is of the issue
+    `admitting`."""
+    from _nomination_authority import AuthorityError
+    from _nomination_store import (ADMITTED, ADMITTED_UNPUBLISHED, TERMINAL_STAGES, NominationBindingError,
+                                   NominationStoreError)
+
+    held, own = [], []
+    for job in jobs:
+        if "nomination" not in job:
+            continue
+        own.append((job["id"], job["nomination"]))
+        if job["stage"] in TERMINAL_STAGES:
+            continue
+        try:
+            state = context.authority.load(job)
+            if state["paused"] or resume_unrecorded(job, state["active"]):
+                held.append(job["id"])
+        except (AuthorityError, NominationBindingError, NominationStoreError):
+            held.append(job["id"])  # what cannot be read keeps its slot
+    try:
+        records = context.store.entries().values()
+    except NominationStoreError as exc:
+        raise ValidationError(f"nomination state is unavailable: {exc}") from None
+    for record in records:
+        if (record["tombstone"] or record["job_id"] is None or record["terminal_at"] is not None
+                or record["disposition"] not in (ADMITTED, ADMITTED_UNPUBLISHED) or record["issue"] == admitting
+                or (record["job_id"], {"key": record["key"], "digest": record["digest"]}) in own):
+            continue
+        folder = owner_jobs(context.state_root, record)
+        if folder is not None:
+            if record["disposition"] == ADMITTED_UNPUBLISHED and not os.path.lexists(folder / record["job_id"]):
+                continue  # its own checkout made no job; `reconcile` closes it
+            try:
+                with open_directory(folder / record["job_id"]) as directory:
+                    other = json.loads(read_regular(directory, "job.json", MAX_RUN_BYTES))
+                # Only the record's own job: its issue and its nomination marker, not the id alone.
+                if (other["id"] == record["job_id"] and other["issue"] == record["issue"]
+                        and other["nomination"] == {"key": record["key"], "digest": record["digest"]}
+                        and other["stage"] in TERMINAL_STAGES):
+                    continue
+            except (OSError, ValueError, KeyError, TypeError, ValidationError):
+                pass
+        held.append(record["job_id"])
+    return held
+
+
+def read_intake_note(state_root, name):
+    """The object in one owner-only note of `<state>/intake/`, or None when there is no readable one."""
+    try:
+        with open_directory(Path(state_root) / "intake") as handle:
+            value = json.loads(read_regular(handle, name, NOTE_BYTES, private=True))
+    except (OSError, ValueError, ValidationError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def reserved_job_ids(context):
+    """Job ids that an admission of any checkout of this account has used: the j-note names and the job ids of
+    the store's records. A new job never takes one of their numbers."""
+    try:
+        names = os.listdir(Path(context.state_root) / "intake")
+    except FileNotFoundError:
+        names = []
+    noted = {name[2:-5] for name in names if name.startswith("j-") and name.endswith(".json")}
+    return noted | {entry["job_id"] for entry in context.store.entries().values() if entry["job_id"]}
+
+
+def owner_jobs(state_root, record):
+    """The jobs directory of the checkout that admitted `record`'s job, or None when that is unknown: no
+    readable owner note of this record, or no checkout there with a `job` command and a jobs directory. Only
+    that directory can say the job was never published (INTAKE-03)."""
+    note = read_intake_note(state_root, f"j-{record['job_id']}.json")
+    if not (note is not None and note.get("version") == 1 and note.get("job") == record["job_id"]
+            and note.get("key") == record["key"] and note.get("issue") == record["issue"]
+            and isinstance(note.get("checkout"), str) and os.path.isabs(note["checkout"])):
+        return None
+    factory = Path(note["checkout"]) / "factory"
+    try:
+        if stat.S_ISREG(os.stat(factory / "bin" / "job").st_mode) and stat.S_ISDIR(os.lstat(factory / "jobs").st_mode):
+            return factory / "jobs"
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def write_intake_note(state_root, name, value):
+    """One owner-only note in `<state>/intake/`, replaced whole and durably."""
+    directory = Path(state_root) / "intake"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    with open_directory(directory) as handle:
+        write_private(handle, name, (json.dumps(value, sort_keys=True) + "\n").encode())
+
+
+def _cutoff_note(state_root, issue):
+    """The times of `intake/i-<issue>.json`; {} when there is none. One that cannot be read, or that holds
+    anything else than a whole well-formed note, refuses: an unknown cutoff lets no comment through."""
+    name = f"i-{issue}.json"
+    note = read_intake_note(state_root, name)
+    if note is None:
+        require(not os.path.lexists(Path(state_root) / "intake" / name), "an intake cutoff note cannot be read")
+        return {}
+    times = {key: value for key, value in note.items() if key != "version"}
+    require(type(note.get("version")) is int and note["version"] == 1 and times
+            and set(times) <= {"ended_at", "rejected_at"}
+            and all(type(value) is int and value > 0 for value in times.values()),
+            "an intake cutoff note is invalid")
+    return times
+
+
+def cutoff_note_broken(state_root, issue):
+    try:
+        _cutoff_note(state_root, issue)
+    except ValidationError:
+        return True
+    return False
+
+
+def replace_cutoff_note(state_root, issue, at):
+    """Write a cutoff of `at` over a note that cannot be used, for the approved `reset-cutoff`. It replaces in one
+    step whatever is at the name, a link or a file open to others too, so there is never a moment without a note."""
+    temporary = f"i-{issue}.json.new"
+    directory = Path(state_root) / "intake"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    content = (json.dumps({"version": 1, "ended_at": at, "rejected_at": at}, sort_keys=True) + "\n").encode()
+    with open_directory(directory) as handle:
+        try:
+            os.unlink(temporary, dir_fd=handle)
+        except FileNotFoundError:
+            pass
+        write_private(handle, temporary, content, replace=False)
+        os.replace(temporary, f"i-{issue}.json", src_dir_fd=handle, dst_dir_fd=handle)
+        os.fsync(handle)
+
+
+def note_cutoff(state_root, issue, **times):
+    """Keep the latest `ended_at` and `rejected_at` of one issue."""
+    found = _cutoff_note(state_root, issue)
+    for key, value in times.items():
+        found[key] = max(value, found.get(key, value))
+    write_intake_note(state_root, f"i-{issue}.json", {"version": 1, **found})
+
+
+def _end_time(job):
+    try:
+        return int(datetime.strptime(job["ended"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def issue_cutoff(state_root, store, jobs, issue, job_id=None):
+    """The time a comment must be newer than, by more than the skew margin, to start or resume work on `issue`
+    (D-16): the latest confirmed end, abandonment or rejected form and, for the paused job `job_id`, its pause.
+    0 when there is none. `jobs` are the readable jobs of this checkout.
+
+    The end of a finished job read here stands for its store records: their `terminal_at` can be set much later,
+    by the sweep of another admission."""
+    from _nomination_store import ABANDONED_UNKNOWN, ADMITTED, INVALID, RESUME, TERMINAL_STAGES
+
+    ended = {job["id"]: _end_time(job) for job in jobs
+             if job.get("issue") == issue and job.get("stage") in TERMINAL_STAGES}
+    ended = {name: at for name, at in ended.items() if at is not None}
+    times = [0, *ended.values(), *_cutoff_note(state_root, issue).values()]
+    for record in store.entries().values():
+        if record["issue"] != issue or record["terminal_at"] is None:
+            continue
+        if record["disposition"] in (INVALID, ABANDONED_UNKNOWN) or (
+                record["disposition"] in (ADMITTED, RESUME) and record["job_id"] is not None
+                and record["job_id"] not in ended):
+            times.append(record["terminal_at"])
+    if job_id is not None:
+        paused = read_intake_note(state_root, f"p-{job_id}.json")
+        at = None if paused is None else paused.get("paused_at")
+        # No note, or one without a real time: paused now, never resumed.
+        times.append(at if type(at) is int and at > 0 else int(time.time()))
+    return max(times)
 
 
 class UncertainAction(ValidationError):
@@ -1004,9 +1983,18 @@ def _run_action(path, root, run, approval, operation_executor, read_context, obs
     require(isinstance(pending, dict), "no action is pending")
     expected = next_operation(root, run)
     require(pending["operation"] == expected, "pending action no longer matches the cursor")
+    from _safety_state import activation_state
+
+    if not expected.startswith("verify-"):  # those only record work already done
+        # D-15: also grants bound before activation. The preflight probes a model, so nothing else comes first.
+        # A partial or unreadable state is refused by the lease's `confirm` below, as a recorded step and also
+        # before the executor.
+        require(activation_state() != "active", "grant runner is disabled after activation")
     # The command is reentrant; entering again refuses a pause, another checkout or changed code before `begin`.
     with controller_run_lease(root, run.get("repository"), os.environ,
                               verifying=expected.startswith("verify-")) as lease:
+        if not expected.startswith("verify-"):  # again, now that the lease holds the state lock
+            require(activation_state() != "active", "grant runner is disabled after activation")
         _perform_action(lease, path, root, run, approval, operation_executor, read_context, observer, report_error,
                         grant=grant, granted=granted)
 

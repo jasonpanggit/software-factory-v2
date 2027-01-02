@@ -62,6 +62,19 @@ def check_status(runs, head, name=CHECK, app_id=CHECK_APP):
 
 
 def run_proof(jobs, remote, roles, issue_number, scenario, explicit_retry=False):
+    from _safety_state import StateError, activation_held_off
+
+    try:
+        # First: the model probe and the roles launch models long before publish or merge could refuse. The
+        # harness runs no controller command, so `job activate` is kept out until the attempt ends.
+        with activation_held_off() as state:
+            require(state == "inactive", "the proof harness is disabled after activation")
+            return _attempt(jobs, remote, roles, issue_number, scenario, explicit_retry)
+    except StateError as exc:
+        raise Blocked(str(exc)) from None
+
+
+def _attempt(jobs, remote, roles, issue_number, scenario, explicit_retry):
     require(type(issue_number) is int and issue_number > 0, "supply one positive issue number")
     require(scenario in {"failing-check", "success"} and explicit_retry == (scenario == "success"),
             "start with failing-check; success requires explicit retry")

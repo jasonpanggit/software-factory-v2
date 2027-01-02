@@ -114,11 +114,9 @@ GENERATION = re.compile(r"[a-f0-9]{32}")
 SHARED_KINDS = ("claim lost", "ownership record unreadable", "genesis lost", "state divergence",
                 "repository-safety signal")
 JOB_LOCAL_KINDS = ("check failed", "review failed", "build blocked", "action uncertain")
-# The plan 08-02 pause-reason set is closed and has no failure-scope reason; this is the closest generic
-# fail-closed label ("leave the job paused"). The real failure kind lives in the shared pause record or is
-# known to the caller. Flagged in the 08-04 SUMMARY: a dedicated reason would need a change to
-# _nomination_authority.py, which this plan does not list.
-AUTHORITY_PAUSE_REASON = "transition conflict"
+# The pause reason of every job a failure report pauses (D-09). The real failure kind lives in the shared pause
+# record or is known to the caller.
+AUTHORITY_PAUSE_REASON = "shared safety pause"
 
 # Fixed categories a ClaimError can carry (nothing else, never free text).
 CATEGORIES = ("not initialized", "already initialized", "record unreadable", "target mismatch", "contended",
@@ -769,6 +767,54 @@ def command_nonce():
     """The nonce of the command this process is in, or None."""
     held = _command_held()
     return None if held is None else held["nonce"]
+
+
+def owns_command_lock(state_root):
+    """True when this process holds the command lock of `state_root` as its owner, not as a factory child."""
+    held = _command_held()
+    return held is not None and held["name"] == LOCK_NAME and held["state_root"] == os.path.abspath(state_root)
+
+
+@contextmanager
+def command_claim(state_root, target):
+    """The held claim (`require_held`) for the one command that owns the command lock.
+
+    The session's command already holds `claim.lock` exclusively, so this registers a duplicate of that
+    descriptor as the held claim, for the holder and epoch on record; it takes no lock and changes no record.
+    Without the owned command lock, or without a holder on record, it refuses "not held"."""
+    global _HELD
+    target = _target(target)
+    root = os.path.abspath(state_root)
+    if not owns_command_lock(root):
+        raise ClaimError("not held")
+    with _Directory(root) as directory:
+        record = _read_record(directory, target)
+    if record["controller_id"] is None or record.get("released_at") is not None:
+        raise ClaimError("not held")
+    if _HELD is not None and _HELD["pid"] == os.getpid() and _HELD["state_root"] == root:
+        yield
+        return
+    token = (1 << 20) + secrets.randbits(40)  # the offset marker of `acquire` (remediation C, C3)
+    try:
+        fd = os.dup(_command_held()["fd"])
+    except OSError:
+        raise ClaimError("record unreadable") from None
+    try:
+        metadata = os.fstat(fd)
+        os.lseek(fd, token, os.SEEK_SET)
+    except OSError:
+        os.close(fd)
+        raise ClaimError("record unreadable") from None
+    _release()  # a stale claim of this process on another root
+    registered = _HELD = {"pid": os.getpid(), "fd": fd, "state_root": root, "target": dict(target),
+                          "controller_id": record["controller_id"], "epoch": record["epoch"],
+                          "identity": (metadata.st_dev, metadata.st_ino), "token": token}
+    try:
+        require_held()
+        yield
+    finally:
+        if _HELD is registered:
+            _release()  # closing the duplicate leaves the command lock held
 
 
 @contextmanager

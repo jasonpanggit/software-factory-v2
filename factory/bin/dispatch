@@ -40,12 +40,25 @@ def guard_role_git(job):
         guard_git(worktree)
 
 
-def role_launch_boundary(job, role, approval, stage, *, local_writes=None):
+def connected_job(job):
+    """Whether the connected intake's rules apply to this job: it carries the marker and the command is one of an
+    activated account, the only kind that connects an intake context (D-15)."""
+    if "nomination" not in job:
+        return False
+    from _nominated_runner import active_context
+
+    return active_context() is not None
+
+
+def role_launch_boundary(job, role, approval, stage, *, local_writes=None, session_id=None):
     require_unprotected_effect(REPO, job_id=job["id"], issue=job.get("issue"))
     if job.get("retry_of") is not None:
         require_unprotected_effect(REPO, job_id=job["retry_of"])
     require_unprotected_worktree(REPO, job["id"], job.get("worktree"))
-    if git_guard_active():
+    if connected_job(job):  # INTAKE-06, O-13: with or without the Git guard
+        from _nominated_runner import check_marked_launch
+        check_marked_launch(REPO, job, role, stage, session_id=session_id)
+    elif git_guard_active():
         from _nominated_runner import check_launch_boundary
         check_launch_boundary(REPO, role, stage, job_id=job["id"], approval=approval,
                               local_writes=local_writes)
@@ -207,6 +220,9 @@ def authorize_model_call(job, model, path, role=None):
     for field in ("intake_write", "spec_write", "build_write", "review_write", "approve_write"):
         if field in approval and type(approval[field]) is not bool:
             raise ValueError(f"{field} authorization must be a boolean")
+    if connected_job(job):  # D-03: one per-job form covers every model call and role write
+        from _nominated_runner import require_form
+        require_form(job, approval)
     return approval
 
 
@@ -278,7 +294,17 @@ def main():
         # The job was read before the lock: a command that finished in between may have changed it.
         if json.loads((FACTORY / "jobs" / args.job_id / "job.json").read_text()) != job:
             raise ValueError("job changed while dispatch was starting; run dispatch again")
+        if lease.record["version"] == 2:  # activated (D-15); any other account behaves as before
+            from _nominated_runner import intake_context
+
+            held.enter_context(intake_context(REPO, lease))
         lease.require_job(job, command="dispatch", role=args.role)
+        connected = lease.record["version"] == 2 and "nomination" in job  # the intake's rules (D-15)
+        if connected and args.role == "intake":
+            raise ValueError("this job's intake was accepted in the per-job form; no intake agent runs for it")
+        if connected and args.role == "builder":  # D-04
+            from _nominated_runner import require_checks_left
+            require_checks_left(job, config["max_rounds"])
         if not shutil.which("copilot"):
             raise ValueError("Copilot CLI is not installed")
         model = argv[argv.index("--model") + 1]
@@ -301,8 +327,20 @@ def main():
             argv.insert(argv.index("-p"), role_write_rule(job, args.role))
             if args.role == "builder":
                 argv.insert(argv.index("-p"), worktree_write_rule(job))
+        marked_builder = connected and args.role == "builder"
+        if marked_builder:  # D-04: file view and edit tools only, and no shell
+            from _nominated_runner import BUILDER_TOOLS, require_no_shell
+            for flag in (f"--available-tools={','.join(BUILDER_TOOLS)}", "--deny-tool=shell"):
+                argv.insert(argv.index("-p"), flag)
         guard_role_git(job)
-        role_launch_boundary(job, args.role, approval, "before-acp")
+        # `command` always pins one; a marked launch without it is refused as unbound.
+        session = argv[argv.index("--session-id") + 1] if "--session-id" in argv else None
+        role_launch_boundary(job, args.role, approval, "before-acp", session_id=session)
+        if marked_builder:
+            # No copilot process starts without a fresh authority check before it, the inventory run included;
+            # that run can take a minute, so the check is made again before the model probe.
+            require_no_shell(argv, REPO)
+            role_launch_boundary(job, args.role, approval, "before-acp", session_id=session)
         reserve_role_launch(args.role, "acp")
         try:
             environment = os.environ.copy()
@@ -310,7 +348,7 @@ def main():
                 environment = provider_environment(environment)
             available = acp_has_model(REPO, environment, model=model)
         finally:
-            role_launch_boundary(job, args.role, approval, "after-acp")
+            role_launch_boundary(job, args.role, approval, "after-acp", session_id=session)
         if not available:
             raise ValueError(f"{model} is unavailable in this Copilot context")
         guard_role_git(job)
@@ -352,7 +390,11 @@ def main():
         local_writes[str(record.relative_to(job_folder))] = hashlib.sha256(
             (json.dumps(metadata, indent=2) + "\n").encode()).hexdigest()
         guard_role_git(job)
-        role_launch_boundary(job, args.role, approval, "before-role", local_writes=local_writes)
+        role_launch_boundary(job, args.role, approval, "before-role", local_writes=local_writes,
+                             session_id=session)
+        if lease.record["version"] == 2:  # the page shows the job while its role runs (DASH-04)
+            from _nominated_runner import active_context, write_intake_status
+            write_intake_status(REPO, active_context())
         reserve_role_launch(args.role, "role")
         try:
             options = {"env": provider_environment(os.environ)} if git_guard_active() else {}
@@ -361,7 +403,7 @@ def main():
                 options = {"env": {key: value for key, value in os.environ.items() if key not in keys}}
             result = subprocess.run(argv, cwd=REPO, **options)
         finally:
-            role_launch_boundary(job, args.role, approval, "after-role")
+            role_launch_boundary(job, args.role, approval, "after-role", session_id=session)
         guard_role_git(job)
         verified = result.returncode == 0 and model_observed(metadata["id"], metadata["model"])
         failure = "requested model invocation could not be verified"
@@ -381,6 +423,11 @@ def main():
             sys.exit(f"dispatch: {failure}")
         sys.exit(result.returncode)
     except (Blocked, OSError, ValueError, KeyError, TypeError, ValidationError) as exc:
+        if held is not None:  # the cause of a pause this launch made
+            from _nominated_runner import CheckpointRefused, note_refusal
+
+            if isinstance(exc, CheckpointRefused):
+                note_refusal(exc.category)
         sys.exit(f"dispatch: {exc}")
     finally:
         if held is not None:

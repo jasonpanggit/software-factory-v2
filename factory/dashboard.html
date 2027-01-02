@@ -140,6 +140,14 @@
   }
   .nominator a { color: var(--active); }
 
+  /* Nomination status */
+  #queue { margin: 16px 32px 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; }
+  #queue h2 { margin: 0 0 6px; font-size: 13px; }
+  .queued, .intake { font-size: 12px; overflow-wrap: anywhere; padding-top: 8px; border-top: 1px solid var(--line); margin-top: 8px; }
+  .queued a, .intake a { color: var(--active); }
+  .flag.state { white-space: normal; }
+  .flag.state.running { color: var(--active); }
+
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
   @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
   @media (prefers-reduced-motion: reduce) { .pulse, .chip.wait { animation: none; } }
@@ -241,6 +249,7 @@
   @media (max-width: 640px) {
     header { padding: 20px 16px 4px; }
     .banner { margin: 12px 16px 0; }
+    #queue { margin: 12px 16px 0; }
     .board { grid-template-columns: 1fr; padding: 16px 16px 32px; }
     footer { padding: 0 16px 24px; }
     .d-head { padding: 16px; }
@@ -263,6 +272,7 @@
 </header>
 <div id="validation-summary" hidden></div>
 <div id="banner"></div>
+<section id="queue" hidden></section>
 <main class="board" id="board"></main>
 <footer>
   <span>/factory run</span>
@@ -373,7 +383,7 @@ function chip(label, v, waiting, title, extra = '') {
 }
 
 function roundRow(job, n, v) {
-  const current = n === job.round
+  const current = n === job.round && (intakeEntry(job)?.state ?? 'running') === 'running' // only then it waits
   const cells = [chip('gate', v.gate, current && job.stage === 'gate', 'gate', 'gate')]
   if (v.gate === 'PASS') {
     for (const r of Object.keys(job.agents.reviewers)) {
@@ -426,6 +436,102 @@ function nominator(job) {
   return `<div class="nominator">${lines.join('<br>')}</div>`
 }
 
+// ---- Nomination status ---------------------------------------------------
+
+// Factory commands of an activated account write jobs/intake-status.json. It is a view, never authority.
+// `intake` is null without the file and {} when the file cannot be read or has another shape. They also leave
+// jobs/.intake-active.json, so that a missing view does not read as an account that was never activated.
+let intake = null
+let activated = false
+let lastQueue = ''
+const INTAKE_STATES = {
+  running: 'running', queued: 'queued', paused: 'paused', held: 'held — your decision',
+  waiting: 'waiting for you', UNKNOWN: 'UNKNOWN',
+}
+// The pattern `nominator` uses.
+const COMMENT_URL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/[1-9]\d*#issuecomment-[1-9]\d*$/
+
+function checkedIntake(data) {
+  const time = (v) => typeof v === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(v)
+  const text = (v) => typeof v === 'string' && v !== ''
+  const number = (v) => Number.isSafeInteger(v) && v > 0
+  const fields = {
+    issue: number, comment_url: text, requester_id: number, requester_login: text,
+    job: text, position: number, reason: text, since: time,
+  }
+  if (data?.version !== 1 || !time(data.as_of) || !text(data.repository) || !Array.isArray(data.entries) ||
+      !data.entries.every((e) => text(e?.state) && Object.hasOwn(INTAKE_STATES, e.state) &&
+        Object.entries(fields).every(([key, ok]) => e[key] === null || ok(e[key])))) return {}
+  const named = data.entries.filter((e) => e.job !== null).map((e) => e.job)
+  return new Set(named).size === named.length ? data : {}
+}
+
+async function loadIntake() {
+  try {
+    const res = await fetch('jobs/intake-status.json', { cache: 'no-store' })
+    if (res.status === 404) {
+      activated = (await fetch('jobs/.intake-active.json', { cache: 'no-store' })).status !== 404
+      return null
+    }
+    return res.ok ? checkedIntake(JSON.parse(await res.text())) : {}
+  } catch { return {} }
+}
+
+// The status entry of an unfinished nominated job, UNKNOWN without one; null for every other card. The marker,
+// or a job with `request` (only the connected intake writes it), shows the account is activated without the view.
+function intakeEntry(job) {
+  if (scoped || ['merged', 'rejected', 'cancelled', 'abandoned'].includes(job.stage) ||
+      !(job.nomination || (intakeExpected() && job.pipeline === 'nominated'))) return null
+  return intake?.entries?.find((e) => e.job === job.id) || {
+    state: 'UNKNOWN', issue: null, comment_url: null, requester_id: null, requester_login: null,
+    job: job.id, position: null, reason: null, since: null,
+  }
+}
+
+function intakeExpected() {
+  return intake !== null || activated || jobs.some((job) => job.request)
+}
+
+// The view can be older than the job record: "running" holds only if the record does not say otherwise, and a
+// record that cannot be read shows no state.
+function intakeState(job, entry, unconfirmed) {
+  if (job.stage === 'unconfirmed') return 'UNKNOWN'
+  if (entry.state !== 'running') return entry.state
+  if (['needs-human', 'needs-info'].includes(job.stage)) return 'waiting'
+  if (job.stage === 'approve' && job.hold) return 'held'
+  return LIVE.has(job.stage) && !unconfirmed ? 'running' : 'UNKNOWN'
+}
+
+function intakeLines(entry, state) {
+  const url = entry.comment_url
+  const reason = state === entry.state ? entry.reason ?? (state === 'paused' ? 'UNKNOWN' : null) : null
+  return [
+    `<strong>${esc(INTAKE_STATES[state])}${entry.position ? ` · position ${esc(entry.position)}` : ''}${reason ? ` · ${esc(reason)}` : ''}</strong>`,
+    `Requester: ${entry.requester_login ? `${esc(entry.requester_login)} · ` : ''}id ${esc(entry.requester_id ?? 'UNKNOWN')}`,
+    url === null ? 'Comment: UNKNOWN'
+      : COMMENT_URL.test(url) ? link(url, 'nomination comment') : `<span>Comment: ${esc(url)}</span>`,
+    `Since: ${esc(entry.since ?? 'UNKNOWN')}`,
+    `As of: ${esc(intake?.as_of ?? 'UNKNOWN')}`,
+  ].join('<br>')
+}
+
+// Queued nominations have no job folder, so no card: they get a section, as does any other entry without one.
+function renderQueue() {
+  let html = ''
+  if (!intake && !scoped && intakeExpected()) {
+    html = '<h2>Nomination queue: UNKNOWN</h2><div>jobs/intake-status.json is missing.</div>'
+  } else if (intake && !intake.entries) {
+    html = '<h2>Nomination queue: UNKNOWN</h2><div>jobs/intake-status.json cannot be read.</div>'
+  } else if (intake) {
+    const rows = intake.entries.filter((e) => !jobs.some((job) => job.id === e.job)).map((e) =>
+      `<div class="queued">${e.job === null ? '' : `${esc(e.job)} · `}issue ${e.issue === null ? 'UNKNOWN' : `#${esc(e.issue)}`}<br>${intakeLines(e, e.state)}</div>`)
+    html = `<h2>Nomination queue · as of ${esc(intake.as_of)}</h2>${rows.join('') || '<div class="empty">nothing queued</div>'}`
+  }
+  const box = $('queue')
+  if (html !== lastQueue) { lastQueue = html; box.innerHTML = html }
+  box.hidden = !html
+}
+
 function card(job, rounds, currentGate = null) {
   const pub = job.candidate?.publication
   const merge = job.candidate?.merge
@@ -437,7 +543,9 @@ function card(job, rounds, currentGate = null) {
     (job.stage === 'accepted' && job.admission?.effect !== 'not-started')
   const unconfirmed = admissionHold || (job.pipeline === 'nominated' &&
     (invalid || ['push-started', 'pr-started'].includes(pub) || ['ready-started', 'started'].includes(merge)))
-  const live = LIVE.has(job.stage) && !unconfirmed
+  const entry = intakeEntry(job)
+  const state = entry && intakeState(job, entry, unconfirmed)
+  const live = LIVE.has(job.stage) && !unconfirmed && (!entry || state === 'running')
   const human = job.stage === 'needs-human'
   const done = ['merged', 'rejected', 'cancelled', 'abandoned'].includes(job.stage)
   const [num, ...slug] = job.id.split('-')
@@ -463,11 +571,12 @@ function card(job, rounds, currentGate = null) {
       <div class="card-top">
         ${live ? '<span class="pulse" aria-label="running"></span>' : ''}
         <span class="num">${esc(num)} · ${esc(slug.join('-'))}</span>
-        ${flag}
+        ${entry ? `${unconfirmed ? '<span class="flag wait">outcome unconfirmed</span>' : ''}<span class="flag state ${state}">${esc(INTAKE_STATES[state])}</span>` : flag}
       </div>
       <p class="feature">${esc(job.title)}</p>
       <div class="links">${links(job)}</div>
       ${nominator(job)}
+      ${entry ? `<div class="intake">${intakeLines(entry, state)}</div>` : ''}
       ${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : ''}
       <div class="meta">${meta}</div>
       ${job.pipeline === 'single-issue' || job.pipeline === 'nominated'
@@ -512,8 +621,10 @@ async function render() {
 async function poll() {
   const status = $('status')
   try {
+    intake = await loadIntake()
     jobs = await loadJobs()
     await render()
+    renderQueue()
     if (openJobId) await refreshDrawer()
     status.className = 'status'
     status.innerHTML = `<span class="dot"></span>jobs/ · ${new Date().toLocaleTimeString()}`
@@ -557,7 +668,12 @@ async function loadJobs() {
     intents.set(id, intent)
   }
   const records = await Promise.all(ids.filter((id) => intents.get(id)?.status !== 'pending').map(async (id) => {
-    const job = JSON.parse(await fetchText(`jobs/${id}/job.json`))
+    let job
+    try { job = JSON.parse(await fetchText(`jobs/${id}/job.json`)) } catch (err) {
+      // A record the status view names as unreadable shows as UNKNOWN and keeps the other cards.
+      if (!intake?.entries?.some((e) => e.job === id)) throw err
+      return { id, title: 'Job record unreadable', stage: 'unconfirmed', nomination: {} }
+    }
     if (job.stage === 'abandoned') return job // its intake intent is closed
     if (job.admission || intents.has(id) || ['accepted', 'cancelled'].includes(job.stage)) {
       const intent = intents.get(id)

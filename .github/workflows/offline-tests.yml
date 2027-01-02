@@ -17,7 +17,8 @@ concurrency:
 jobs:
   offline-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The suite took 1890 s run serially on macOS (2027-01-01, Phase 12).
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

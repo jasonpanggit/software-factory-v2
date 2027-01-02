@@ -118,6 +118,10 @@ CALL_SITES = {
         "scope; MAINTAINER REVIEW: it is a remote write with no per-effect nomination checkpoint")},
     "dispatch:command": {"status": "excluded", "reason": (
         "builds the argument vector of a role launch only; the launch itself is dispatch:main")},
+    "_nominated_runner:require_no_shell": {"status": "excluded", "reason": (
+        "offline tool inventory of a marked builder launch (D-04): COPILOT_OFFLINE is set and the only provider is "
+        "a loopback server in this process that answers 400, so no model is called and nothing is written; "
+        "dispatch:main calls it only right after a fresh check of the active comment")},
     "doctor:main": {"status": "excluded", "reason": (
         "environment self-check: copilot --version and gh auth status; no model call and no write")},
 }
@@ -149,9 +153,10 @@ class EffectEvidence:
 
 
 class _Context:
-    def __init__(self, store, provider, reader, allowlist_check):
+    def __init__(self, store, provider, reader, allowlist_check, pin_check=None):
         self.reader = reader
         self.allowlist_check = allowlist_check
+        self.pin_check = pin_check
         self.store = store
         self.authority = NominationAuthority(store, provider, reader, allowlist_check)
         self._root = Path(store.directory).parent
@@ -168,10 +173,21 @@ class _Context:
 _CONTEXT = None
 
 
-def configure(store, provider, reader, allowlist_check):
-    """Inject the collaborators. Held in this module, which persists in sys.modules."""
+def configure(store, provider, reader, allowlist_check, pin_check=None):
+    """Inject the collaborators. Held in this module, which persists in sys.modules. `pin_check(job)` says
+    whether the job's enforcing files are unchanged (SAFE-02); without one nothing is checked."""
     global _CONTEXT
-    _CONTEXT = _Context(store, provider, reader, allowlist_check)
+    _CONTEXT = _Context(store, provider, reader, allowlist_check, pin_check)
+
+
+def _code_changed(job):
+    """True unless the pin check, if there is one, confirms the job's recorded files."""
+    if _CONTEXT.pin_check is None:
+        return False
+    try:
+        return _CONTEXT.pin_check(job) is not True
+    except Exception:  # what cannot be checked is not confirmed
+        return True
 
 
 def reset():
@@ -243,15 +259,21 @@ def effect_checkpoint(job, effect_class, action_digest, phase="before"):
 
 def _before(authority, job, effect_class, action_digest, name, state):
     # An effect left started or unknown has an outcome nobody knows: refuse the next
-    # effect, record the unknown honestly, and leave any pause as it is.
+    # effect, record the unknown honestly, and pause so that the job can be resumed.
+    # A pause already recorded keeps its reason.
     stuck = [item for item, status in state["ledger"].items() if status in (STARTED, UNKNOWN)]
     if stuck:
         for item in stuck:
             if state["ledger"][item] == STARTED:
                 state = authority.mark_unknown(job, item, revision=state["revision"])
+        if not state["paused"]:
+            authority.pause(job, "effect unconfirmed", revision=state["revision"])
         raise CheckpointRefused("unconfirmed effect")
     if state["paused"]:
         raise CheckpointRefused("paused")
+    if _code_changed(job):  # before anything is sent
+        authority.pause(job, "factory code changed", revision=state["revision"])
+        raise CheckpointRefused("factory code changed")
     active = state["active"]
     try:
         snapshot = _eligibility(_CONTEXT.reader, _CONTEXT.allowlist_check, active["repository_id"],
@@ -298,6 +320,9 @@ def _after(authority, job, name, state):
         except Rejected as rejected:
             authority.pause(job, "eligibility lost", revision=state["revision"])
             lost = "permission uncertain" if rejected.category == "permission uncertain" else "eligibility lost"
+    if lost is None and _code_changed(job):  # changed while the launch ran
+        authority.pause(job, "factory code changed", revision=state["revision"])
+        lost = "factory code changed"
     current = authority.load(job)
     if lost is None:
         authority.confirm_effect(job, name, revision=current["revision"])

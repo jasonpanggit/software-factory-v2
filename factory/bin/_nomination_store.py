@@ -41,7 +41,10 @@ TEMPORARY_PREFIX = ".validation-"
 
 ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE = "ADMITTED", "QUEUED", "RESUME", "IGNORED_DUPLICATE"
 ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID = "admitted-unpublished", "closed-unpublished", "INVALID"
-DISPOSITIONS = (ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE, ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID)
+# A job abandoned without a readable record of it: what it did stays unknown (OPER-02).
+ABANDONED_UNKNOWN = "abandoned-unknown"
+DISPOSITIONS = (ADMITTED, QUEUED, RESUME, IGNORED_DUPLICATE, ADMITTED_UNPUBLISHED, CLOSED_UNPUBLISHED, INVALID,
+                ABANDONED_UNKNOWN)
 NON_FINAL = (QUEUED, ADMITTED_UNPUBLISHED)
 # The job stages that are final for a job (the same set as job.TERMINAL; a test asserts they stay equal).
 TERMINAL_STAGES = ("merged", "rejected", "cancelled", "abandoned")
@@ -252,7 +255,8 @@ class NominationStore:
     """The durable nomination, tombstone and audit store for one factory checkout."""
 
     def __init__(self, directory, limits, clock, lock_path, jobs_dir, *, claim_check=None,
-                 configured_concurrency=None, genesis_check=None, claim_target=None):
+                 configured_concurrency=None, genesis_check=None, claim_target=None, owner_jobs=None,
+                 queue_behind_waiting=False):
         if not isinstance(limits, Limits):
             raise NominationStoreError("finite limits are required")
         if not callable(clock):
@@ -281,6 +285,13 @@ class NominationStore:
         # header carries the same id. Absent means legacy behaviour, unchanged. The store never
         # imports the genesis module and never creates a genesis or a header on its own.
         self._genesis_check = genesis_check
+        # Optional (plan 12-02): a callable(record) returning the jobs directory of the checkout that bound the
+        # record's job id, or None when that is unknown. Only `reconcile` reads it. Absent means this
+        # checkout's jobs directory, as before.
+        self._owner_jobs = owner_jobs
+        # Optional (plan 12-03, O-08): with True, `admit` treats capacity as full while any record is QUEUED, so
+        # a later arrival never takes a slot ahead of one that waits. Only the queue pass then admits.
+        self._queue_behind_waiting = queue_behind_waiting
         self._lock_path = Path(lock_path)
         self.jobs_dir = Path(jobs_dir)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -627,7 +638,8 @@ class NominationStore:
                 self._require_claim(claim_check, configured_concurrency)
                 self._write_new(directory, entries, nomination, IGNORED_DUPLICATE)
                 return IGNORED_DUPLICATE
-            full = capacity()
+            full = (self._queue_behind_waiting and any(e["disposition"] == QUEUED for e in entries.values())
+                    or capacity())
             if type(full) is not bool:
                 raise NominationStoreError("capacity answer must be a boolean")
             self._require_claim(claim_check, configured_concurrency)
@@ -668,21 +680,28 @@ class NominationStore:
                 raise NominationStoreError("nomination record cannot be marked terminal")
             self._write(directory, {**record, "terminal_at": self._now()})
 
-    def mark_job_terminal(self, job_id, *, creation_lock):
+    def mark_job_terminal(self, job_id, *, creation_lock, issue=None, unknown=False):
         """Start retention for every record of one terminal job (its admitted record and any resume
         records). Non-final and already-marked records are left alone; returns the number marked. The caller
-        has confirmed that the job is terminal."""
+        has confirmed that the job is terminal. With `issue`, only that issue's records: two checkouts can
+        reuse a job id.
+
+        With `unknown` the job was abandoned without a readable record of it: its admitted-unpublished and
+        admitted records become abandoned-unknown, never closed or published."""
         self._require_genesis()
         self._require_lock(creation_lock)
         if not (isinstance(job_id, str) and JOB_ID.fullmatch(job_id)):
             raise NominationStoreError("job id is invalid")
         now = self._now()
         marked = 0
+        wanted = (ADMITTED, RESUME, ADMITTED_UNPUBLISHED) if unknown else (ADMITTED, RESUME)
         with open_directory(self.directory) as directory:
             for record in self._entries(directory).values():
                 if (record["job_id"] == job_id and not record["tombstone"] and record["terminal_at"] is None
-                        and record["disposition"] in (ADMITTED, RESUME)):
-                    self._write(directory, {**record, "terminal_at": now})
+                        and (issue is None or record["issue"] == issue) and record["disposition"] in wanted):
+                    disposition = ABANDONED_UNKNOWN if unknown and record["disposition"] != RESUME \
+                        else record["disposition"]
+                    self._write(directory, {**record, "disposition": disposition, "terminal_at": now})
                     marked += 1
         return marked
 
@@ -880,11 +899,12 @@ class NominationStore:
         with open_directory(self.directory) as directory:
             return self._maintain(directory, self._entries(directory), self._now())
 
-    def _job_marker_matches(self, record):
+    def _job_marker_matches(self, record, jobs_dir):
         """True when the job directory exists with a matching marker; False when it
         is absent. A present but unreadable or non-matching job fails closed.
 
-        The directory and job.json are read with NO symlink following, as a regular file, within a size bound
+        `jobs_dir` is the jobs directory of the checkout that bound the record. The directory and job.json are
+        read with NO symlink following, as a regular file, within a size bound
         (remediation B, W-B): a symlinked job directory or job.json, a non-regular file and an oversized file
         are all untrustworthy and refuse (a marker elsewhere cannot publish this record)."""
         job_id = record["job_id"]
@@ -892,7 +912,7 @@ class NominationStore:
             return False
         looked = False
         try:
-            with open_directory(self.jobs_dir) as jobs:
+            with open_directory(jobs_dir) as jobs:
                 try:
                     folder = os.open(job_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=jobs)
                 except FileNotFoundError:
@@ -920,7 +940,11 @@ class NominationStore:
         (consumed). It never publishes and never creates a job.
 
         With `action` (intake recovery) it settles ONLY the record bound to that intake action and writes
-        nothing else: no matching record leaves the store untouched."""
+        nothing else: no matching record leaves the store untouched.
+
+        With `owner_jobs` (given at construction) a record that has a job id is judged in the jobs directory of
+        the checkout that bound it, and is left unchanged when that directory is unknown: absence here says
+        nothing about another checkout. A record with no job id is settled here: binding precedes any job."""
         self._require_genesis()
         self._require_lock(creation_lock)
         with open_directory(self.directory) as directory:
@@ -937,7 +961,12 @@ class NominationStore:
                 if record["disposition"] != ADMITTED_UNPUBLISHED or issue is not None and record["issue"] != issue \
                         or action is not None and record.get(ACTION_KEY) != action:
                     continue
-                if self._job_marker_matches(record):
+                jobs_dir = self.jobs_dir
+                if self._owner_jobs is not None and record["job_id"] is not None:
+                    jobs_dir = self._owner_jobs(record)
+                    if jobs_dir is None:
+                        continue  # unknown is never closed
+                if self._job_marker_matches(record, jobs_dir):
                     updated = {**record, "disposition": ADMITTED}
                 else:
                     updated = {**record, "disposition": CLOSED_UNPUBLISHED, "terminal_at": now}
