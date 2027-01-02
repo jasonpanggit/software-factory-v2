@@ -167,6 +167,16 @@ Maintainer decision: "approve", typed after a message that said marking PR #11 r
 
 Result 2027-01-02: PR #11 merged into `master` as `c110768` at 2027-01-02T06:02:27Z (head `c4e786e`). CI on `master`, run 53257590433, **passed**: `Ran 1531 tests in 2094.545s`. Phase 12 is merged, executed and **not verified** (`gaps_found`, SAFE-01 open); no requirement is accepted and nothing is activated. This supersedes "Next action" under Current Position. This record and the two before it are local commits on `jasonpanggit-phase-12-context`, not pushed.
 
+## SAFE-01 clarification — PROPOSED 2027-01-02, not approved
+
+The maintainer answered "proceed with recommendation" to a recommendation to settle SAFE-01, then was unavailable to the form asking about this wording. **Nothing in REQUIREMENTS.md changes until the maintainer approves.** Proposed, reviewed by a rubber-duck agent (REVISE on the first draft; this is its replacement), to sit under the v0.4 accepted points with the SAFE-01 line unchanged:
+
+> "Command" means a factory workflow entry point listed in README.md that changes GitHub, a job's source worktree or Git refs, or launches a model or branch code. For a nomination job, the checks include its comment, author eligibility and controller checks. For label jobs, controller checks apply; the queue excludes issues held by intake and creation refuses them (D-02). Unmarked nominated-pipeline jobs are refused further launches and mutations, except permitted read-back, reconciliation and approved abandon (D-17).
+>
+> SAFE-01 does not cover local factory configuration, records, locks or diagnostic scratch files, even within the checkout; direct use of `factory/checks.sh` or the general-purpose `scripts/factory-python.sh`; the orchestrator's own GitHub writes and agent spawns; a role's own tools, including a label builder's push and pull request; branch code run by checks; or Git and Copilot hooks. These limits and utility scripts must be listed in README.md. SAFE-01 applies only on activated accounts using checkouts containing Phase 12 (L1).
+
+Approval would not by itself mark SAFE-01 met: it still needs a check against the new wording. Done meanwhile, locally: the utility scripts are added to README's command list. Not done: push, PR, merge, or that check.
+
 ## Gate A — Phase 12 (granted 2026-12-31 by the maintainer)
 
 Maintainer decision: "grant gate a", typed after a message that listed the items below and said to reply "grant Gate A" or name the item to change. No item was named, so the grant is read as accepting all of them. This is a receipt of the operator's decision, not proof of identity.

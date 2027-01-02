@@ -465,6 +465,8 @@ when `job` has a command this table's source does not list.
 | model-settings | local only |
 | the orchestrator's own gh writes and agent spawns; a role process's own tools; checks.sh running branch code; Git and Copilot hooks | neither checks nor refuses (L2) |
 | a label run's own push and pull request | no nomination checks (D-02) |
+| `scripts/factory-python.sh` (runs the Python arguments given to it), `factory/checks.sh` run directly | neither checks nor refuses |
+| `scripts/check-lock-semantics.py` | local only (lock diagnostic; writes scratch files where pointed) |
 
 ### Store limits
 
