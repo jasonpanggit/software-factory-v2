@@ -17,7 +17,7 @@ concurrency:
 jobs:
   offline-tests:
     runs-on: ubuntu-latest
-    # The suite took 1890 s run serially on macOS (2027-01-01, Phase 12).
+    # The suite took 1987 s run one test at a time on this runner (2027-01-02); it now runs in parallel.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -30,8 +30,8 @@ jobs:
         # the runner restriction instead of weakening that.
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "setting not present on this runner image"
       - name: Start Chrome once before the suite
-        # The first browser tests of a run have failed with browser-timeout (the dashboard
-        # check allows 15 s), so the first start happens here. The times are printed.
+        # The first browser tests of a run have failed with browser-timeout, so the first, slow start
+        # happens here. The times are printed.
         run: |
           for attempt in first second; do
             start=$(date +%s.%N)
@@ -39,4 +39,4 @@ jobs:
             echo "$attempt Chrome start: $(echo "$(date +%s.%N) - $start" | bc) s"
           done
       - name: Run the offline suite
-        run: PYTHONPATH=tests python3 -B -m unittest discover -s tests -q
+        run: python3 -B scripts/run-tests-parallel.py

@@ -484,7 +484,7 @@ branch code, on activated accounts using checkouts with Phase 12. It does **not*
 - `factory/checks.sh` or `scripts/factory-python.sh` run directly;
 - the orchestrator's own GitHub writes and agent spawns;
 - a role's own tools, including a label builder's push and pull request;
-- branch code run by checks;
+- branch code run by checks, including the offline tests (`scripts/run-tests-parallel.py` or `unittest`);
 - Git and Copilot hooks.
 
 ### Store limits

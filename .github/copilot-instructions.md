@@ -23,9 +23,11 @@ Bash and one static HTML page. No third-party packages.
 
 ## Commands
 
-- Full offline suite: `PYTHONPATH=tests python3 -B -m unittest discover -s tests -q`
-  (about 4 to 11 minutes on macOS; use a timeout of at least 900 s).
-- One module: `PYTHONPATH=tests python3 -B -m unittest -q <module>`
+- Full offline suite: `python3 -B scripts/run-tests-parallel.py` (each shard gets its own temporary HOME;
+  about 12 to 17 minutes on macOS, so use a timeout of at least 1800 s). Serial:
+  `HOME="$(mktemp -d)" PYTHONPATH=tests python3 -B tests/real_home_guard.py` (about 31 minutes).
+- While developing, run only the affected modules: `python3 -B scripts/run-tests-parallel.py <module> ...` or
+  `HOME="$(mktemp -d)" PYTHONPATH=tests python3 -B -m unittest -q <module>`
 - CI runs the full suite on every pull request (`.github/workflows/offline-tests.yml`).
 
 ## Gates
