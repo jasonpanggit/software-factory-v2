@@ -155,6 +155,8 @@ Maintainer decision: "push_draft_pr" ("Recommended: push, open a draft PR and ch
 
 Result 2027-01-01: draft PR #11 opened. CI run 53183742168 on head `c9f03d4` (`ubuntu-latest`) **failed**: `Ran 1531 tests in 1475.690s`, 1 failure, `test_dashboard_proof...test_ordinary_checkpoint_renders_only_its_exact_outcome`, reason `browser-timeout`; the other 1530 passed (first Chrome start 8.75 s). The same test and reason failed on CI before this phase (runs 52554990082, 52928872138). The test's page path runs in snapshot mode, which does not call the new intake loading, and `_dashboard_proof.py` is unchanged. Inference, not proven: the same intermittent timeout.
 
+Addition 2027-01-01, later: maintainer decision "push_and_rerun" ("Recommended: push the record and retry CI once"). CI run 53231754568 on head `c4e786e` **passed**: `Ran 1531 tests in 1852.146s`, `OK`; the job took 31 min 13 s, over the old 30-minute limit. The failed test passed unchanged, which fits an intermittent timeout but does not prove it. PR #11 stays a draft; merging is not permitted. This record is a local commit, not pushed.
+
 ## Gate A — Phase 12 (granted 2026-12-31 by the maintainer)
 
 Maintainer decision: "grant gate a", typed after a message that listed the items below and said to reply "grant Gate A" or name the item to change. No item was named, so the grant is read as accepting all of them. This is a receipt of the operator's decision, not proof of identity.
