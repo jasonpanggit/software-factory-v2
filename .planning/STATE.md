@@ -155,6 +155,32 @@ Maintainer decision: "push_draft_pr" ("Recommended: push, open a draft PR and ch
 
 Result 2027-01-01: draft PR #11 opened. CI run 53183742168 on head `c9f03d4` (`ubuntu-latest`) **failed**: `Ran 1531 tests in 1475.690s`, 1 failure, `test_dashboard_proof...test_ordinary_checkpoint_renders_only_its_exact_outcome`, reason `browser-timeout`; the other 1530 passed (first Chrome start 8.75 s). The same test and reason failed on CI before this phase (runs 52554990082, 52928872138). The test's page path runs in snapshot mode, which does not call the new intake loading, and `_dashboard_proof.py` is unchanged. Inference, not proven: the same intermittent timeout.
 
+Addition 2027-01-01, later: maintainer decision "push_and_rerun" ("Recommended: push the record and retry CI once"). CI run 53231754568 on head `c4e786e` **passed**: `Ran 1531 tests in 1852.146s`, `OK`; the job took 31 min 13 s, over the old 30-minute limit. The failed test passed unchanged, which fits an intermittent timeout but does not prove it. PR #11 stays a draft; merging is not permitted. This record is a local commit, not pushed.
+
+## Phase 12 merge (authorized 2027-01-02 by the maintainer)
+
+Maintainer decision: "approve", typed after a message that said marking PR #11 ready and merging it needs approval and that listed: SAFE-01 unmet; `ui`/`security` add no reviewer; `e7cca85` unreviewed; PR #10 may conflict. This is a receipt of the operator's decision, not proof of identity.
+
+**Permitted:** marking PR #11 ready, merging it into `master` at its CI-passed head `c4e786e` and reading CI on `master`.
+
+**Not permitted:** activation, `state-setup` or a reset against the real HOME; live runs; factory model calls. The merge accepts no requirement.
+
+Result 2027-01-02: PR #11 merged into `master` as `c110768` at 2027-01-02T06:02:27Z (head `c4e786e`). CI on `master`, run 53257590433, **passed**: `Ran 1531 tests in 2094.545s`. Phase 12 is merged, executed and **not verified** (`gaps_found`, SAFE-01 open); no requirement is accepted and nothing is activated. This supersedes "Next action" under Current Position. This record and the two before it are local commits on `jasonpanggit-phase-12-context`, not pushed.
+
+## SAFE-01 clarification — PROPOSED 2027-01-02, not approved
+
+The maintainer answered "proceed with recommendation" to a recommendation to settle SAFE-01, then was unavailable to the form asking about this wording. **Nothing in REQUIREMENTS.md changes until the maintainer approves.** Proposed, reviewed by a rubber-duck agent (REVISE on the first draft; this is its replacement), to sit under the v0.4 accepted points with the SAFE-01 line unchanged:
+
+> "Command" means a factory workflow entry point listed in README.md that changes GitHub, a job's source worktree or Git refs, or launches a model or branch code. For a nomination job, the checks include its comment, author eligibility and controller checks. For label jobs, controller checks apply; the queue excludes issues held by intake and creation refuses them (D-02). Unmarked nominated-pipeline jobs are refused further launches and mutations, except permitted read-back, reconciliation and approved abandon (D-17).
+>
+> SAFE-01 does not cover local factory configuration, records, locks or diagnostic scratch files, even within the checkout; direct use of `factory/checks.sh` or the general-purpose `scripts/factory-python.sh`; the orchestrator's own GitHub writes and agent spawns; a role's own tools, including a label builder's push and pull request; branch code run by checks; or Git and Copilot hooks. These limits and utility scripts must be listed in README.md. SAFE-01 applies only on activated accounts using checkouts containing Phase 12 (L1).
+
+Approval would not by itself mark SAFE-01 met: it still needs a check against the new wording. Done meanwhile, locally: the utility scripts are added to README's command list. Not done: push, PR, merge, or that check.
+
+Maintainer decision 2027-01-02, later: "approve the wording". This approves the clarification, now in `REQUIREMENTS.md` (the "PROPOSED, not approved" heading above is superseded). The same message's form-less instruction is read as the recommended option the maintainer had been shown: apply it, check SAFE-01 against it, open a PR and merge once CI passes. **Not permitted:** product code changes; activation, `state-setup` or a reset against the real HOME; live runs; factory model calls.
+
+Check 2027-01-02 (independent verifier agent, offline, temporary HOME): SAFE-01 is **met within limit L1** under the clarified wording; no entry point meeting the definition lacks its check or refusal; `test_intake_enforcement` 21 and `test_intake_activation` 31 passed. It found three over-broad sentences in README, corrected. Noted: an unmarked nominated job can still be cancelled (`cancel-admission`, local records only), which the clarification's "except" list does not name. `job queue` records merged label jobs without the per-job check `advance` runs (observation, no counter-example reached). The SAFE-01 box stays unticked until the maintainer accepts it.
+
 ## Gate A — Phase 12 (granted 2026-12-31 by the maintainer)
 
 Maintainer decision: "grant gate a", typed after a message that listed the items below and said to reply "grant Gate A" or name the item to change. No item was named, so the grant is read as accepting all of them. This is a receipt of the operator's decision, not proof of identity.

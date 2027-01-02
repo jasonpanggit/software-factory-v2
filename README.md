@@ -435,17 +435,23 @@ operator steps are in the [factory skill](.github/skills/factory/SKILL.md).
   refused.
 - The supervised validation runner (also for grants bound earlier), `nominate`,
   the proof harness, the development loop, `job create --nominated` and `job
-  retry` are refused. Nominated jobs without the intake marker can only be read
-  back or abandoned. Label runs stay for issues the intake does not hold.
+  retry` are refused. Nominated jobs without the intake marker get no further
+  model launch or change to GitHub, the worktree or refs; they can be read back,
+  reconciled, abandoned or have their admission cancelled. Label runs stay for
+  issues the intake does not hold.
 
 ### Commands and paths
 
 "checks": can act on the target, launch a model or run branch code, and applies
 the checks first (activation state, controller session and, for a nomination
-job, its comment, author, effects and code version). "refuses": refused, wholly
-or for what the intake holds. "local only": changes local records, nothing on
-GitHub. "read only": changes nothing. `tests/test_intake_activation.py` fails
-when `job` has a command this table's source does not list.
+job, its comment, author, effects and code version; `feedback` and `agents`,
+which change only local records of such a job, check its pause and code version
+but not its comment or author). "refuses": refused, wholly or for what the
+intake holds. "local only": changes local records, nothing on GitHub. "read
+only": changes nothing on GitHub or in the target (a checked command such as
+`merge-inputs` can still pause a job and rewrite the status file).
+`tests/test_intake_activation.py` fails when `job` has a command this table's
+source does not list.
 
 | Command or path | On an activated account |
 |---|---|
@@ -465,6 +471,21 @@ when `job` has a command this table's source does not list.
 | model-settings | local only |
 | the orchestrator's own gh writes and agent spawns; a role process's own tools; checks.sh running branch code; Git and Copilot hooks | neither checks nor refuses (L2) |
 | a label run's own push and pull request | no nomination checks (D-02) |
+| `scripts/factory-python.sh` (runs the Python arguments given to it), `factory/checks.sh` run directly | neither checks nor refuses |
+| `scripts/check-lock-semantics.py` | local only (lock diagnostic; writes scratch files where pointed) |
+
+### What SAFE-01 covers
+
+Defined by the maintainer on 2027-01-02 (`.planning/REQUIREMENTS.md`, "v0.4 SAFE-01 Clarification"). SAFE-01 is
+about the factory entry points above that change GitHub, a job's source worktree or Git refs, or launch a model or
+branch code, on activated accounts using checkouts with Phase 12. It does **not** cover:
+
+- local factory configuration, records, locks or diagnostic scratch files, also inside the checkout;
+- `factory/checks.sh` or `scripts/factory-python.sh` run directly;
+- the orchestrator's own GitHub writes and agent spawns;
+- a role's own tools, including a label builder's push and pull request;
+- branch code run by checks;
+- Git and Copilot hooks.
 
 ### Store limits
 
