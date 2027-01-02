@@ -177,6 +177,10 @@ The maintainer answered "proceed with recommendation" to a recommendation to set
 
 Approval would not by itself mark SAFE-01 met: it still needs a check against the new wording. Done meanwhile, locally: the utility scripts are added to README's command list. Not done: push, PR, merge, or that check.
 
+Maintainer decision 2027-01-02, later: "approve the wording". This approves the clarification, now in `REQUIREMENTS.md` (the "PROPOSED, not approved" heading above is superseded). The same message's form-less instruction is read as the recommended option the maintainer had been shown: apply it, check SAFE-01 against it, open a PR and merge once CI passes. **Not permitted:** product code changes; activation, `state-setup` or a reset against the real HOME; live runs; factory model calls.
+
+Check 2027-01-02 (independent verifier agent, offline, temporary HOME): SAFE-01 is **met within limit L1** under the clarified wording; no entry point meeting the definition lacks its check or refusal; `test_intake_enforcement` 21 and `test_intake_activation` 31 passed. It found three over-broad sentences in README, corrected. Noted: an unmarked nominated job can still be cancelled (`cancel-admission`, local records only), which the clarification's "except" list does not name. `job queue` records merged label jobs without the per-job check `advance` runs (observation, no counter-example reached). The SAFE-01 box stays unticked until the maintainer accepts it.
+
 ## Gate A — Phase 12 (granted 2026-12-31 by the maintainer)
 
 Maintainer decision: "grant gate a", typed after a message that listed the items below and said to reply "grant Gate A" or name the item to change. No item was named, so the grant is read as accepting all of them. This is a receipt of the operator's decision, not proof of identity.
