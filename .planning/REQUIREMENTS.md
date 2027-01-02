@@ -230,6 +230,23 @@ HOST-01. The INTAKE-01 and HOST-02 texts above are unchanged.
 - INTAKE-01 is accepted only with offline evidence for INTAKE-02 to INTAKE-07 and the other requirements above,
   plus live evidence under a separate Gate B for what fakes cannot show. Without it, those parts close as UNKNOWN.
 
+### v0.4 SAFE-01 Clarification (maintainer, 2027-01-02)
+
+Approved by the maintainer ("approve the wording"). This is a receipt of the decision, not proof of identity. It
+narrows what the SAFE-01 line above claims; that line is unchanged and this accepts nothing.
+
+"Command" means a factory workflow entry point listed in README.md that changes GitHub, a job's source worktree or
+Git refs, or launches a model or branch code. For a nomination job, the checks include its comment, author
+eligibility and controller checks. For label jobs, controller checks apply; the queue excludes issues held by intake
+and creation refuses them (D-02). Unmarked nominated-pipeline jobs are refused further launches and mutations,
+except permitted read-back, reconciliation and approved abandon (D-17).
+
+SAFE-01 does not cover local factory configuration, records, locks or diagnostic scratch files, even within the
+checkout; direct use of `factory/checks.sh` or the general-purpose `scripts/factory-python.sh`; the orchestrator's
+own GitHub writes and agent spawns; a role's own tools, including a label builder's push and pull request; branch
+code run by checks; or Git and Copilot hooks. These limits and utility scripts must be listed in README.md. SAFE-01
+applies only on activated accounts using checkouts containing Phase 12 (L1).
+
 ### v0.4 Out of Scope
 
 | Feature | Reason |

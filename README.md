@@ -468,6 +468,19 @@ when `job` has a command this table's source does not list.
 | `scripts/factory-python.sh` (runs the Python arguments given to it), `factory/checks.sh` run directly | neither checks nor refuses |
 | `scripts/check-lock-semantics.py` | local only (lock diagnostic; writes scratch files where pointed) |
 
+### What SAFE-01 covers
+
+Defined by the maintainer on 2027-01-02 (`.planning/REQUIREMENTS.md`, "v0.4 SAFE-01 Clarification"). SAFE-01 is
+about the factory entry points above that change GitHub, a job's source worktree or Git refs, or launch a model or
+branch code, on activated accounts using checkouts with Phase 12. It does **not** cover:
+
+- local factory configuration, records, locks or diagnostic scratch files, also inside the checkout;
+- `factory/checks.sh` or `scripts/factory-python.sh` run directly;
+- the orchestrator's own GitHub writes and agent spawns;
+- a role's own tools, including a label builder's push and pull request;
+- branch code run by checks;
+- Git and Copilot hooks.
+
 ### Store limits
 
 | Limit | Value | Reason |

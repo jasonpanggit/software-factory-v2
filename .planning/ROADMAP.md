@@ -384,6 +384,7 @@ Plans:
   3. Comment and eligibility are re-checked before model launch, push, pull-request creation, ready, merge and check or status publication; on loss or uncertainty nothing more is sent and the job pauses, resuming only from a fresh eligible comment after every in-flight outcome is confirmed, with no second job or slot. Effects inside a model role's process are checked only before and after and stay UNKNOWN (O-13).
   4. The dashboard shows each nominated job as running, queued, paused with its reason, or UNKNOWN.
   5. Every command that can act on the target is listed and each applies these checks or refuses; a run records the exact version of every enforcing module and refuses if one changed (O-11).
+     (2027-01-02: "command" and "these checks" are as defined in `REQUIREMENTS.md`, "v0.4 SAFE-01 Clarification".)
 **Notes**: Before planning, settle how queued admission fits the operator's grant and receipt steps, where the production acceptance record comes from (Phase 8 had a fixture-only one, P8-D1), and how the store's admission window applies to an operator-run command. "Paused with its reason" likely needs O-10 (not in the carried list): the authority records one generic reason today. The allowlist is a maintainer-owned file of numeric GitHub user IDs outside the repository (P-08).
 **Plans**: 12/12 plans executed offline 2027-01-01, not verified (verification `gaps_found`; plan history in `12-PLAN-REVIEW.md`, code review in `12-REVIEW.md`; O-10 added by D-09)
 
