@@ -181,6 +181,14 @@ Maintainer decision 2027-01-02, later: "approve the wording". This approves the 
 
 Check 2027-01-02 (independent verifier agent, offline, temporary HOME): SAFE-01 is **met within limit L1** under the clarified wording; no entry point meeting the definition lacks its check or refusal; `test_intake_enforcement` 21 and `test_intake_activation` 31 passed. It found three over-broad sentences in README, corrected. Noted: an unmarked nominated job can still be cancelled (`cancel-admission`, local records only), which the clarification's "except" list does not name. `job queue` records merged label jobs without the per-job check `advance` runs (observation, no counter-example reached). The SAFE-01 box stays unticked until the maintainer accepts it.
 
+## CI speed-up and browser timeout (authorized 2027-01-02 by the maintainer)
+
+PR #12 (SAFE-01 clarification) merged into `master` as `9d1a546` after one CI re-run; CI on `master` (run 53273876927) passed.
+
+Maintainer decision: "approve to fix it", answering a recommendation to run CI tests in parallel and fix the browser timeout. This is a receipt, not proof of identity. **Permitted, as stated to the maintainer before work started:** those two changes, no existing-test edit, and a PR merged once CI passes. **Not permitted:** activation, real-HOME use, live runs.
+
+Change: CI runs `scripts/run-tests-parallel.py`; the dashboard browser check allows 60 s overall (was 15) and 30 s for the page load (was 5), longer waits only delaying an `UNKNOWN`. That the timeout came from a slow start on a loaded runner is an inference, not proven. Locally: 1534 of 1534 tests in 898 s (macOS, 10 jobs); independent code review PASS.
+
 ## Gate A — Phase 12 (granted 2026-12-31 by the maintainer)
 
 Maintainer decision: "grant gate a", typed after a message that listed the items below and said to reply "grant Gate A" or name the item to change. No item was named, so the grant is read as accepting all of them. This is a receipt of the operator's decision, not proof of identity.

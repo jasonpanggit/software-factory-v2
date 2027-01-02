@@ -510,7 +510,9 @@ def _observe(cdp, url, deadline):
     cdp.call("Network.setCacheDisabled", {"cacheDisabled": True}, deadline, session)
     cdp.call("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]},
              deadline, session)
-    ready = min(deadline, time.monotonic() + 5)
+    # Generous on purpose: a loaded machine's first Chrome and page load took longer than 5 s and 15 s allowed.
+    # Running out only ever gives UNKNOWN.
+    ready = min(deadline, time.monotonic() + 30)
     result = cdp.call("Page.navigate", {"url": url}, ready, session)
     if result.get("errorText"):
         raise _BrowserUnavailable("dashboard-navigation-failed")
@@ -556,7 +558,7 @@ def observe_checkpoint(run, checkpoint):
     if not _input_complete(checkpoint):
         return {"result": "UNKNOWN", "reason": "dashboard-input-unavailable"}
     try:
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 60
         with serve_snapshot(run, checkpoint) as (url, allowed):
             origin = "/".join(url.split("/")[:3])
             with _chromium(browser, origin) as (out, stream):
